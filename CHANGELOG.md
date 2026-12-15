@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes to `fp-ctl` (the `fpostctl` binary) are listed here.
+Releases are tagged `fpostctl-vX.Y.Z`.
+
+## [Unreleased]
+
+## [0.1.0] - UNRELEASED-DATE
+
+First release.
+
+### Added
+
+- The commands `init` (guided, can resume), `config check`, `update`,
+  `rollback`, `versions`, `status`, `logs`, `start`, `stop`, `restart`, `run`,
+  `snapshot`, `snapshots` and `restore`.
+- `fpostctl` with no command on a terminal opens a menu (update, status, logs,
+  snapshot, restore, rollback, restart). Without a deployment it offers `init`.
+- `--host <ssh target>` runs the command with `fpostctl` on that server over
+  `ssh -t` and warns when the two versions differ.
+- `update` pulls the new image while the old version keeps serving, takes a
+  snapshot, then restarts. It waits up to 180 s for the container to be healthy,
+  then up to 60 s for `/healthz` to answer on every host. If either fails it
+  rolls back to the snapshot on its own. If it fails before the new version
+  starts, only the configuration goes back. `update --check` exits 10 when a newer
+  version exists.
+- `rollback` puts back the snapshot of the last update and then waits up to
+  60 s for `/healthz` on every host, as `update` does. `.env`, the Compose file
+  and the Caddyfile come back byte for byte; `caddy.d/` is left alone.
+- `restore <snapshot>` follows the same steps as `rollback` and records the
+  version the restored `.env` names.
+- `restart` starts a new container, so changes to `.env` apply.
+- `status` and `versions` warn when an update did not finish; `update` then
+  only finishes it (`--to` that version, no new snapshot), and `rollback` puts
+  back the snapshot taken before it. A failed finish puts nothing back on its
+  own; it names the snapshot and its time for `rollback`.
+- Exit codes: `0` ok, `1` failed, `2` wrong usage, `10` `update --check` found
+  an update.
+- Snapshots under `snapshots/`; the newest 5 are kept. The blog is down only
+  while the database is copied.
+- Secrets (`SESSION_SECRET` and every key that looks like one) show as `set` or
+  `missing`, never their value, also with `--json`.
+- Prebuilt binaries for Linux (x86_64 and aarch64, static) and Apple silicon
+  Macs, with `SHA256SUMS`, on the releases tagged `fpostctl-vX.Y.Z`.
+
+### Limits
+
+- `init` needs a terminal.
+- `--host` quotes arguments for a POSIX login shell on the server (sh, bash or
+  zsh).
+
+[Unreleased]: https://github.com/featherpost/featherpost/compare/fpostctl-v0.1.0...HEAD
+[0.1.0]: https://github.com/featherpost/featherpost/releases/tag/fpostctl-v0.1.0

@@ -1,0 +1,335 @@
+//! The commands an operator runs on a finished deployment.
+
+use std::path::{Path, PathBuf};
+
+use std::time::Duration;
+
+use crate::envfile::EnvFile;
+use crate::error::{CtlError, Result};
+use crate::health::check_hosts;
+use crate::runner::Runner;
+use crate::types::{DeployMode, Proxy};
+use crate::ui::Ui;
+
+pub mod config;
+pub mod init;
+pub mod menu;
+pub mod remote;
+pub mod restore;
+pub mod rollback;
+pub mod service;
+pub mod status;
+pub mod update;
+
+/// What every command needs: the deployment folder, the way to touch the outside world and the
+/// output channel.
+pub struct Ctx<'a> {
+    pub dir: PathBuf,
+    pub r: &'a dyn Runner,
+    pub ui: &'a mut Ui,
+    pub dry_run: bool,
+}
+
+/// The deployment's `.env`.
+pub(crate) fn read_env(dir: &Path) -> Result<EnvFile> {
+    let path = dir.join(".env");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| CtlError::Failed(format!("cannot read {}: {e}", path.display())))?;
+    Ok(EnvFile::parse(&text))
+}
+
+/// The data folder: `.env`'s `DATA_PATH`, relative paths taken from the deployment folder.
+pub(crate) fn data_path(env: &EnvFile, dir: &Path) -> PathBuf {
+    let raw = env
+        .get("DATA_PATH")
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "/srv/featherpost/data".into());
+    dir.join(raw)
+}
+
+/// The hosts the blog answers on.
+pub(crate) fn hosts(env: &EnvFile, mode: DeployMode) -> Vec<String> {
+    let keys: &[&str] = match mode {
+        DeployMode::Single => &["PUBLIC_HOST"],
+        DeployMode::Split => &["PUBLIC_HOST", "ADMIN_HOST", "PAGES_HOST"],
+    };
+    let mut out: Vec<String> = Vec::new();
+    for key in keys {
+        if let Some(h) = env.get(key).filter(|h| !h.is_empty())
+            && !out.contains(&h)
+        {
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// How long the hosts may take to answer once the app is healthy (the proxy reconnects).
+pub(crate) const HOST_WAIT: Duration = Duration::from_secs(60);
+const HOST_POLL: Duration = Duration::from_secs(2);
+
+/// Ask `/healthz` on every host every 2 s until all answer, for up to [`HOST_WAIT`]. `Ok`
+/// carries the first host's answer (`/healthz 200 (14 ms)`); `Err` names the hosts that do
+/// not answer (`blog.example does not answer: 502 (14 ms)`).
+pub(crate) fn wait_for_hosts(
+    r: &dyn Runner,
+    ui: &mut Ui,
+    names: &[String],
+    proxy: Proxy,
+) -> std::result::Result<String, String> {
+    let step = ui.step_start("Check /healthz on every host");
+    let started = r.now();
+    loop {
+        let checks = check_hosts(r, names, proxy);
+        let bad: Vec<String> = checks
+            .iter()
+            .filter(|h| !h.ok)
+            .map(|h| format!("{} does not answer: {}", h.host, h.detail))
+            .collect();
+        if bad.is_empty() {
+            ui.step_ok(step, "");
+            return Ok(checks
+                .first()
+                .map(|h| format!("/healthz {}", h.detail))
+                .unwrap_or_default());
+        }
+        if r.now().duration_since(started).unsigned_abs() >= HOST_WAIT {
+            ui.step_fail(step, "");
+            return Err(bad.join("; "));
+        }
+        r.sleep(HOST_POLL);
+    }
+}
+
+/// `1.5 GiB`.
+pub(crate) fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64 / 1024.0;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    format!("{v:.1} {}", UNITS[unit])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_bytes_picks_a_unit() {
+        assert_eq!(human_bytes(12), "12 B");
+        assert_eq!(human_bytes(2048), "2.0 KiB");
+        assert_eq!(human_bytes(3 * 1024 * 1024 * 1024 / 2), "1.5 GiB");
+    }
+
+    #[test]
+    fn hosts_follow_the_mode() {
+        let env =
+            EnvFile::parse("PUBLIC_HOST=a.example\nADMIN_HOST=b.example\nPAGES_HOST=a.example\n");
+        assert_eq!(hosts(&env, DeployMode::Single), ["a.example"]);
+        assert_eq!(hosts(&env, DeployMode::Split), ["a.example", "b.example"]);
+    }
+}
+
+/// A deployment folder for the command tests.
+#[cfg(test)]
+pub(crate) mod testutil {
+    use crate::state::{CtlFile, RunState};
+    use crate::types::{Channel, DeployMode, Proxy};
+    use std::path::PathBuf;
+
+    pub fn deployment(keep: u32) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        CtlFile {
+            proxy: Proxy::Caddy,
+            mode: DeployMode::Split,
+            channel: Channel::Stable,
+            keep_snapshots: keep,
+            init_step: None,
+            answers: None,
+            state: Some(RunState {
+                version: "0.4.2".into(),
+                previous_version: Some("0.4.1".into()),
+                last_update_snapshot: None,
+                image: None,
+                pending_version: None,
+            }),
+        }
+        .save(&dir)
+        .unwrap();
+        std::fs::write(
+            dir.join(".env"),
+            format!(
+                "PUBLIC_HOST=blog.example\nADMIN_HOST=admin.example\nPAGES_HOST=pages.example\n\
+                 SESSION_SECRET=hunter2-very-secret\nDATA_PATH={}/data\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        (tmp, dir)
+    }
+
+    /// A [`FakeRunner`](crate::runner::fake::FakeRunner) that behaves enough like Docker for the
+    /// update and rollback flows: a successful archive command leaves its archive in the
+    /// snapshot folder, answers can be scripted by a substring of the command line, and every
+    /// change of `.env` is recorded among the calls as `write`, so tests can check the order of
+    /// files written against commands run.
+    pub struct Rig {
+        pub fake: crate::runner::fake::FakeRunner,
+        env: PathBuf,
+        last_env: std::cell::RefCell<Vec<u8>>,
+        events: std::cell::RefCell<Vec<String>>,
+        scripts: std::cell::RefCell<Vec<(String, Vec<crate::runner::Out>)>>,
+    }
+
+    impl Rig {
+        pub fn new(dir: &std::path::Path) -> Rig {
+            let env = dir.join(".env");
+            Rig {
+                fake: crate::runner::fake::FakeRunner::new(),
+                last_env: std::cell::RefCell::new(std::fs::read(&env).unwrap_or_default()),
+                env,
+                events: std::cell::RefCell::new(Vec::new()),
+                scripts: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        /// Answer commands whose line contains `part`; answers are used in order, the last one
+        /// repeats. Checked before the fake's own scripts.
+        pub fn on(&self, part: &str, out: crate::runner::Out) {
+            let mut s = self.scripts.borrow_mut();
+            match s.iter_mut().find(|(p, _)| p == part) {
+                Some((_, v)) => v.push(out),
+                None => s.push((part.to_string(), vec![out])),
+            }
+        }
+
+        /// Like [`Rig::on`], dropping the answers given so far for `part`.
+        pub fn replace(&self, part: &str, out: crate::runner::Out) {
+            self.scripts.borrow_mut().retain(|(p, _)| p != part);
+            self.on(part, out);
+        }
+
+        /// Every call (and `write`), one line each.
+        pub fn events(&self) -> Vec<String> {
+            self.events.borrow().clone()
+        }
+
+        /// The events as short labels, consecutive repeats merged.
+        pub fn labels(&self) -> Vec<&'static str> {
+            let mut out: Vec<&'static str> = Vec::new();
+            for e in self.events() {
+                let label = if e == "write" {
+                    "write"
+                } else if e.contains("tar -czf") && e.contains("files.tar.gz") {
+                    "tar files"
+                } else if e.contains("tar -czf") && e.contains("db.tar.gz") {
+                    "tar db"
+                } else if e.contains("tar -xzpf") {
+                    "unpack"
+                } else if e.starts_with("docker run") && e.contains("mv ") {
+                    "move aside"
+                } else if e.starts_with("docker pull ") {
+                    "pull"
+                } else if e.ends_with(" stop featherpost") {
+                    "stop"
+                } else if e.ends_with(" start featherpost") {
+                    "start"
+                } else if e.ends_with(" up --no-start featherpost") {
+                    "recreate"
+                } else if e.ends_with(" up -d") {
+                    "up"
+                } else if e.contains(" ps --all ") && e.ends_with(" featherpost") {
+                    "health"
+                } else if e.contains(" logs ") {
+                    "logs"
+                } else if e.starts_with("GET https://") && e.contains("/healthz") {
+                    "host"
+                } else {
+                    continue;
+                };
+                if out.last() != Some(&label) {
+                    out.push(label);
+                }
+            }
+            out
+        }
+
+        fn note_write(&self) {
+            let now = std::fs::read(&self.env).unwrap_or_default();
+            if now != *self.last_env.borrow() {
+                self.events.borrow_mut().push("write".into());
+                *self.last_env.borrow_mut() = now;
+            }
+        }
+
+        fn scripted(&self, line: &str) -> Option<crate::runner::Out> {
+            let mut s = self.scripts.borrow_mut();
+            let (_, v) = s.iter_mut().find(|(p, _)| line.contains(p.as_str()))?;
+            if v.len() > 1 {
+                Some(v.remove(0))
+            } else {
+                v.first().cloned()
+            }
+        }
+    }
+
+    impl crate::runner::Runner for Rig {
+        fn run(&self, cmd: &crate::runner::Cmd) -> std::io::Result<crate::runner::Out> {
+            self.note_write();
+            let line = cmd.line();
+            self.events.borrow_mut().push(line.clone());
+            let mut out = self.fake.run(cmd)?;
+            if let Some(o) = self.scripted(&line) {
+                out = o;
+            }
+            if out.code == 0 && line.contains("tar -czf") {
+                let at = cmd
+                    .args
+                    .iter()
+                    .find_map(|a| a.strip_suffix(":/out"))
+                    .expect("archive mount");
+                let name = if line.contains("files.tar.gz") {
+                    "files.tar.gz"
+                } else {
+                    "db.tar.gz"
+                };
+                std::fs::write(std::path::Path::new(at).join(name), "archive").unwrap();
+            }
+            Ok(out)
+        }
+
+        fn run_attached(&self, cmd: &crate::runner::Cmd) -> std::io::Result<i32> {
+            self.run(cmd).map(|o| o.code)
+        }
+
+        fn http_get(
+            &self,
+            url: &str,
+            host_header: Option<&str>,
+        ) -> std::result::Result<crate::runner::HttpResp, String> {
+            self.note_write();
+            self.events.borrow_mut().push(format!("GET {url}"));
+            self.fake.http_get(url, host_header)
+        }
+
+        fn resolve(&self, host: &str) -> Vec<std::net::IpAddr> {
+            self.fake.resolve(host)
+        }
+
+        fn now(&self) -> jiff::Timestamp {
+            self.fake.now()
+        }
+
+        fn sleep(&self, d: std::time::Duration) {
+            self.fake.sleep(d)
+        }
+    }
+}

@@ -1,0 +1,120 @@
+//! The command line: global flags and the commands.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+use crate::VERSION;
+use crate::types::Channel;
+
+#[derive(Parser, Debug)]
+#[command(name = "fpostctl", version = VERSION)]
+#[command(about = "Deploy and operate a Featherpost server with Docker Compose")]
+pub struct Cli {
+    /// The deployment folder.
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        default_value = "/srv/featherpost"
+    )]
+    pub dir: PathBuf,
+    /// Run the command on another machine over SSH.
+    #[arg(long, global = true, value_name = "SSH")]
+    pub host: Option<String>,
+    /// Show what would change and change nothing.
+    #[arg(long, global = true)]
+    pub dry_run: bool,
+    /// Print machine-readable output.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Answer yes to every question.
+    #[arg(long, short = 'y', global = true)]
+    pub yes: bool,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Write the deployment folder and start the server.
+    Init {
+        /// Replace files that already exist (never `.env` values).
+        #[arg(long)]
+        force: bool,
+        /// Print the reverse proxy configuration and exit.
+        #[arg(long)]
+        print_proxy_config: bool,
+    },
+    /// Check the configuration.
+    #[command(subcommand)]
+    Config(ConfigCmd),
+    /// Move the server to a newer version.
+    Update {
+        /// Only look for an update (exit 10 when there is one).
+        #[arg(long)]
+        check: bool,
+        /// Move to this version.
+        #[arg(long, value_name = "VERSION")]
+        to: Option<String>,
+        /// The release channel to follow.
+        #[arg(long, value_enum)]
+        channel: Option<Channel>,
+        /// Use this image instead of the official one.
+        #[arg(long, value_name = "IMAGE")]
+        image: Option<String>,
+    },
+    /// Go back to the version before the last update.
+    Rollback,
+    /// List the versions that can be installed.
+    Versions,
+    /// Show the state of the server.
+    Status,
+    /// Show the server's logs.
+    Logs {
+        /// Keep printing new lines.
+        #[arg(long, short = 'f')]
+        follow: bool,
+        /// Only errors.
+        #[arg(long)]
+        errors: bool,
+        /// Only lines since this time, such as `1h`.
+        #[arg(long, value_name = "TIME")]
+        since: Option<String>,
+        /// The proxy's logs instead of the server's.
+        #[arg(long)]
+        caddy: bool,
+    },
+    /// Start the server.
+    Start,
+    /// Stop the server.
+    Stop,
+    /// Restart the server in a new container, so changes to .env apply.
+    Restart,
+    /// Run a server command in the container, such as `run -- create-admin`.
+    Run {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Copy the data folder to a snapshot.
+    Snapshot,
+    /// List the snapshots.
+    Snapshots,
+    /// Put a snapshot, an off-site backup or an export zip back.
+    Restore {
+        /// The snapshot to restore.
+        snapshot: Option<String>,
+        /// An export zip to restore.
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// Fetch the backup from here: drive or s3.
+        #[arg(long, value_name = "drive|s3")]
+        from: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ConfigCmd {
+    /// Check `.env` and the Compose file.
+    Check,
+}

@@ -1,0 +1,137 @@
+//! `fpostctl`: parses arguments and maps results to exit codes; the work is in
+//! the library (`fp_ctl`).
+//!
+//! Exit codes: `0` ok, `1` failed, `2` usage, `10` `update --check` found an
+//! update. Errors print `error: …` on stderr.
+
+use std::process::ExitCode;
+
+use clap::{CommandFactory, Parser};
+use fp_ctl::cli::{Cli, Command, ConfigCmd};
+use fp_ctl::commands::update::UpdateOutcome;
+use fp_ctl::commands::{
+    Ctx, config, init, menu, remote, restore, rollback, service, status, update,
+};
+use fp_ctl::error::{CtlError, Result, exit_code};
+use fp_ctl::runner::SystemRunner;
+use fp_ctl::ui::{Mode, Ui};
+
+/// Runs the command; the value is the process exit code.
+fn run(cli: Cli) -> Result<u8> {
+    let mut ui = Ui::new(Mode::detect(cli.json), cli.yes);
+    if let Some(host) = &cli.host {
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        let code = remote::forward(&SystemRunner, &mut ui, host, &argv)?;
+        return Ok(exit_byte(code));
+    }
+    let Some(command) = cli.command else {
+        if ui.mode != Mode::Pretty {
+            let _ = Cli::command().print_help();
+            return Err(CtlError::Usage("no command given".into()));
+        }
+        let mut ctx = Ctx {
+            dir: cli.dir,
+            r: &SystemRunner,
+            ui: &mut ui,
+            dry_run: cli.dry_run,
+        };
+        menu::run(&mut ctx)?;
+        return Ok(0);
+    };
+    let mut ctx = Ctx {
+        dir: cli.dir,
+        r: &SystemRunner,
+        ui: &mut ui,
+        dry_run: cli.dry_run,
+    };
+    match command {
+        Command::Status => status::run(&mut ctx)?,
+        Command::Versions => status::versions(&mut ctx)?,
+        Command::Logs {
+            follow,
+            errors,
+            since,
+            caddy,
+        } => service::logs(&mut ctx, follow, errors, since.as_deref(), caddy)?,
+        Command::Start => service::start(&mut ctx)?,
+        Command::Stop => service::stop(&mut ctx)?,
+        Command::Restart => service::restart(&mut ctx)?,
+        Command::Run { args } => {
+            let code = service::run(&mut ctx, &args)?;
+            return Ok(exit_byte(code));
+        }
+        Command::Snapshot => service::snapshot(&mut ctx)?,
+        Command::Snapshots => service::snapshots(&mut ctx)?,
+        Command::Restore {
+            snapshot,
+            file,
+            from,
+        } => restore::run(&mut ctx, snapshot, file, from)?,
+        Command::Config(ConfigCmd::Check) => config::check(&mut ctx)?,
+        Command::Init {
+            print_proxy_config: true,
+            ..
+        } => config::print_proxy_config(&mut ctx)?,
+        Command::Init { force, .. } => init::run(&mut ctx, force)?,
+        Command::Update {
+            check,
+            to,
+            channel,
+            image,
+        } => {
+            let outcome = update::run(&mut ctx, check, to, channel, image)?;
+            return Ok(update_code(&outcome, check));
+        }
+        Command::Rollback => rollback::run(&mut ctx)?,
+    }
+    Ok(0)
+}
+
+/// `update --check` that finds a newer version exits 10; every other outcome is success.
+fn update_code(outcome: &UpdateOutcome, check: bool) -> u8 {
+    match outcome {
+        UpdateOutcome::Available(_) if check => 10,
+        _ => 0,
+    }
+}
+
+/// A child's exit code as a process exit code.
+fn exit_byte(code: i32) -> u8 {
+    if code < 0 { 1 } else { code.min(255) as u8 }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(code) => ExitCode::from(code),
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(exit_code(&err))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UpdateOutcome, exit_byte, update_code};
+
+    #[test]
+    fn update_check_with_a_newer_version_exits_10() {
+        let available = UpdateOutcome::Available("0.4.3".into());
+        assert_eq!(update_code(&available, true), 10);
+        assert_eq!(update_code(&available, false), 0);
+        assert_eq!(update_code(&UpdateOutcome::UpToDate, true), 0);
+        assert_eq!(
+            update_code(&UpdateOutcome::Updated("0.4.3".into()), false),
+            0
+        );
+    }
+
+    #[test]
+    fn child_codes_map_to_exit_bytes() {
+        assert_eq!(exit_byte(-1), 1);
+        assert_eq!(exit_byte(0), 0);
+        assert_eq!(exit_byte(3), 3);
+        assert_eq!(exit_byte(300), 255);
+    }
+}

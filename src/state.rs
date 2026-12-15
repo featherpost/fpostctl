@@ -1,0 +1,181 @@
+//! `fpostctl.toml`: the kit's settings and the state `update` and `rollback` need.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{CtlError, Result};
+use crate::types::{Channel, DeployMode, Proxy};
+
+/// The file name inside the deployment folder.
+pub const FILE_NAME: &str = "fpostctl.toml";
+
+fn default_keep_snapshots() -> u32 {
+    5
+}
+
+/// What `init` was told, kept so a stopped `init` can resume.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct InitAnswers {
+    pub mode: DeployMode,
+    pub public_host: String,
+    pub admin_host: Option<String>,
+    pub pages_host: Option<String>,
+    pub proxy: Proxy,
+    pub acme_email: Option<String>,
+    pub data_path: String,
+}
+
+/// Written by the kit after each deploy.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RunState {
+    pub version: String,
+    pub previous_version: Option<String>,
+    pub last_update_snapshot: Option<String>,
+    pub image: Option<String>,
+    /// The version an update is moving to; set from just before the update writes the
+    /// configuration until the new version runs.
+    #[serde(default)]
+    pub pending_version: Option<String>,
+}
+
+/// The whole file.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CtlFile {
+    pub proxy: Proxy,
+    pub mode: DeployMode,
+    pub channel: Channel,
+    #[serde(default = "default_keep_snapshots")]
+    pub keep_snapshots: u32,
+    pub init_step: Option<u8>,
+    pub answers: Option<InitAnswers>,
+    pub state: Option<RunState>,
+}
+
+impl CtlFile {
+    /// Reads the file; `None` when the folder has none.
+    pub fn load(dir: &Path) -> Result<Option<CtlFile>> {
+        let path = dir.join(FILE_NAME);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        toml::from_str(&text)
+            .map(Some)
+            .map_err(|err| CtlError::Failed(format!("cannot read {}: {err}", path.display())))
+    }
+
+    /// Writes `fpostctl.toml.tmp`, then renames it over the file.
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        let text = toml::to_string(self)
+            .map_err(|err| CtlError::Failed(format!("cannot write {FILE_NAME}: {err}")))?;
+        let tmp = dir.join(format!("{FILE_NAME}.tmp"));
+        std::fs::write(&tmp, text)?;
+        if let Err(err) = std::fs::rename(&tmp, dir.join(FILE_NAME)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
+
+/// The file of a finished deployment, or a usage error pointing to `init`.
+pub fn require(dir: &Path) -> Result<CtlFile> {
+    let file = CtlFile::load(dir)?.ok_or_else(|| {
+        CtlError::Usage(format!(
+            "no deployment in {}: run fpostctl init",
+            dir.display()
+        ))
+    })?;
+    if file.state.is_none() {
+        return Err(CtlError::Usage(
+            "init has not finished: run fpostctl init".into(),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> CtlFile {
+        CtlFile {
+            proxy: Proxy::Caddy,
+            mode: DeployMode::Split,
+            channel: Channel::Stable,
+            keep_snapshots: 5,
+            init_step: Some(3),
+            answers: Some(InitAnswers {
+                mode: DeployMode::Split,
+                public_host: "blog.example.com".into(),
+                admin_host: Some("admin.example.com".into()),
+                pages_host: None,
+                proxy: Proxy::Caddy,
+                acme_email: Some("me@example.com".into()),
+                data_path: "./data".into(),
+            }),
+            state: Some(RunState {
+                version: "0.4.1".into(),
+                previous_version: Some("0.4.0".into()),
+                last_update_snapshot: Some("20261214-184500-update".into()),
+                image: None,
+                pending_version: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = sample();
+        file.save(dir.path()).unwrap();
+        assert_eq!(CtlFile::load(dir.path()).unwrap(), Some(file));
+    }
+
+    #[test]
+    fn missing_file_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(CtlFile::load(dir.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn require_without_state_points_to_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = require(dir.path()).unwrap_err();
+        assert!(
+            matches!(&err, CtlError::Usage(m) if m.starts_with("no deployment in ") && m.ends_with(": run fpostctl init"))
+        );
+        let mut file = sample();
+        file.state = None;
+        file.save(dir.path()).unwrap();
+        let err = require(dir.path()).unwrap_err();
+        assert!(
+            matches!(&err, CtlError::Usage(m) if m == "init has not finished: run fpostctl init")
+        );
+        sample().save(dir.path()).unwrap();
+        assert!(require(dir.path()).unwrap().state.is_some());
+    }
+
+    #[test]
+    fn save_is_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        sample().save(dir.path()).unwrap();
+        sample().save(dir.path()).unwrap();
+        assert!(!dir.path().join("fpostctl.toml.tmp").exists());
+        assert!(dir.path().join("fpostctl.toml").exists());
+    }
+
+    #[test]
+    fn defaults_and_layout() {
+        let text = "proxy = \"caddy\"\nmode = \"split\"\nchannel = \"stable\"\n\n[state]\nversion = \"0.4.1\"\n";
+        let file: CtlFile = toml::from_str(text).unwrap();
+        assert_eq!(file.keep_snapshots, 5);
+        assert!(file.answers.is_none() && file.init_step.is_none());
+        assert_eq!(file.state.unwrap().previous_version, None);
+        let out = toml::to_string(&sample()).unwrap();
+        assert!(out.starts_with("proxy = \"caddy\"\n"), "{out}");
+        assert!(out.contains("\n[state]\n"), "{out}");
+    }
+}

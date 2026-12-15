@@ -1,0 +1,199 @@
+//! The command line surface: version, usage errors and argument parsing.
+
+use std::path::PathBuf;
+use std::process::Command as Process;
+
+use clap::Parser;
+use fp_ctl::cli::{Cli, Command, ConfigCmd};
+use fp_ctl::types::{Channel, DeployMode, Proxy};
+
+fn parse(args: &[&str]) -> Cli {
+    Cli::try_parse_from(std::iter::once("fpostctl").chain(args.iter().copied())).unwrap()
+}
+
+#[test]
+fn version_flag_prints_version() {
+    let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("fpostctl 0.1.0"));
+}
+
+#[test]
+fn unknown_command_exits_2() {
+    let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
+        .arg("frobnicate")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn no_command_without_tty_prints_help_exit_2() {
+    let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Usage:"));
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("error: "));
+}
+
+#[test]
+fn host_starting_with_a_dash_is_usage() {
+    let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
+        .args(["--host=-oProxyCommand=x", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn rollback_and_update_without_a_deployment_are_usage() {
+    let dir = std::env::temp_dir().join(format!("fpostctl-none-{}", std::process::id()));
+    for args in [&["rollback"][..], &["update", "--check"][..]] {
+        let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
+            .arg("--dir")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("run fpostctl init"), "{err}");
+    }
+}
+
+#[test]
+fn update_check_and_to_parse() {
+    let cli = parse(&["update", "--to", "0.4.1", "--dry-run"]);
+    assert!(cli.dry_run);
+    match cli.command {
+        Some(Command::Update {
+            check,
+            to,
+            channel,
+            image,
+        }) => {
+            assert!(!check);
+            assert_eq!(to.as_deref(), Some("0.4.1"));
+            assert_eq!(channel, None);
+            assert_eq!(image, None);
+        }
+        _ => panic!("not update"),
+    }
+    let cli = parse(&["update", "--check", "--channel", "rc"]);
+    match cli.command {
+        Some(Command::Update { check, channel, .. }) => {
+            assert!(check);
+            assert_eq!(channel, Some(Channel::Rc));
+        }
+        _ => panic!("not update"),
+    }
+}
+
+#[test]
+fn run_takes_trailing_args() {
+    let cli = parse(&["run", "--", "create-admin", "--username", "a"]);
+    match cli.command {
+        Some(Command::Run { args }) => assert_eq!(args, ["create-admin", "--username", "a"]),
+        _ => panic!("not run"),
+    }
+}
+
+#[test]
+fn global_flags_and_defaults() {
+    let cli = parse(&["status"]);
+    assert_eq!(cli.dir, PathBuf::from("/srv/featherpost"));
+    assert_eq!(cli.host, None);
+    assert!(!cli.dry_run && !cli.json && !cli.yes);
+    let cli = parse(&[
+        "--dir", "/x", "--host", "me@h", "--json", "--yes", "restart",
+    ]);
+    assert_eq!(cli.dir, PathBuf::from("/x"));
+    assert_eq!(cli.host.as_deref(), Some("me@h"));
+    assert!(cli.json && cli.yes);
+    assert!(matches!(cli.command, Some(Command::Restart)));
+}
+
+#[test]
+fn other_commands_parse() {
+    assert!(matches!(
+        parse(&["config", "check"]).command,
+        Some(Command::Config(ConfigCmd::Check))
+    ));
+    assert!(matches!(
+        parse(&["init", "--force", "--print-proxy-config"]).command,
+        Some(Command::Init {
+            force: true,
+            print_proxy_config: true
+        })
+    ));
+    match parse(&["logs", "-f", "--errors", "--since", "1h", "--caddy"]).command {
+        Some(Command::Logs {
+            follow,
+            errors,
+            since,
+            caddy,
+        }) => {
+            assert!(follow && errors && caddy);
+            assert_eq!(since.as_deref(), Some("1h"));
+        }
+        _ => panic!("not logs"),
+    }
+    match parse(&["restore", "--file", "a.tgz", "--from", "h"]).command {
+        Some(Command::Restore {
+            snapshot,
+            file,
+            from,
+        }) => {
+            assert_eq!(snapshot, None);
+            assert_eq!(file, Some(PathBuf::from("a.tgz")));
+            assert_eq!(from.as_deref(), Some("h"));
+        }
+        _ => panic!("not restore"),
+    }
+    assert!(parse(&[]).command.is_none());
+}
+
+#[test]
+fn enums_are_lowercase_in_serde() {
+    use clap::ValueEnum;
+
+    fn names<T: ValueEnum + serde::Serialize>(items: &[(T, &str)]) {
+        for (value, want) in items {
+            let cli_name = value.to_possible_value().unwrap();
+            assert_eq!(cli_name.get_name(), *want);
+            assert_eq!(serde_json::to_string(value).unwrap(), format!("\"{want}\""));
+        }
+    }
+    names(&[(Channel::Stable, "stable"), (Channel::Rc, "rc")]);
+    names(&[(DeployMode::Split, "split"), (DeployMode::Single, "single")]);
+    names(&[(Proxy::Caddy, "caddy"), (Proxy::None, "none")]);
+}
+
+#[test]
+fn status_without_a_deployment_is_usage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
+        .args(["status", "--dir"])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("fpostctl init"));
+}
+
+#[test]
+fn init_without_a_terminal_is_usage_and_writes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
+        .args(["init", "--dir"])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("init needs a terminal"));
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}

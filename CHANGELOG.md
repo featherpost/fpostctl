@@ -5,9 +5,9 @@ Releases are tagged `fpostctl-vX.Y.Z`.
 
 ## [Unreleased]
 
-## [0.1.0] - UNRELEASED-DATE
+## [0.1.0-rc.1] - 2026-12-16
 
-First release.
+First release candidate.
 
 ### Added
 
@@ -49,5 +49,5 @@ First release.
 - `--host` quotes arguments for a POSIX login shell on the server (sh, bash or
   zsh).
 
-[Unreleased]: https://github.com/featherpost/featherpost/compare/fpostctl-v0.1.0...HEAD
-[0.1.0]: https://github.com/featherpost/featherpost/releases/tag/fpostctl-v0.1.0
+[Unreleased]: https://github.com/featherpost/featherpost/compare/fpostctl-v0.1.0-rc.1...HEAD
+[0.1.0-rc.1]: https://github.com/featherpost/featherpost/releases/tag/fpostctl-v0.1.0-rc.1

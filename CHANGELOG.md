@@ -10,6 +10,8 @@ featherpost repository.
 
 - fpostctl has moved to its own repository, `featherpost/fpostctl`, and its
   releases are now tagged `vX.Y.Z` there. The package is named `fpostctl`.
+- `deploy/` is copied again from server v0.4.0-rc.5: the no-proxy Compose
+  file notes that `DEPLOY_MODE=local` ignores `X-Forwarded-For`.
 
 ## [0.1.0-rc.1] - 2026-12-16
 

@@ -6,6 +6,11 @@ featherpost repository.
 
 ## [Unreleased]
 
+### Changed
+
+- **Licence: fpostctl is now `AGPL-3.0-only`** (was MIT OR Apache-2.0), like
+  Featherpost. Releases up to 0.1.0-rc.3 keep their licence.
+
 ## [0.1.0-rc.3] - 2026-12-22
 
 ### Fixed

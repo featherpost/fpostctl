@@ -7,12 +7,12 @@ on:
   pull_request:
     paths-ignore:
       - "**/*.md"
-      - "LICENSE-*"
+      - "LICENSE*"
   push:
     branches: [main]
     paths-ignore:
       - "**/*.md"
-      - "LICENSE-*"
+      - "LICENSE*"
   schedule:
     - cron: "23 3 * * 1"
   workflow_dispatch:

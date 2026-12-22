@@ -177,3 +177,9 @@ Releases up to `0.1.0-rc.1` were tagged `fpostctl-vX.Y.Z` in the
 falls back to the embedded no-proxy Compose file when it cannot download the
 one for the running version, and the tests check fpostctl against all of them.
 Copy them again from the server repository when a server release changes them.
+
+## License
+
+fpostctl is licensed under the [GNU Affero General Public License, version 3](LICENSE) (`AGPL-3.0-only`), like Featherpost. Releases up to `0.1.0-rc.3` were released under MIT OR Apache-2.0 and stay so.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in fpostctl by you is licensed under `AGPL-3.0-only`, without any additional terms or conditions.

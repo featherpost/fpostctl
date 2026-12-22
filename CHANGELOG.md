@@ -6,6 +6,8 @@ featherpost repository.
 
 ## [Unreleased]
 
+## [0.1.0-rc.3] - 2026-12-22
+
 ### Fixed
 
 - `start` runs `docker compose up -d` for the server, so it also works when
@@ -75,6 +77,7 @@ First release candidate.
 - `--host` quotes arguments for a POSIX login shell on the server (sh, bash or
   zsh).
 
-[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.2...main
+[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.3...main
+[0.1.0-rc.3]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.3
 [0.1.0-rc.2]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.2
 [0.1.0-rc.1]: https://github.com/featherpost/featherpost/releases/tag/fpostctl-v0.1.0-rc.1

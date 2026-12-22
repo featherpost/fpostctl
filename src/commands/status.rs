@@ -19,6 +19,7 @@ pub(super) fn health_word(h: Health) -> &'static str {
         Health::Healthy => "healthy",
         Health::Starting => "starting",
         Health::Unhealthy => "unhealthy",
+        Health::Stopped => "stopped",
         Health::Missing => "not running",
     }
 }
@@ -191,7 +192,7 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     }
     for p in &aside {
         ui.warn(&format!(
-            "data moved aside by a rollback: {} \u{2014} remove it when you no longer need it",
+            "data moved aside when a snapshot was put back: {} \u{2014} remove it when you no longer need it",
             p.display()
         ));
     }
@@ -313,12 +314,38 @@ mod tests {
             "Last snapshot: 20261213-100000-manual",
             "TLS: valid",
             "Update: 0.4.3 is available",
-            "warning: data moved aside by a rollback:",
+            "warning: data moved aside when a snapshot was put back:",
             "remove it when you no longer need it",
         ] {
             assert!(out.contains(want), "missing `{want}` in:\n{out}");
         }
         assert!(!out.contains("hunter2"), "{out}");
+    }
+
+    #[test]
+    fn a_stopped_container_reads_stopped_not_its_last_health() {
+        let (_t, dir) = deployment(5);
+        let r = FakeRunner::new();
+        // Docker keeps the last health status of a container that has exited.
+        r.on(
+            "docker compose",
+            ok("{\"Service\":\"featherpost\",\"State\":\"exited\",\"Health\":\"unhealthy\",\"RunningFor\":\"3 hours ago\"}\n"),
+        );
+        r.on("docker run", ok(DF));
+        r.on("docker run", ok("5120\n"));
+        r.on("cat /proc/meminfo", ok(MEMINFO));
+        r.on_http("https://", Err("connection refused".into()));
+        let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+        run(&mut Ctx {
+            dir,
+            r: &r,
+            ui: &mut ui,
+            dry_run: false,
+        })
+        .unwrap();
+        let out = cap.out();
+        assert!(out.contains("Container: stopped"), "{out}");
+        assert!(!out.contains("unhealthy"), "{out}");
     }
 
     #[test]
@@ -336,7 +363,7 @@ mod tests {
         .unwrap();
         let out = cap.out();
         assert!(
-            out.contains("update check: unavailable (GitHub: HTTP 403)"),
+            out.contains("update check: unavailable (GitHub: HTTP 403 for "),
             "{out}"
         );
         assert!(out.contains("Version: 0.4.2"), "{out}");

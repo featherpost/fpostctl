@@ -42,10 +42,10 @@ pub fn start(ctx: &mut Ctx) -> Result<()> {
     load(ctx)?;
     let c = Compose::new(ctx.r, &ctx.dir);
     if ctx.dry_run {
-        plan(ctx, &restart_plan(&c, &["start"]));
+        plan(ctx, &restart_plan(&c, &["up", "-d"]));
         return Ok(());
     }
-    c.start(APP)?;
+    c.up_service(APP)?;
     c.wait_healthy(APP, ctx.ui)?;
     ctx.ui.outro_ok("The server is running");
     Ok(())
@@ -454,6 +454,30 @@ mod tests {
             calls[0].ends_with(" up -d --force-recreate featherpost"),
             "{calls:?}"
         );
+        assert!(calls[1].contains(" ps "), "{calls:?}");
+    }
+
+    #[test]
+    fn start_creates_the_container_when_there_is_none() {
+        let (_t, dir) = deployment(5);
+        let r = FakeRunner::new();
+        r.on(
+            &format!("docker compose --project-directory {} ps", dir.display()),
+            ok(HEALTHY),
+        );
+        r.on("docker", ok(""));
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+        start(&mut Ctx {
+            dir: dir.clone(),
+            r: &r,
+            ui: &mut ui,
+            dry_run: false,
+        })
+        .unwrap();
+        let calls = r.calls();
+        // `up -d`, not `compose start`: it also works before the first start and after
+        // `docker compose down`, and leaves a running container alone.
+        assert!(calls[0].ends_with(" up -d featherpost"), "{calls:?}");
         assert!(calls[1].contains(" ps "), "{calls:?}");
     }
 

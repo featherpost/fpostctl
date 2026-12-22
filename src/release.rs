@@ -23,9 +23,20 @@ fn get(r: &dyn Runner, url: &str) -> Result<String> {
         .http_get(url, None)
         .map_err(|e| CtlError::Failed(format!("GitHub unreachable: {e}")))?;
     if resp.status != 200 {
-        return Err(CtlError::Failed(format!("GitHub: HTTP {}", resp.status)));
+        return Err(CtlError::Failed(http_error(resp.status, url)));
     }
     Ok(resp.body)
+}
+
+/// The message for a GitHub answer other than 200: the status, the address asked, and the
+/// likely reason for the two answers people meet.
+fn http_error(status: u16, url: &str) -> String {
+    let why = match status {
+        404 => ": not found (the repository may be private, or the version not published)",
+        403 | 429 => ": refused (GitHub's rate limit for this address, try again later)",
+        _ => "",
+    };
+    format!("GitHub: HTTP {status} for {url}{why}")
 }
 
 /// Published server releases, newest first. Other tags (`fp-theme-kit-v...`, `fpostctl-v...`)
@@ -229,9 +240,40 @@ mod tests {
             }),
         );
         match list(&r) {
-            Err(CtlError::Failed(m)) => assert_eq!(m, "GitHub: HTTP 403"),
+            Err(CtlError::Failed(m)) => assert_eq!(
+                m,
+                format!(
+                    "GitHub: HTTP 403 for {URL}?per_page=50: refused (GitHub's rate limit for this address, try again later)"
+                )
+            ),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn not_found_names_the_address_and_the_likely_reason() {
+        let r = FakeRunner::new();
+        r.on_http(
+            URL,
+            Ok(HttpResp {
+                status: 404,
+                body: "Not Found".into(),
+                millis: 1,
+            }),
+        );
+        match list(&r) {
+            Err(CtlError::Failed(m)) => assert_eq!(
+                m,
+                format!(
+                    "GitHub: HTTP 404 for {URL}?per_page=50: not found (the repository may be private, or the version not published)"
+                )
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            http_error(500, "https://x"),
+            "GitHub: HTTP 500 for https://x"
+        );
     }
 
     #[test]

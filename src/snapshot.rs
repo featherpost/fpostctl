@@ -32,8 +32,15 @@ const MOVE_SCRIPT: &str = "set -e; for f in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; 
 const UNPACK_SCRIPT: &str = "set -e; [ -z \"$(ls -A /data)\" ] || \
      { echo \"the data folder is not empty; not unpacking over it\" >&2; exit 1; }; \
      tar -xzpf /in/files.tar.gz -C /data; tar -xzpf /in/db.tar.gz -C /data";
-/// The reason of the folders `restore` moves the current data into.
-const ASIDE_REASON: &str = "before-rollback";
+/// The reason of the folders a restore (`restore`, `rollback`, an update that rolls back)
+/// moves the current data into.
+const ASIDE_REASON: &str = "before-restore";
+/// The same folders as named up to 0.1.0-rc.2, still recognised.
+const OLD_ASIDE_REASON: &str = "before-rollback";
+
+fn is_aside(reason: &str) -> bool {
+    reason == ASIDE_REASON || reason == OLD_ASIDE_REASON
+}
 
 /// One snapshot folder.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -327,7 +334,7 @@ pub fn list(dir: &Path) -> Result<Vec<Snapshot>> {
     Ok(named_folders(dir)?
         .into_iter()
         .filter(|(path, _, reason)| {
-            reason != ASIDE_REASON && ARCHIVES.iter().all(|a| path.join(a).is_file())
+            !is_aside(reason) && ARCHIVES.iter().all(|a| path.join(a).is_file())
         })
         .map(|(path, name, reason)| Snapshot {
             bytes: size_of(&path),
@@ -338,11 +345,12 @@ pub fn list(dir: &Path) -> Result<Vec<Snapshot>> {
         .collect())
 }
 
-/// The `<stamp>-before-rollback` folders a restore moved data into, newest first.
+/// The `<stamp>-before-restore` folders (`-before-rollback` before 0.1.0-rc.3) a restore
+/// moved data into, newest first.
 pub fn list_aside(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(named_folders(dir)?
         .into_iter()
-        .filter(|(_, _, reason)| reason == ASIDE_REASON)
+        .filter(|(_, _, reason)| is_aside(reason))
         .map(|(path, _, _)| path)
         .collect())
 }
@@ -370,7 +378,7 @@ pub fn prune(r: &dyn Runner, dir: &Path, keep: u32, protect: &[&str]) -> Result<
 }
 
 /// Put a snapshot's data back: stop the app, move the current data aside into
-/// `snapshots/<stamp>-before-rollback/data/`, unpack, start and wait for health. Once the data
+/// `snapshots/<stamp>-before-restore/data/`, unpack, start and wait for health. Once the data
 /// is moved nothing is ever deleted: a failure names both folders. The configuration is the
 /// caller's (see `rollback::put_back_snapshot`), so the container can be recreated first.
 pub fn restore(
@@ -752,7 +760,7 @@ mod tests {
         healthy(&r, &dir);
         r.on("docker", ok(""));
         restore(&Compose::new(&r, &dir), &dir, &data, &snap, &mut ui).unwrap();
-        let aside = dir.join("snapshots/20261214-114500-before-rollback");
+        let aside = dir.join("snapshots/20261214-114500-before-restore");
         assert_eq!(mode_of(&aside), 0o700);
         assert_eq!(mode_of(&aside.join("data")), 0o700);
     }
@@ -867,16 +875,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         make(dir, "20261201-090000-manual");
+        // The name up to 0.1.0-rc.2 and the current one.
         for n in [
             "20261203-000000-before-rollback",
-            "20261205-000000-before-rollback",
+            "20261205-000000-before-restore",
         ] {
             fs::create_dir_all(dir.join("snapshots").join(n).join("data")).unwrap();
         }
         assert_eq!(
             list_aside(dir).unwrap(),
             vec![
-                dir.join("snapshots/20261205-000000-before-rollback"),
+                dir.join("snapshots/20261205-000000-before-restore"),
                 dir.join("snapshots/20261203-000000-before-rollback"),
             ]
         );
@@ -939,7 +948,7 @@ mod tests {
         list(dir).unwrap().remove(0)
     }
 
-    const ASIDE: &str = "snapshots/20261214-114500-before-rollback/data";
+    const ASIDE: &str = "snapshots/20261214-114500-before-restore/data";
 
     /// Nothing was deleted: the moved-aside folder, the snapshot and its archives remain.
     fn nothing_deleted(dir: &Path, snap: &Snapshot) {

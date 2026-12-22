@@ -1,4 +1,5 @@
-# cargo-deny: keep dependencies compatible with "MIT OR Apache-2.0".
+# cargo-deny: keep dependencies permissive. fpostctl itself is
+# AGPL-3.0-only (`publish = false`, so it is not checked against the list).
 # https://embarkstudios.github.io/cargo-deny/
 
 [graph]
@@ -29,6 +30,9 @@ exceptions = [
     # root certificates that ureq uses for TLS
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
 ]
+
+[licenses.private]
+ignore = true
 
 [bans]
 multiple-versions = "allow"

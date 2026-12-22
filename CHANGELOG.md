@@ -1,8 +1,8 @@
 # Changelog
 
 All notable changes to `fpostctl` are listed here. Releases are tagged
-`vX.Y.Z`; releases up to `0.1.0-rc.1` were tagged `fpostctl-vX.Y.Z` in the
-featherpost repository.
+`vX.Y.Z`. 0.1.0-rc.1 was built in the featherpost repository; its release has
+been removed, so the first one to download is 0.1.0-rc.2.
 
 ## [Unreleased]
 
@@ -41,7 +41,7 @@ featherpost repository.
 - `deploy/` is copied again from server v0.4.0-rc.5: the no-proxy Compose
   file notes that `DEPLOY_MODE=local` ignores `X-Forwarded-For`.
 
-## [0.1.0-rc.1] - 2026-12-16
+## 0.1.0-rc.1 - 2026-12-16
 
 First release candidate.
 
@@ -77,7 +77,7 @@ First release candidate.
 - Secrets (`SESSION_SECRET` and every key that looks like one) show as `set` or
   `missing`, never their value, also with `--json`.
 - Prebuilt binaries for Linux (x86_64 and aarch64, static) and Apple silicon
-  Macs, with `SHA256SUMS`, on the releases tagged `fpostctl-vX.Y.Z`.
+  Macs, with `SHA256SUMS`.
 
 ### Limits
 
@@ -88,4 +88,3 @@ First release candidate.
 [Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.3...main
 [0.1.0-rc.3]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.3
 [0.1.0-rc.2]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.2
-[0.1.0-rc.1]: https://github.com/featherpost/featherpost/releases/tag/fpostctl-v0.1.0-rc.1

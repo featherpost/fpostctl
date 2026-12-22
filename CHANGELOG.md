@@ -6,6 +6,8 @@ featherpost repository.
 
 ## [Unreleased]
 
+## [0.1.0-rc.2] - 2026-12-22
+
 ### Changed
 
 - fpostctl has moved to its own repository, `featherpost/fpostctl`, and its
@@ -57,5 +59,6 @@ First release candidate.
 - `--host` quotes arguments for a POSIX login shell on the server (sh, bash or
   zsh).
 
-[Unreleased]: https://github.com/featherpost/fpostctl/commits/main
+[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.2...main
+[0.1.0-rc.2]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.2
 [0.1.0-rc.1]: https://github.com/featherpost/featherpost/releases/tag/fpostctl-v0.1.0-rc.1

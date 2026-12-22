@@ -167,8 +167,8 @@ builds the binaries and the GitHub release:
    `SHA256SUMS` and the changelog section. A tag with a dash, such as
    `v0.2.0-rc.1`, makes a pre-release.
 
-Releases up to `0.1.0-rc.1` were tagged `fpostctl-vX.Y.Z` in the
-[featherpost](https://github.com/featherpost/featherpost/releases) repository.
+0.1.0-rc.1 was built in the featherpost repository; its release has been
+removed. Every release since 0.1.0-rc.2 is on this repository's releases page.
 
 ## Deployment files
 

@@ -6,6 +6,22 @@ featherpost repository.
 
 ## [Unreleased]
 
+### Fixed
+
+- `start` runs `docker compose up -d` for the server, so it also works when
+  there is no container yet (before the first start, or after
+  `docker compose down`); it used to fail with "no container to start".
+- `status` shows `Container: stopped` for a container that has exited
+  instead of the last health status Docker keeps for it (`unhealthy`).
+- A failed GitHub request names the address it asked and, for 404 and
+  403/429, the likely reason (a private repository or a version not
+  published; the rate limit), instead of only `GitHub: HTTP 404`.
+- The folder a restore moves the current data into is named
+  `<stamp>-before-restore`, and `status` says the data was moved aside when
+  a snapshot was put back: the same step serves `restore`, `rollback` and an
+  update that rolls back. Folders named `-before-rollback` by earlier
+  versions are still listed and never pruned.
+
 ## [0.1.0-rc.2] - 2026-12-22
 
 ### Changed

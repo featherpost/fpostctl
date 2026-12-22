@@ -22,6 +22,9 @@ pub enum Health {
     Healthy,
     Starting,
     Unhealthy,
+    /// The container exists but has exited (after `stop`, or it crashed). Docker keeps the
+    /// last health status of such a container, so this is read from its state first.
+    Stopped,
     Missing,
 }
 
@@ -98,6 +101,12 @@ impl<'a> Compose<'a> {
         self.run_ok(&["start", service]).map(drop)
     }
 
+    /// `up -d <service>`: starts a stopped container, and creates it when there is none
+    /// (before the first start, or after `docker compose down`), which `start` cannot.
+    pub fn up_service(&self, service: &str) -> Result<()> {
+        self.run_ok(&["up", "-d", service]).map(drop)
+    }
+
     /// `up -d --force-recreate <service>`: unlike `compose restart`, the new container reads
     /// the current `.env` and Compose file.
     pub fn recreate(&self, service: &str) -> Result<()> {
@@ -131,6 +140,7 @@ impl<'a> Compose<'a> {
                     return Ok(());
                 }
                 Health::Unhealthy => break format!("{service} is unhealthy"),
+                Health::Stopped => break format!("{service} stopped"),
                 Health::Starting | Health::Missing if waited >= HEALTH_TIMEOUT => {
                     let state = if health == Health::Missing {
                         "no container"
@@ -210,6 +220,7 @@ fn parse_health(service: &str, text: &str) -> Result<Health> {
             field(item, "Health").as_str(),
             field(item, "State").as_str(),
         ) {
+            (_, "exited" | "dead") => Health::Stopped,
             ("healthy", _) => Health::Healthy,
             ("unhealthy", _) => Health::Unhealthy,
             ("starting", _) => Health::Starting,
@@ -330,7 +341,12 @@ mod tests {
         assert_eq!(parse_health(APP, empty).unwrap(), Health::Starting);
         assert_eq!(parse_health("caddy", line).unwrap(), Health::Healthy);
         let exited = "{\"Service\":\"featherpost\",\"State\":\"exited\",\"Health\":\"\"}";
-        assert_eq!(parse_health(APP, exited).unwrap(), Health::Unhealthy);
+        assert_eq!(parse_health(APP, exited).unwrap(), Health::Stopped);
+        // A stopped container keeps its last health status: the state wins.
+        let stopped = "{\"Service\":\"featherpost\",\"State\":\"exited\",\"Health\":\"unhealthy\"}";
+        assert_eq!(parse_health(APP, stopped).unwrap(), Health::Stopped);
+        let dead = "{\"Service\":\"featherpost\",\"State\":\"dead\",\"Health\":\"healthy\"}";
+        assert_eq!(parse_health(APP, dead).unwrap(), Health::Stopped);
         let restarting = "{\"Service\":\"featherpost\",\"State\":\"restarting\",\"Health\":\"\"}";
         assert_eq!(parse_health(APP, restarting).unwrap(), Health::Starting);
         assert!(parse_health(APP, "not json").is_err());

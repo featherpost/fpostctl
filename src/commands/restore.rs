@@ -425,7 +425,7 @@ mod tests {
         let calls = r.calls();
         let has = |p: &str| calls.iter().any(|c| c.contains(p));
         assert!(has(" stop featherpost"), "{calls:?}");
-        assert!(has("-before-rollback"), "{calls:?}");
+        assert!(has("-before-restore"), "{calls:?}");
         assert!(has(" start featherpost"), "{calls:?}");
     }
 
@@ -608,7 +608,7 @@ mod tests {
         let err = local_go(&dir, &r, &mut |_, _| Ok(true)).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("Nothing was deleted"), "{msg}");
-        assert!(msg.contains("-before-rollback"), "{msg}");
+        assert!(msg.contains("-before-restore"), "{msg}");
         let labels = r.labels();
         assert!(!labels.contains(&"up"), "{labels:?}");
         assert_eq!(state(&dir).version, "0.4.2");

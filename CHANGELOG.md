@@ -6,6 +6,12 @@ featherpost repository.
 
 ## [Unreleased]
 
+### Changed
+
+- `deploy/` copies the server's deployment files again: the Caddyfiles no
+  longer say to raise Caddy's body limit with the upload limits in Settings,
+  and `.env.example` shows `CADDYFILE=./Caddyfile.single` for single mode.
+
 ## [0.1.0-rc.3] - 2026-12-22
 
 ### Fixed

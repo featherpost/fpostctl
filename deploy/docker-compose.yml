@@ -1,0 +1,85 @@
+# Featherpost + Caddy (automatic HTTPS). For an empty VPS.
+#
+#   cp .env.example .env && $EDITOR .env
+#   docker compose up -d
+#
+# For `single` mode, set CADDYFILE=./Caddyfile.single in .env.
+# If you already run a reverse proxy, use docker-compose.no-proxy.yml instead.
+
+services:
+  featherpost:
+    image: ${FEATHERPOST_IMAGE:-ghcr.io/featherpost/featherpost}:${FEATHERPOST_VERSION:-0.4}
+    restart: unless-stopped
+    env_file: .env
+    # Backups (set these in .env; see the README environment table):
+    #   GOOGLE_CLIENT_ID=...
+    #   GOOGLE_CLIENT_SECRET=...
+    #   BACKUP_S3_ENDPOINT=https://<account>.r2.cloudflarestorage.com
+    #   BACKUP_S3_BUCKET=my-blog-backups
+    #   BACKUP_S3_REGION=auto
+    #   BACKUP_S3_ACCESS_KEY=...
+    #   BACKUP_S3_SECRET_KEY=...
+    #   BACKUP_S3_PREFIX=featherpost/
+    #   BACKUP_PASSPHRASE=at-least-12-characters
+    volumes:
+      - ${DATA_PATH:-/srv/featherpost/data}:/data
+    read_only: true
+    # The app needs no Linux capability (it runs as an unprivileged user
+    # on port 3000) and never gains one.
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # Shutdown gives requests and background jobs 5 s each, then closes
+    # the database; Docker's default of 10 s is too tight for both.
+    stop_grace_period: 30s
+    tmpfs:
+      # Small on purpose: it counts against the memory limit. SQLite writes
+      # its temporary files under /data/tmp (SQLITE_TMPDIR in the image).
+      - /tmp:size=16m
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+          pids: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    # A minor version, updated by Dependabot: a new major or minor Caddy
+    # is a change to review, not something a restart picks up.
+    image: caddy:2.11-alpine
+    restart: unless-stopped
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    # Only what the Caddyfiles read, from .env: never the app's secrets.
+    environment:
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      PUBLIC_HOST: ${PUBLIC_HOST:-}
+      ADMIN_HOST: ${ADMIN_HOST:-}
+      PAGES_HOST: ${PAGES_HOST:-}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ${CADDYFILE:-./Caddyfile.split}:/etc/caddy/Caddyfile:ro
+      - ./caddy.d:/etc/caddy/custom:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - featherpost
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  caddy_data:
+  caddy_config:

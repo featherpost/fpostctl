@@ -12,8 +12,8 @@ use std::collections::VecDeque;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-const ENV_EXAMPLE: &str = include_str!("../../../../../deploy/.env.example");
-const NO_PROXY: &str = include_str!("../../../../../deploy/docker-compose.no-proxy.yml");
+const ENV_EXAMPLE: &str = include_str!("../../../deploy/.env.example");
+const NO_PROXY: &str = include_str!("../../../deploy/docker-compose.no-proxy.yml");
 const RELEASES: &str = "https://api.github.com/repos/featherpost/featherpost/releases";
 const HEALTHY: &str =
     "{\"Service\":\"featherpost\",\"State\":\"running\",\"Health\":\"healthy\"}\n";

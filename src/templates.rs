@@ -199,11 +199,11 @@ mod tests {
     use crate::runner::HttpResp;
     use crate::runner::fake::FakeRunner;
 
-    const SPLIT: &str = include_str!("../../../deploy/Caddyfile.split");
-    const SINGLE: &str = include_str!("../../../deploy/Caddyfile.single");
-    const COMPOSE: &str = include_str!("../../../deploy/docker-compose.yml");
-    const NO_PROXY: &str = include_str!("../../../deploy/docker-compose.no-proxy.yml");
-    const ENV_EXAMPLE: &str = include_str!("../../../deploy/.env.example");
+    const SPLIT: &str = include_str!("../deploy/Caddyfile.split");
+    const SINGLE: &str = include_str!("../deploy/Caddyfile.single");
+    const COMPOSE: &str = include_str!("../deploy/docker-compose.yml");
+    const NO_PROXY: &str = include_str!("../deploy/docker-compose.no-proxy.yml");
+    const ENV_EXAMPLE: &str = include_str!("../deploy/.env.example");
 
     fn ok(body: &str) -> std::result::Result<HttpResp, String> {
         Ok(HttpResp {

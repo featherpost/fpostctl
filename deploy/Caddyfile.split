@@ -1,0 +1,44 @@
+# DEPLOY_MODE=split: three hosts. Values come from .env.
+{
+	email {$ACME_EMAIL}
+}
+
+(common) {
+	encode zstd gzip
+	header {
+		-Server
+		# No includeSubDomains: PUBLIC_HOST may be the bare domain, and that
+		# would force https on every other name under it for a year.
+		Strict-Transport-Security "max-age=31536000"
+	}
+}
+
+# Public blog, themes and stored images (/media/, headers set by the app).
+{$PUBLIC_HOST} {
+	import /etc/caddy/custom/*.caddy
+	import common
+	reverse_proxy featherpost:3000
+}
+
+# Admin (session cookies live only on this host).
+{$ADMIN_HOST} {
+	import /etc/caddy/custom/*.caddy
+	import common
+	# Optional: allow only your own IP addresses.
+	# @blocked not remote_ip 203.0.113.7/32
+	# respond @blocked 403
+	# Must exceed the largest upload limit (zip: 100 MB) plus multipart overhead.
+	# Raise it if you raise the upload limits in Settings.
+	request_body {
+		max_size 110MB
+	}
+	reverse_proxy featherpost:3000
+}
+
+# Static HTML posts: a separate origin so their scripts cannot reach the blog or admin.
+# The app serves only published pages here and sets the isolation headers itself.
+{$PAGES_HOST} {
+	import /etc/caddy/custom/*.caddy
+	import common
+	reverse_proxy featherpost:3000
+}

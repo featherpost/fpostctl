@@ -1,4 +1,4 @@
-# fp-ctl
+# fpostctl
 
 `fpostctl` deploys and operates a Featherpost server that runs with Docker
 Compose. It writes the deployment folder, starts the server, updates it to a
@@ -12,8 +12,7 @@ and every other key that looks like a secret shows as `set` or `missing`.
 ## Install
 
 Download the file for your machine from the
-[releases](https://github.com/featherpost/featherpost/releases) of tags named
-`fpostctl-vX.Y.Z`, check it against `SHA256SUMS`, and unpack it:
+[releases](https://github.com/featherpost/fpostctl/releases), check it against `SHA256SUMS`, and unpack it:
 
 | Machine | File |
 |---------|------|
@@ -31,7 +30,7 @@ fpostctl --version
 Or build it from a checkout of the repository:
 
 ```bash
-cargo install --locked --path crates/fp-ctl
+cargo install --locked --path .
 ```
 
 The server needs Docker with the Compose plugin. The Linux binaries are
@@ -155,6 +154,26 @@ shells are not supported.
 
 ## Releases
 
-Tag `fpostctl-vX.Y.Z` builds the binaries and the release. See
-[releasing](../../docs/releasing.md). Changes are listed in the
-[changelog](CHANGELOG.md).
+`fpostctl` has its own version, apart from the server's. A tag `vX.Y.Z`
+builds the binaries and the GitHub release:
+
+1. Set `version` in `Cargo.toml`, rename the `[Unreleased]` section of the
+   [changelog](CHANGELOG.md) to the version and date, and merge.
+2. Create a signed tag on that commit and push it:
+   `git tag -s vX.Y.Z && git push origin vX.Y.Z`.
+3. The release workflow stops unless the tag matches `Cargo.toml` and every
+   check passes, then builds each target on a machine of its own kind, runs
+   `fpostctl --version` from each archive, and publishes the archives,
+   `SHA256SUMS` and the changelog section. A tag with a dash, such as
+   `v0.2.0-rc.1`, makes a pre-release.
+
+Releases up to `0.1.0-rc.1` were tagged `fpostctl-vX.Y.Z` in the
+[featherpost](https://github.com/featherpost/featherpost/releases) repository.
+
+## Deployment files
+
+`deploy/` holds copies of the server's deployment files (Compose, Caddy,
+`.env.example`) from the newest server release fpostctl knows. `config check`
+falls back to the embedded no-proxy Compose file when it cannot download the
+one for the running version, and the tests check fpostctl against all of them.
+Copy them again from the server repository when a server release changes them.

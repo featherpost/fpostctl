@@ -482,7 +482,7 @@ pub fn write_private(path: &Path, text: &str) -> crate::error::Result<()> {
 mod tests {
     use super::*;
 
-    const EXAMPLE: &str = include_str!("../../../deploy/.env.example");
+    const EXAMPLE: &str = include_str!("../deploy/.env.example");
 
     fn good() -> EnvFile {
         EnvFile::parse(&format!(

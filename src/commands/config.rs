@@ -14,7 +14,7 @@ use crate::types::{DeployMode, Proxy};
 use crate::ui::Mode;
 
 /// The no-proxy Compose file of the newest release known when fpostctl was built.
-const EMBEDDED_NO_PROXY: &str = include_str!("../../../../deploy/docker-compose.no-proxy.yml");
+const EMBEDDED_NO_PROXY: &str = include_str!("../../deploy/docker-compose.no-proxy.yml");
 
 fn finding(level: Level, key: &str, message: impl Into<String>) -> Finding {
     Finding {

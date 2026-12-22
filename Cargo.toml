@@ -1,12 +1,12 @@
 [package]
-name = "fp-ctl"
+name = "fpostctl"
 version = "0.1.0-rc.1"
-edition.workspace = true
-rust-version.workspace = true
+edition = "2024"
+rust-version = "1.100"
 description = "fpostctl: deploy and operate a Featherpost server with Docker Compose."
-license.workspace = true
-repository.workspace = true
-publish.workspace = true
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/featherpost/fpostctl"
+publish = false
 
 [lib]
 name = "fp_ctl"
@@ -17,20 +17,25 @@ name = "fpostctl"
 path = "src/main.rs"
 
 [dependencies]
-clap.workspace = true
+clap = { version = "4.6.10", features = ["derive"] }
 cliclack = "0.5.8"
 console = "0.16.8"
-getrandom.workspace = true
+getrandom = "0.4.4"
 indicatif = "0.18.6"
-jiff.workspace = true
-rustls.workspace = true
-serde.workspace = true
+jiff = { version = "1.1.1", features = ["tzdb-bundle-always"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0.229", features = ["derive"] }
 semver = "1"
-serde_json.workspace = true
-thiserror.workspace = true
-toml.workspace = true
-ureq.workspace = true
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+toml = "1.2.3"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 similar = "3.3.0"
 
 [dev-dependencies]
-tempfile.workspace = true
+tempfile = "3.27.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

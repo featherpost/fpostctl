@@ -1,9 +1,15 @@
 # Changelog
 
-All notable changes to `fp-ctl` (the `fpostctl` binary) are listed here.
-Releases are tagged `fpostctl-vX.Y.Z`.
+All notable changes to `fpostctl` are listed here. Releases are tagged
+`vX.Y.Z`; releases up to `0.1.0-rc.1` were tagged `fpostctl-vX.Y.Z` in the
+featherpost repository.
 
 ## [Unreleased]
+
+### Changed
+
+- fpostctl has moved to its own repository, `featherpost/fpostctl`, and its
+  releases are now tagged `vX.Y.Z` there. The package is named `fpostctl`.
 
 ## [0.1.0-rc.1] - 2026-12-16
 
@@ -49,5 +55,5 @@ First release candidate.
 - `--host` quotes arguments for a POSIX login shell on the server (sh, bash or
   zsh).
 
-[Unreleased]: https://github.com/featherpost/featherpost/compare/fpostctl-v0.1.0-rc.1...HEAD
+[Unreleased]: https://github.com/featherpost/fpostctl/commits/main
 [0.1.0-rc.1]: https://github.com/featherpost/featherpost/releases/tag/fpostctl-v0.1.0-rc.1

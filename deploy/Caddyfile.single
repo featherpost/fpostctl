@@ -1,0 +1,25 @@
+# DEPLOY_MODE=single: one host. Admin under /admin, static HTML posts under /p/.
+{
+	email {$ACME_EMAIL}
+}
+
+{$PUBLIC_HOST} {
+	import /etc/caddy/custom/*.caddy
+	encode zstd gzip
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000"
+	}
+
+	# Everything goes to the app: HTML posts under /p/ (served with a CSP
+	# sandbox, so they run in an opaque origin even when opened directly)
+	# and stored images under /media/ (the app sets their headers).
+	handle {
+		# Must exceed the largest upload limit (zip: 100 MB) plus multipart overhead.
+		# Raise it if you raise the upload limits in Settings.
+		request_body {
+			max_size 110MB
+		}
+		reverse_proxy featherpost:3000
+	}
+}

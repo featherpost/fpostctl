@@ -1,0 +1,7 @@
+# Pin the toolchain so local builds and CI use the same compiler.
+# Bump together with `rust-version` in Cargo.toml and `toolchain:` in
+# .github/workflows/ci.yml and release.yml.
+[toolchain]
+channel = "1.100"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

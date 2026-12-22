@@ -1,0 +1,53 @@
+# Featherpost only, for servers that already run a reverse proxy
+# (Nginx, Traefik, Nginx Proxy Manager, Cloudflare Tunnel, ...).
+#
+# Your proxy must:
+#   - forward PUBLIC_HOST and ADMIN_HOST to 127.0.0.1:3000 and keep the original Host header;
+#   - set X-Forwarded-For to the real client address, replacing any value the client sent
+#     (Nginx: proxy_set_header X-Forwarded-For $remote_addr;). Sign-in rate limiting
+#     trusts the last X-Forwarded-For entry; a client-supplied one would bypass the IP lock;
+#   - forward PAGES_HOST (split) or /p/ (single) to the app like the other routes: the app
+#     serves HTML posts itself, with their isolation headers (no static serving for pages);
+#   - forward /media/ to the app like the rest: it serves stored images with their headers
+#     (no static file serving from $DATA_PATH);
+#   - accept request bodies up to 110 MB and stream them, with time to send them: an HTML
+#     post can be a 100 MiB zip, an import a folder of images. Nginx (its default is 1m):
+#       client_max_body_size 110m;
+#       proxy_request_buffering off;
+#       proxy_read_timeout 300s;
+#       proxy_send_timeout 300s;
+#     Cloudflare's free plan (its proxy and Tunnel alike) stops bodies at 100 MB: keep HTML
+#     post zips under that, or set the admin host's DNS record to "DNS only".
+
+services:
+  featherpost:
+    image: ${FEATHERPOST_IMAGE:-ghcr.io/featherpost/featherpost}:${FEATHERPOST_VERSION:-0.4}
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ${DATA_PATH:-/srv/featherpost/data}:/data
+    read_only: true
+    # The app needs no Linux capability (it runs as an unprivileged user
+    # on port 3000) and never gains one.
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # Shutdown gives requests and background jobs 5 s each, then closes
+    # the database; Docker's default of 10 s is too tight for both.
+    stop_grace_period: 30s
+    tmpfs:
+      # Small on purpose: it counts against the memory limit. SQLite writes
+      # its temporary files under /data/tmp (SQLITE_TMPDIR in the image).
+      - /tmp:size=16m
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+          pids: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

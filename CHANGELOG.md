@@ -6,6 +6,14 @@ been removed, so the first one to download is 0.1.0-rc.2.
 
 ## [Unreleased]
 
+### Added
+
+- Snapshots keep `docker-compose.override.yml` when there is one, and
+  `rollback` puts it back: it publishes the app or Caddy on more addresses and
+  ports (see README "More addresses and ports"). fpostctl never writes it.
+- `deploy/` copies the server's new `docker-compose.override.example.yml`, and
+  the Compose files point to it.
+
 ## [0.1.0-rc.4] - 2026-12-22
 
 ### Changed

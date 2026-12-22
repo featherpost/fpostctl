@@ -19,6 +19,9 @@
 #       proxy_send_timeout 300s;
 #     Cloudflare's free plan (its proxy and Tunnel alike) stops bodies at 100 MB: keep HTML
 #     post zips under that, or set the admin host's DNS record to "DNS only".
+#
+# The app is published on 127.0.0.1:3000 only. A proxy on another server, or
+# more addresses and ports: see docker-compose.override.example.yml.
 
 services:
   featherpost:

@@ -186,10 +186,15 @@ fn inside(raw: &str) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
-/// What phase 3 copies: `.env`, `docker-compose.yml`, and with Caddy as the proxy the
-/// Caddyfile in use and `caddy.d/`.
+/// What phase 3 copies: `.env`, `docker-compose.yml`, the user's
+/// `docker-compose.override.yml` (more addresses and ports) when there is one, and with
+/// Caddy as the proxy the Caddyfile in use and `caddy.d/`.
 fn config_files(dir: &Path, ui: &mut Ui) -> Vec<PathBuf> {
-    let mut files = vec![PathBuf::from(".env"), PathBuf::from("docker-compose.yml")];
+    let mut files = vec![
+        PathBuf::from(".env"),
+        PathBuf::from("docker-compose.yml"),
+        PathBuf::from(OVERRIDE),
+    ];
     let proxy = CtlFile::load(dir).ok().flatten().map(|f| f.proxy);
     if proxy == Some(Proxy::Caddy) {
         let env = fs::read_to_string(dir.join(".env")).unwrap_or_default();
@@ -494,6 +499,10 @@ const OWNER_CADDY: &str = "caddy.d";
 /// Copy the files under `config/` back to the deployment folder (write then rename): `.env`,
 /// the Compose file and the Caddyfile. `caddy.d/` belongs to the owner and is left alone, as
 /// are files the snapshot does not hold.
+/// The user's Compose override, read by `docker compose` beside `docker-compose.yml`.
+/// fpostctl never writes it; snapshots keep it so a rollback puts it back.
+const OVERRIDE: &str = "docker-compose.override.yml";
+
 pub(crate) fn put_back_config(src: &Path, dir: &Path, rel: &Path) -> Result<()> {
     let here = src.join(rel);
     if !here.exists() {
@@ -1021,6 +1030,24 @@ mod tests {
             fs::read_to_string(dir.join("caddy.d/site.caddy")).unwrap(),
             "# mine\n"
         );
+    }
+
+    #[test]
+    fn snapshot_keeps_the_compose_override_and_rollback_puts_it_back() {
+        let (_tmp, dir, data) = deployment();
+        let ports = "services:\n  featherpost:\n    ports:\n      - \"10.0.0.5:3000:3000\"\n";
+        fs::write(dir.join(OVERRIDE), ports).unwrap();
+        let r = FakeRunner::new();
+        r.on("docker", ok(""));
+        let c = Compose::new(&r, &dir);
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+        let snap = create(&c, &dir, &data, "before-update", &mut ui).unwrap();
+        let cfg = snap.path.join("config");
+        assert_eq!(fs::read_to_string(cfg.join(OVERRIDE)).unwrap(), ports);
+
+        fs::write(dir.join(OVERRIDE), "changed\n").unwrap();
+        put_back_config(&cfg, &dir, Path::new("")).unwrap();
+        assert_eq!(fs::read_to_string(dir.join(OVERRIDE)).unwrap(), ports);
     }
 
     #[test]

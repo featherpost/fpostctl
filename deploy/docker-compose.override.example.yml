@@ -1,0 +1,48 @@
+# More addresses and ports to publish, on top of those in docker-compose.yml.
+#
+# Copy this file to docker-compose.override.yml, in the same folder as
+# docker-compose.yml, and edit the entries. `docker compose` reads both files
+# and adds these ports to the ones already there. fpostctl writes the Compose
+# file it picks under the name docker-compose.yml and never writes or replaces
+# docker-compose.override.yml, so the override stays across updates.
+#
+# Running docker-compose.no-proxy.yml under its own name? Name both files:
+#   docker compose -f docker-compose.no-proxy.yml -f docker-compose.override.yml up -d
+# Check the result with `docker compose config` (the `ports` lists are merged).
+#
+# Each entry is "HOST_IP:HOST_PORT:CONTAINER_PORT". Inside its container the app
+# listens on 3000, Caddy on 80 and 443. Always give HOST_IP: without it, Docker
+# publishes the port on every address of the server, the public one included.
+# Keep 127.0.0.1:3000 in docker-compose.no-proxy.yml: fpostctl checks the app's
+# health there.
+#
+# Security, when the app is published on a private address for a proxy on
+# another server:
+#   - Allow only the proxy's address to that port. Docker writes its own
+#     iptables rules, so ufw does not filter published ports: use the provider's
+#     firewall (security group) or the DOCKER-USER chain, for example
+#       iptables -I DOCKER-USER -p tcp -d 10.0.0.5 --dport 3000 ! -s 10.0.0.2 -j DROP
+#     The app trusts the last X-Forwarded-For entry for its sign-in IP lock, so
+#     anyone else who reaches the port could get round the lock.
+#   - The app reads X-Forwarded-For only from a private address (10.0.0.0/8,
+#     172.16.0.0/12, 192.168.0.0/16, fc00::/7) or loopback. A proxy that comes
+#     from another address (a public one, or Tailscale's 100.64.0.0/10) is not
+#     trusted: every reader then shares the proxy's sign-in IP lock.
+#   - The traffic between the proxy and the app is plain HTTP. Keep it on a
+#     private network (a VPC), or join both servers with WireGuard on private
+#     addresses and use those.
+
+services:
+  featherpost:
+    ports:
+      # A reverse proxy on another server of the private network (replace
+      # 10.0.0.5 with this server's private address):
+      - "10.0.0.5:3000:3000"
+      # More addresses or ports, one line each:
+      # - "10.8.0.5:3000:3000"        # a WireGuard address
+      # - "192.168.1.20:8080:3000"    # another network, another port
+
+  # With Caddy (docker-compose.yml) the proxy can listen on more addresses too:
+  # caddy:
+  #   ports:
+  #     - "192.168.1.20:8443:443"

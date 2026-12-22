@@ -170,6 +170,26 @@ builds the binaries and the GitHub release:
 0.1.0-rc.1 was built in the featherpost repository; its release has been
 removed. Every release since 0.1.0-rc.2 is on this repository's releases page.
 
+## More addresses and ports
+
+`docker-compose.yml` publishes the app on `127.0.0.1:3000` (no proxy) or Caddy
+on 80 and 443. To publish on more addresses or ports, for example a private
+address for a reverse proxy on another server, put them in
+`docker-compose.override.yml` in the deployment folder, one line each:
+
+```yaml
+services:
+  featherpost:
+    ports:
+      - "10.0.0.5:3000:3000"
+```
+
+`docker compose` adds them to the others. fpostctl never writes or replaces
+that file, keeps it in snapshots and puts it back on `rollback`. Keep
+`127.0.0.1:3000`: `status` and `update` check the app there.
+`deploy/docker-compose.override.example.yml` explains the firewall (ufw does
+not filter ports Docker publishes) and which proxy addresses the app trusts.
+
 ## Deployment files
 
 `deploy/` holds copies of the server's deployment files (Compose, Caddy,

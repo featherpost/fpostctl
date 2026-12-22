@@ -5,6 +5,7 @@
 #
 # For `single` mode, set CADDYFILE=./Caddyfile.single in .env.
 # If you already run a reverse proxy, use docker-compose.no-proxy.yml instead.
+# More addresses or ports to publish: docker-compose.override.example.yml.
 
 services:
   featherpost:

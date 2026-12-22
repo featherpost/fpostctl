@@ -18,7 +18,7 @@ Download the file for your machine from the
 |---------|------|
 | Linux, Intel or AMD | `fpostctl-x86_64-unknown-linux-musl.tar.gz` |
 | Linux, ARM | `fpostctl-aarch64-unknown-linux-musl.tar.gz` |
-| Mac, Apple silicon | `fpostctl-aarch64-apple-darwin.tar.gz` |
+| Mac, Apple silicon | `fpostctl-aarch64-apple-darwin.tar.gz` (may follow the Linux files by a while) |
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS   # on a Mac: shasum -a 256 --check --ignore-missing SHA256SUMS
@@ -202,7 +202,11 @@ builds the binaries and the GitHub release:
    check passes, then builds each target on a machine of its own kind, runs
    `fpostctl --version` from each archive, and publishes the archives,
    `SHA256SUMS` and the changelog section. A tag with a dash, such as
-   `v0.2.0-rc.1`, makes a pre-release.
+   `v0.2.0-rc.1`, makes a pre-release. The release waits for the Linux
+   builds only; the Apple silicon file and its `SHA256SUMS` line are added
+   when that build is done. GitHub's macOS runners are often short: when the
+   Mac job is cancelled, re-run the run's failed jobs
+   (`gh run rerun <run> --failed`) to add the file later.
 
 0.1.0-rc.1 was built in the featherpost repository; its release has been
 removed. Every release since 0.1.0-rc.2 is on this repository's releases page.

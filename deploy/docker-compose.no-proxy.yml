@@ -19,6 +19,15 @@
 #       proxy_send_timeout 300s;
 #     Cloudflare's free plan (its proxy and Tunnel alike) stops bodies at 100 MB: keep HTML
 #     post zips under that, or set the admin host's DNS record to "DNS only".
+#
+# The app is published on 127.0.0.1:3000 only. For a proxy on another server, add
+# a line per address under `ports`, such as "10.0.0.5:3000:3000" (always with the
+# IP: without it Docker publishes on the public address too), and keep the
+# 127.0.0.1 line. With fpostctl, run `fpostctl config publish 10.0.0.5:3000`
+# instead: it writes the lines here, also after each update. Then allow only the
+# proxy to reach that port (ufw does not filter ports Docker publishes: use the
+# provider's firewall or the DOCKER-USER chain), and keep the traffic on a private
+# network: X-Forwarded-For is read only from private addresses.
 
 services:
   featherpost:

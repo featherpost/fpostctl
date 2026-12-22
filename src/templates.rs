@@ -1,11 +1,12 @@
 //! The deployment files a version needs, writing them, diffs and the proxy requirements.
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use similar::TextDiff;
 
 use crate::envfile::mask_value;
-use crate::error::Result;
+use crate::error::{CtlError, Result};
 use crate::release;
 use crate::runner::Runner;
 use crate::types::{DeployMode, Proxy};
@@ -63,8 +64,97 @@ pub const SAMPLE_NGINX: &str = "server {\n\
 \t}\n\
 }\n";
 
-/// The files a version needs for a proxy and a mode, fetched at `tag`.
-pub fn plan(r: &dyn Runner, tag: &str, proxy: Proxy, mode: DeployMode) -> Result<FilePlan> {
+/// Ends each line of the app's `ports` that fpostctl adds for `publish`.
+const PUBLISH_MARK: &str = "# fpostctl publish";
+/// The app's own entry in the no-proxy Compose file; the published addresses follow it.
+const LOOPBACK_PORT: &str = "- \"127.0.0.1:3000:3000\"";
+
+/// `IP:PORT` for `publish`, normalised: IPv6 in brackets, never every address (`0.0.0.0`,
+/// `::`), never `127.0.0.1:3000`, which is always there.
+pub fn valid_publish(s: &str) -> std::result::Result<String, String> {
+    const HOW: &str = "write IP:PORT, such as 10.0.0.5:3000";
+    let s = s.trim();
+    let (ip, port) = if let Some(rest) = s.strip_prefix('[') {
+        let (ip, port) = rest.split_once("]:").ok_or(HOW)?;
+        (ip, port)
+    } else {
+        let (ip, port) = s.rsplit_once(':').ok_or(HOW)?;
+        if ip.contains(':') {
+            return Err("write an IPv6 address in brackets, such as [fd00::5]:3000".into());
+        }
+        (ip, port)
+    };
+    let port: u16 = port
+        .parse()
+        .ok()
+        .filter(|p| *p > 0)
+        .ok_or_else(|| format!("{port} is not a port (1 to 65535)"))?;
+    let addr: IpAddr = ip
+        .parse()
+        .map_err(|_| format!("{ip} is not an IP address; {HOW}"))?;
+    if addr.is_unspecified() {
+        return Err(format!(
+            "{ip} publishes the app on every address, the public one included: give one address"
+        ));
+    }
+    if addr.is_loopback() && port == 3000 {
+        return Err("127.0.0.1:3000 is always published".into());
+    }
+    Ok(match addr {
+        IpAddr::V4(_) => format!("{addr}:{port}"),
+        IpAddr::V6(_) => format!("[{addr}]:{port}"),
+    })
+}
+
+/// A list of `IP:PORT`, separated by commas or spaces; empty for none. Duplicates go.
+pub fn valid_publish_list(s: &str) -> std::result::Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in s.split([',', ' ']).filter(|i| !i.trim().is_empty()) {
+        let p = valid_publish(item).map_err(|e| format!("{}: {e}", item.trim()))?;
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+/// The no-proxy Compose file with the app also published on `publish`, in place of the
+/// lines an earlier call added. Each line is the address and the app's port 3000.
+pub fn with_published(compose: &str, publish: &[String]) -> Result<String> {
+    let mut out = String::with_capacity(compose.len());
+    let mut found = false;
+    for line in compose.split_inclusive('\n') {
+        if line.trim_end().ends_with(PUBLISH_MARK) {
+            continue;
+        }
+        out.push_str(line);
+        if line.trim() == LOOPBACK_PORT {
+            found = true;
+            let indent = &line[..line.len() - line.trim_start().len()];
+            for p in publish {
+                out.push_str(&format!("{indent}- \"{p}:3000\"  {PUBLISH_MARK}\n"));
+            }
+        }
+    }
+    if !found && !publish.is_empty() {
+        return Err(CtlError::Failed(format!(
+            "docker-compose.yml has no `{LOOPBACK_PORT}` line under the app's ports, so the \
+             addresses to publish ({}) cannot be added",
+            publish.join(", ")
+        )));
+    }
+    Ok(out)
+}
+
+/// The files a version needs for a proxy and a mode, fetched at `tag`. Without Caddy, the
+/// Compose file also publishes the app on `publish`.
+pub fn plan(
+    r: &dyn Runner,
+    tag: &str,
+    proxy: Proxy,
+    mode: DeployMode,
+    publish: &[String],
+) -> Result<FilePlan> {
     let mut files = Vec::new();
     match proxy {
         Proxy::Caddy => {
@@ -90,7 +180,10 @@ pub fn plan(r: &dyn Runner, tag: &str, proxy: Proxy, mode: DeployMode) -> Result
         }
         Proxy::None => files.push(PlannedFile {
             path: "docker-compose.yml".into(),
-            content: release::file_at(r, tag, "deploy/docker-compose.no-proxy.yml")?,
+            content: with_published(
+                &release::file_at(r, tag, "deploy/docker-compose.no-proxy.yml")?,
+                publish,
+            )?,
             kind: FileKind::Replace,
         }),
     }
@@ -269,7 +362,7 @@ mod tests {
 
     #[test]
     fn plan_caddy_split_has_three_files() {
-        let p = plan(&runner(), "v0.4.1", Proxy::Caddy, DeployMode::Split).unwrap();
+        let p = plan(&runner(), "v0.4.1", Proxy::Caddy, DeployMode::Split, &[]).unwrap();
         let got: Vec<(String, FileKind)> = p
             .files
             .iter()
@@ -289,13 +382,13 @@ mod tests {
         assert_eq!(p.files[0].content, "compose");
         assert_eq!(p.files[1].content, "split");
         assert!(p.files[2].content.starts_with('#'));
-        let single = plan(&runner(), "v0.4.1", Proxy::Caddy, DeployMode::Single).unwrap();
+        let single = plan(&runner(), "v0.4.1", Proxy::Caddy, DeployMode::Single, &[]).unwrap();
         assert_eq!(single.files[1].path, PathBuf::from("Caddyfile.single"));
     }
 
     #[test]
     fn plan_none_writes_no_proxy_as_docker_compose_yml() {
-        let p = plan(&runner(), "v0.4.1", Proxy::None, DeployMode::Split).unwrap();
+        let p = plan(&runner(), "v0.4.1", Proxy::None, DeployMode::Split, &[]).unwrap();
         assert_eq!(p.files.len(), 1);
         assert_eq!(p.files[0].path, PathBuf::from("docker-compose.yml"));
         assert_eq!(p.files[0].content, "noproxy");
@@ -305,7 +398,7 @@ mod tests {
     #[test]
     fn apply_never_overwrites_custom_caddy() {
         let tmp = tempfile::tempdir().unwrap();
-        let p = plan(&runner(), "v0.4.1", Proxy::Caddy, DeployMode::Split).unwrap();
+        let p = plan(&runner(), "v0.4.1", Proxy::Caddy, DeployMode::Split, &[]).unwrap();
         let first = apply(tmp.path(), &p).unwrap();
         assert_eq!(first.len(), 3);
         let custom = tmp.path().join("caddy.d/custom.caddy");
@@ -357,5 +450,95 @@ mod tests {
         assert!(t.starts_with("Featherpost only"), "{t}");
         assert!(!t.contains("services:"));
         assert!(t.contains("reverse_proxy") && t.contains("proxy_pass"));
+    }
+
+    #[test]
+    fn publish_addresses_are_checked_and_normalised() {
+        assert_eq!(valid_publish(" 10.0.0.5:3000 ").unwrap(), "10.0.0.5:3000");
+        assert_eq!(
+            valid_publish("192.168.1.20:8080").unwrap(),
+            "192.168.1.20:8080"
+        );
+        assert_eq!(valid_publish("[fd00:0::5]:3000").unwrap(), "[fd00::5]:3000");
+        assert_eq!(valid_publish("127.0.0.1:3001").unwrap(), "127.0.0.1:3001");
+        for bad in [
+            "10.0.0.5",
+            "3000",
+            "10.0.0.5:0",
+            "10.0.0.5:70000",
+            "blog.example:3000",
+            "fd00::5:3000",
+            "0.0.0.0:3000",
+            "[::]:3000",
+            "127.0.0.1:3000",
+        ] {
+            assert!(valid_publish(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            valid_publish_list("10.0.0.5:3000, 10.8.0.5:3000 10.0.0.5:3000").unwrap(),
+            ["10.0.0.5:3000", "10.8.0.5:3000"]
+        );
+        assert!(valid_publish_list("").unwrap().is_empty());
+        assert!(
+            valid_publish_list("10.0.0.5:3000, nope")
+                .unwrap_err()
+                .starts_with("nope: ")
+        );
+    }
+
+    #[test]
+    fn published_addresses_follow_the_loopback_port_and_replace_earlier_ones() {
+        let one = with_published(NO_PROXY, &["10.0.0.5:3000".into()]).unwrap();
+        assert!(
+            one.contains(
+                "      - \"127.0.0.1:3000:3000\"\n      - \"10.0.0.5:3000:3000\"  # fpostctl publish\n"
+            ),
+            "{one}"
+        );
+        let two = with_published(&one, &["10.8.0.5:3000".into(), "[fd00::5]:8080".into()]).unwrap();
+        assert!(
+            !two.contains("10.0.0.5:3000:3000\"  # fpostctl publish"),
+            "{two}"
+        );
+        assert!(two.contains("- \"10.8.0.5:3000:3000\"  # fpostctl publish"));
+        assert!(two.contains("- \"[fd00::5]:8080:3000\"  # fpostctl publish"));
+        assert_eq!(with_published(&two, &[]).unwrap(), NO_PROXY);
+        assert_eq!(with_published(NO_PROXY, &[]).unwrap(), NO_PROXY);
+        assert!(with_published("services: {}\n", &["10.0.0.5:3000".into()]).is_err());
+        assert_eq!(
+            with_published("services: {}\n", &[]).unwrap(),
+            "services: {}\n"
+        );
+    }
+
+    #[test]
+    fn plan_without_caddy_publishes_the_addresses() {
+        let r = FakeRunner::new();
+        r.on_http(&raw("docker-compose.yml"), ok("compose"));
+        r.on_http(&raw("Caddyfile.split"), ok("split"));
+        r.on_http(&raw("docker-compose.no-proxy.yml"), ok(NO_PROXY));
+        let p = plan(
+            &r,
+            "v0.4.1",
+            Proxy::None,
+            DeployMode::Split,
+            &["10.0.0.5:3000".into()],
+        )
+        .unwrap();
+        assert!(
+            p.files[0]
+                .content
+                .contains("- \"10.0.0.5:3000:3000\"  # fpostctl publish")
+        );
+        // Caddy reaches the app inside Docker: nothing is published for it.
+        let c = plan(
+            &r,
+            "v0.4.1",
+            Proxy::Caddy,
+            DeployMode::Split,
+            &["10.0.0.5:3000".into()],
+        )
+        .unwrap();
+        assert_eq!(c.files[0].content, "compose");
     }
 }

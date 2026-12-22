@@ -6,6 +6,7 @@ use crate::commands::Ctx;
 use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
 use crate::state::InitAnswers;
+use crate::templates::valid_publish_list;
 use crate::types::{DeployMode, Proxy};
 use crate::ui::Ui;
 
@@ -192,6 +193,10 @@ pub(super) fn ask_answers(
         )?),
         Proxy::None => None,
     };
+    let publish = match proxy {
+        Proxy::Caddy => Vec::new(),
+        Proxy::None => ask_publish(ui, ask, prev.map_or(&[][..], |p| p.publish.as_slice()))?,
+    };
     let data_default = default(
         "DATA_PATH",
         Some(prev.map_or(default_data.as_str(), |p| p.data_path.as_str())),
@@ -210,7 +215,39 @@ pub(super) fn ask_answers(
         proxy,
         acme_email,
         data_path,
+        publish,
     })
+}
+
+/// Without Caddy the app is published on `127.0.0.1:3000`; a proxy on another server needs
+/// it on a private address too.
+fn ask_publish(ui: &mut Ui, ask: &mut dyn Ask, prev: &[String]) -> Result<Vec<String>> {
+    let more = ask.choose(
+        ui,
+        "Where does your reverse proxy reach the app?",
+        &[
+            "On this server: 127.0.0.1:3000 only",
+            "From other servers too: add addresses (such as a private IP)",
+        ],
+    )?;
+    if more == 0 {
+        return Ok(Vec::new());
+    }
+    let old = prev.join(", ");
+    let answer = ask.text(
+        ui,
+        "Addresses for the app, IP:PORT, separated by commas (such as 10.0.0.5:3000)",
+        (!old.is_empty()).then_some(old.as_str()),
+        valid_publish_answer,
+    )?;
+    valid_publish_list(&answer).map_err(CtlError::Usage)
+}
+
+fn valid_publish_answer(s: &str) -> std::result::Result<(), String> {
+    match valid_publish_list(s)? {
+        list if list.is_empty() => Err("give at least one address".into()),
+        _ => Ok(()),
+    }
 }
 
 /// The host names of the answers.

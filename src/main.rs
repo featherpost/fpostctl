@@ -68,6 +68,9 @@ fn run(cli: Cli) -> Result<u8> {
             from,
         } => restore::run(&mut ctx, snapshot, file, from)?,
         Command::Config(ConfigCmd::Check) => config::check(&mut ctx)?,
+        Command::Config(ConfigCmd::Publish { addresses, none }) => {
+            config::publish(&mut ctx, &addresses, none)?
+        }
         Command::Init {
             print_proxy_config: true,
             ..

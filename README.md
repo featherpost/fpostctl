@@ -68,6 +68,7 @@ These match `fpostctl --help`.
 |---------|--------------|
 | `init` | Write the deployment folder and start the server. `--force` replaces files that exist (never `.env` values); `--print-proxy-config` prints the reverse proxy configuration and exits. |
 | `config check` | Check `.env` and the Compose file. |
+| `config publish [IP:PORT ...]` | Without the bundled Caddy: show, or replace, the addresses the app is published on besides `127.0.0.1:3000`; `--none` keeps `127.0.0.1:3000` only. Starts a new app container. |
 | `update` | Move the server to a newer version. `--check` only looks (exit 10 when there is one); `--to <VERSION>` picks a version; `--channel stable\|rc` picks the release channel; `--image <IMAGE>` uses another image (refused while the Compose file does not read `FEATHERPOST_IMAGE`). |
 | `rollback` | Go back to the version before the last update. |
 | `versions` | List the versions that can be installed. |
@@ -91,6 +92,42 @@ Options that every command takes:
 
 Exit codes: `0` ok, `1` failed, `2` wrong usage, `10` `update --check` found
 an update.
+
+## A reverse proxy on another server
+
+Without the bundled Caddy the app is published on `127.0.0.1:3000`. When your
+proxy runs on another server, `init` asks for more addresses (`IP:PORT`, such
+as the private address `10.0.0.5:3000`), and `fpostctl config publish` changes
+them later:
+
+```bash
+fpostctl config publish 10.0.0.5:3000 10.8.0.5:3000   # replace the list
+fpostctl config publish                               # show it
+fpostctl config publish --none                        # 127.0.0.1:3000 only
+```
+
+fpostctl keeps the list in `fpostctl.toml` and writes it into
+`docker-compose.yml` (lines ending in `# fpostctl publish`), also after each
+`update`. `127.0.0.1:3000` always stays: `status` and `update` check the app
+there. Every address must be a single one: `0.0.0.0` would publish the app on
+the public address too.
+
+Then:
+
+- Allow only the proxy to reach that port. Docker writes its own iptables
+  rules, so ufw does not filter ports it publishes: use the provider's firewall
+  or the `DOCKER-USER` chain, for example
+  `iptables -I DOCKER-USER -p tcp -d 10.0.0.5 --dport 3000 ! -s 10.0.0.2 -j DROP`.
+  The app trusts the last `X-Forwarded-For` entry for its sign-in IP lock, so
+  anyone else who reaches the port could get round it.
+- The app reads `X-Forwarded-For` only from a private address (`10.0.0.0/8`,
+  `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`). A proxy that comes from
+  another address, such as Tailscale's `100.64.0.0/10`, is not trusted, and
+  every reader then shares the proxy's sign-in lock.
+- Traffic between the proxy and the app is plain HTTP: keep it on a private
+  network, or join the servers with WireGuard on private addresses.
+- `fpostctl init --print-proxy-config` prints what the proxy must do; use
+  `http://10.0.0.5:3000` where it says `127.0.0.1:3000`.
 
 ## Update and rollback
 

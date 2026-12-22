@@ -3,13 +3,15 @@
 use serde_json::json;
 
 use super::{Ctx, hosts, read_env};
-use crate::docker::{Compose, Health};
+use crate::docker::{APP, Compose, Health};
 use crate::envfile::{Finding, Level};
 use crate::error::{CtlError, Result};
 use crate::health::check_hosts;
 use crate::release;
 use crate::state::{self, CtlFile};
-use crate::templates::{has_custom_import, proxy_requirements};
+use crate::templates::{
+    diff, has_custom_import, proxy_requirements, valid_publish_list, with_published,
+};
 use crate::types::{DeployMode, Proxy};
 use crate::ui::Mode;
 
@@ -131,6 +133,58 @@ pub fn check(ctx: &mut Ctx) -> Result<()> {
             if errors == 1 { "" } else { "s" }
         )));
     }
+    Ok(())
+}
+
+/// `config publish`: show the addresses the app is published on, or replace them, rewrite
+/// `docker-compose.yml` and start a new app container on them.
+pub fn publish(ctx: &mut Ctx, addresses: &[String], none: bool) -> Result<()> {
+    let mut file = state::require(&ctx.dir)?;
+    if addresses.is_empty() && !none {
+        if ctx.ui.mode == Mode::Json {
+            ctx.ui
+                .json(&json!({ "publish": file.publish, "always": "127.0.0.1:3000" }));
+        } else {
+            ctx.ui.info("127.0.0.1:3000 (always)");
+            for p in &file.publish {
+                ctx.ui.info(p);
+            }
+        }
+        return Ok(());
+    }
+    if file.proxy == Proxy::Caddy {
+        return Err(CtlError::Usage(
+            "the bundled Caddy reaches the app inside Docker and is published on 80 and 443; \
+             `config publish` is for a reverse proxy of your own (init with \"None\")"
+                .into(),
+        ));
+    }
+    let list = valid_publish_list(&addresses.join(",")).map_err(CtlError::Usage)?;
+    let path = ctx.dir.join("docker-compose.yml");
+    let old = std::fs::read_to_string(&path)?;
+    let new = with_published(&old, &list)?;
+    if ctx.dry_run {
+        ctx.ui.info("dry run: nothing is changed. Would write:");
+        ctx.ui.raw(&diff("docker-compose.yml", &old, &new));
+        ctx.ui.info(&format!("and start a new {APP} container"));
+        return Ok(());
+    }
+    if new != old {
+        let tmp = ctx.dir.join("docker-compose.yml.fpostctl-tmp");
+        std::fs::write(&tmp, &new)?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    file.publish = list;
+    file.save(&ctx.dir)?;
+    let c = Compose::new(ctx.r, &ctx.dir);
+    c.recreate(APP)?;
+    c.wait_healthy(APP, ctx.ui)?;
+    let shown = if file.publish.is_empty() {
+        "127.0.0.1:3000 only".to_string()
+    } else {
+        format!("127.0.0.1:3000, {}", file.publish.join(", "))
+    };
+    ctx.ui.outro_ok(&format!("The app is published on {shown}"));
     Ok(())
 }
 
@@ -369,5 +423,116 @@ mod tests {
         let o = cap.out();
         assert!(o.contains("Remote requirement line"), "{o}");
         assert!(!o.contains("offline"), "{o}");
+    }
+
+    fn publish_run(
+        dir: &std::path::Path,
+        r: &FakeRunner,
+        addresses: &[&str],
+        none: bool,
+    ) -> (Result<()>, crate::ui::Captured) {
+        let (mut ui, cap) = Ui::capture(Mode::Plain, true);
+        let addresses: Vec<String> = addresses.iter().map(|a| a.to_string()).collect();
+        let res = publish(
+            &mut Ctx {
+                dir: dir.to_path_buf(),
+                r,
+                ui: &mut ui,
+                dry_run: false,
+            },
+            &addresses,
+            none,
+        );
+        (res, cap)
+    }
+
+    /// The test deployment, without Caddy, with the real no-proxy Compose file.
+    fn no_proxy(dir: &std::path::Path) {
+        let mut file = CtlFile::load(dir).unwrap().unwrap();
+        file.proxy = Proxy::None;
+        file.save(dir).unwrap();
+        std::fs::write(dir.join("docker-compose.yml"), EMBEDDED_NO_PROXY).unwrap();
+    }
+
+    #[test]
+    fn publish_rewrites_compose_saves_the_list_and_recreates_the_app() {
+        let (_t, dir) = deployment(5);
+        no_proxy(&dir);
+        let r = FakeRunner::new();
+        r.on(
+            &format!("{P} "),
+            out(
+                0,
+                "{\"Service\":\"featherpost\",\"State\":\"running\",\"Health\":\"healthy\"}\n",
+                "",
+            ),
+        );
+        let (res, cap) = publish_run(&dir, &r, &["10.0.0.5:3000", "10.8.0.5:3000"], false);
+        res.unwrap();
+        let compose = std::fs::read_to_string(dir.join("docker-compose.yml")).unwrap();
+        assert!(
+            compose.contains("- \"10.0.0.5:3000:3000\"  # fpostctl publish"),
+            "{compose}"
+        );
+        assert!(
+            compose.contains("- \"10.8.0.5:3000:3000\"  # fpostctl publish"),
+            "{compose}"
+        );
+        let file = CtlFile::load(&dir).unwrap().unwrap();
+        assert_eq!(file.publish, ["10.0.0.5:3000", "10.8.0.5:3000"]);
+        assert!(
+            r.calls()
+                .iter()
+                .any(|c| c.ends_with("up -d --force-recreate featherpost")),
+            "{:?}",
+            r.calls()
+        );
+        assert!(cap.out().contains("10.8.0.5:3000"), "{}", cap.out());
+
+        // --none takes them away again.
+        let (res, _) = publish_run(&dir, &r, &[], true);
+        res.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("docker-compose.yml")).unwrap(),
+            EMBEDDED_NO_PROXY
+        );
+        assert!(CtlFile::load(&dir).unwrap().unwrap().publish.is_empty());
+    }
+
+    #[test]
+    fn publish_without_addresses_lists_them_and_changes_nothing() {
+        let (_t, dir) = deployment(5);
+        no_proxy(&dir);
+        let r = FakeRunner::new();
+        let (res, cap) = publish_run(&dir, &r, &[], false);
+        res.unwrap();
+        assert!(
+            cap.out().contains("127.0.0.1:3000 (always)"),
+            "{}",
+            cap.out()
+        );
+        assert!(r.calls().is_empty());
+    }
+
+    #[test]
+    fn publish_refuses_caddy_and_bad_addresses() {
+        let (_t, dir) = deployment(5);
+        let r = FakeRunner::new();
+        let (res, _) = publish_run(&dir, &r, &["10.0.0.5:3000"], false);
+        assert!(
+            matches!(res, Err(CtlError::Usage(ref m)) if m.contains("Caddy")),
+            "{res:?}"
+        );
+        no_proxy(&dir);
+        let (res, _) = publish_run(&dir, &r, &["0.0.0.0:3000"], false);
+        assert!(
+            matches!(res, Err(CtlError::Usage(ref m)) if m.contains("every address")),
+            "{res:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("docker-compose.yml")).unwrap(),
+            EMBEDDED_NO_PROXY
+        );
+        assert!(r.calls().is_empty());
     }
 }

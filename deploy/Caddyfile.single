@@ -16,7 +16,6 @@
 	# and stored images under /media/ (the app sets their headers).
 	handle {
 		# Must exceed the largest upload limit (zip: 100 MB) plus multipart overhead.
-		# Raise it if you raise the upload limits in Settings.
 		request_body {
 			max_size 110MB
 		}

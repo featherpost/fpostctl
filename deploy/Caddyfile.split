@@ -28,7 +28,6 @@
 	# @blocked not remote_ip 203.0.113.7/32
 	# respond @blocked 403
 	# Must exceed the largest upload limit (zip: 100 MB) plus multipart overhead.
-	# Raise it if you raise the upload limits in Settings.
 	request_body {
 		max_size 110MB
 	}

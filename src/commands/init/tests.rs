@@ -190,6 +190,7 @@ fn answers(dir: &Path) -> InitAnswers {
         proxy: Proxy::Caddy,
         acme_email: Some("me@blog.example".into()),
         data_path: format!("{}/data", dir.display()),
+        publish: Vec::new(),
     }
 }
 
@@ -200,6 +201,7 @@ fn stopped_at(dir: &Path, step: u8) {
         mode: DeployMode::Split,
         channel: Channel::Stable,
         keep_snapshots: 5,
+        publish: Vec::new(),
         init_step: Some(step),
         answers: Some(answers(dir)),
         state: None,
@@ -530,7 +532,7 @@ fn init_busy_port_fails_before_writing() {
 fn init_none_proxy_skips_ports_and_dns() {
     let (_t, dir) = tempdir();
     let r = machine(&dir, &["v0.4.2"]);
-    let mut s = script(&["Single", "blog.example", "None", ""]);
+    let mut s = script(&["Single", "blog.example", "None", "On this server", ""]);
     let (res, cap) = go(&dir, &r, false, &mut s);
     res.unwrap();
     assert!(s.answers.is_empty());
@@ -649,7 +651,7 @@ fn init_single_mode_keeps_sample_hosts_out_of_existing_env() {
     )
     .unwrap();
     let r = machine(&dir, &["v0.4.2"]);
-    let mut s = script(&["Single", "", "None", ""]);
+    let mut s = script(&["Single", "", "None", "On this server", ""]);
     let (res, _cap) = go(&dir, &r, false, &mut s);
     res.unwrap();
     let env = env_of(&dir);
@@ -664,4 +666,32 @@ fn listening_ports_are_parsed() {
               LISTEN 0 511 127.0.0.1:80 0.0.0.0:*\n";
     assert_eq!(probe::busy_ports(ss), vec![443, 80]);
     assert!(probe::busy_ports("").is_empty());
+}
+
+#[test]
+fn init_without_caddy_publishes_the_app_on_more_addresses() {
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    let mut s = script(&[
+        "Single",
+        "blog.example",
+        "None",
+        "From other servers",
+        "10.0.0.5:3000, 10.8.0.5:3000",
+        "",
+    ]);
+    let (res, _cap) = go(&dir, &r, false, &mut s);
+    res.unwrap();
+    let compose = std::fs::read_to_string(dir.join("docker-compose.yml")).unwrap();
+    assert!(compose.contains("- \"127.0.0.1:3000:3000\"\n"), "{compose}");
+    assert!(
+        compose.contains("- \"10.0.0.5:3000:3000\"  # fpostctl publish"),
+        "{compose}"
+    );
+    assert!(
+        compose.contains("- \"10.8.0.5:3000:3000\"  # fpostctl publish"),
+        "{compose}"
+    );
+    let file = CtlFile::load(&dir).unwrap().unwrap();
+    assert_eq!(file.publish, ["10.0.0.5:3000", "10.8.0.5:3000"]);
 }

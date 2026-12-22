@@ -117,4 +117,15 @@ pub enum Command {
 pub enum ConfigCmd {
     /// Check `.env` and the Compose file.
     Check,
+    /// Show or set the addresses the app is published on besides 127.0.0.1:3000, for a
+    /// reverse proxy on another server (without the bundled Caddy).
+    Publish {
+        /// One or more IP:PORT, such as 10.0.0.5:3000; they replace the list. Without
+        /// any, show the list.
+        #[arg(value_name = "IP:PORT")]
+        addresses: Vec<String>,
+        /// Publish on 127.0.0.1:3000 only.
+        #[arg(long, conflicts_with = "addresses")]
+        none: bool,
+    },
 }

@@ -164,7 +164,7 @@ pub(super) fn prepare(ctx: &Ctx, file: &CtlFile, t: &Target, old_env: &str) -> R
             {
                 env.set("FEATHERPOST_IMAGE", OFFICIAL_IMAGE);
             }
-            let plan = templates::plan(r, &rel.tag, file.proxy, file.mode)?;
+            let plan = templates::plan(r, &rel.tag, file.proxy, file.mode, &file.publish)?;
             // Releases before the caddy.d/ mount ship a Caddyfile without the import line.
             let ignores_rules = plan.files.iter().any(|f| {
                 f.path.to_string_lossy().starts_with("Caddyfile")

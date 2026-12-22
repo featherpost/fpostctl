@@ -118,6 +118,7 @@ pub(crate) fn flow(
         mode: answers.mode,
         channel: existing.as_ref().map_or(Channel::Stable, |f| f.channel),
         keep_snapshots: existing.as_ref().map_or(5, |f| f.keep_snapshots),
+        publish: answers.publish.clone(),
         init_step: Some(done.max(1)),
         answers: Some(answers.clone()),
         state: None,

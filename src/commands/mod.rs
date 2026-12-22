@@ -151,6 +151,7 @@ pub(crate) mod testutil {
             mode: DeployMode::Split,
             channel: Channel::Stable,
             keep_snapshots: keep,
+            publish: Vec::new(),
             init_step: None,
             answers: None,
             state: Some(RunState {

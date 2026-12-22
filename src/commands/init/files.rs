@@ -54,7 +54,7 @@ fn new_secret() -> Result<String> {
 pub(super) fn write_files(ctx: &mut Ctx, a: &InitAnswers, version: &str, tag: &str) -> Result<()> {
     let step = ctx.ui.step_start("Writing the deployment files");
     let example = EnvFile::parse(&release::file_at(ctx.r, tag, "deploy/.env.example")?);
-    let plan = templates::plan(ctx.r, tag, a.proxy, a.mode)?;
+    let plan = templates::plan(ctx.r, tag, a.proxy, a.mode, &a.publish)?;
     let path = ctx.dir.join(".env");
     let fresh = !path.exists();
     let mut env = if fresh {

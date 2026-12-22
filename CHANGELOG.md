@@ -6,6 +6,18 @@ been removed, so the first one to download is 0.1.0-rc.2.
 
 ## [Unreleased]
 
+### Added
+
+- A reverse proxy on another server: without the bundled Caddy, `init` asks
+  where the proxy reaches the app and takes more addresses (`IP:PORT`, such as
+  a private `10.0.0.5:3000`) besides `127.0.0.1:3000`. `fpostctl config
+  publish [IP:PORT ...]` shows or replaces them later (`--none` for
+  `127.0.0.1:3000` only) and starts a new app container. The list is kept in
+  `fpostctl.toml` and written into `docker-compose.yml` by `init`, `update` and
+  `config publish`. `0.0.0.0` and `::` are refused (they would publish the app
+  on the public address too). README "A reverse proxy on another server" covers
+  the firewall and which proxy addresses the app trusts.
+
 ## [0.1.0-rc.4] - 2026-12-22
 
 ### Changed

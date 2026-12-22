@@ -24,6 +24,9 @@ pub struct InitAnswers {
     pub proxy: Proxy,
     pub acme_email: Option<String>,
     pub data_path: String,
+    /// More addresses for the app besides `127.0.0.1:3000` (`IP:PORT`), without Caddy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publish: Vec<String>,
 }
 
 /// Written by the kit after each deploy.
@@ -47,6 +50,11 @@ pub struct CtlFile {
     pub channel: Channel,
     #[serde(default = "default_keep_snapshots")]
     pub keep_snapshots: u32,
+    /// More addresses the app is published on besides `127.0.0.1:3000` (`IP:PORT`, the
+    /// app's port 3000 inside), without Caddy. Written into `docker-compose.yml` by
+    /// `init`, `update` and `config publish`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publish: Vec<String>,
     pub init_step: Option<u8>,
     pub answers: Option<InitAnswers>,
     pub state: Option<RunState>,
@@ -106,6 +114,7 @@ mod tests {
             mode: DeployMode::Split,
             channel: Channel::Stable,
             keep_snapshots: 5,
+            publish: Vec::new(),
             init_step: Some(3),
             answers: Some(InitAnswers {
                 mode: DeployMode::Split,
@@ -115,6 +124,7 @@ mod tests {
                 proxy: Proxy::Caddy,
                 acme_email: Some("me@example.com".into()),
                 data_path: "./data".into(),
+                publish: Vec::new(),
             }),
             state: Some(RunState {
                 version: "0.4.1".into(),

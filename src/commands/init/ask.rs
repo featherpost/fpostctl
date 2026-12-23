@@ -218,7 +218,13 @@ pub(super) fn ask_answers(
         )?;
         valid_trusted_list(&answer).map_err(CtlError::Usage)?
     };
-    let network = ask_network(r, ui, ask, prev, &project, proxy)?;
+    // What the app will believe: this answer, or a TRUSTED_PROXIES the .env already has.
+    let trusted_now = if trusted_proxies.is_empty() {
+        default("TRUSTED_PROXIES", None).unwrap_or_default()
+    } else {
+        trusted_proxies.join(",")
+    };
+    let network = ask_network(r, ui, ask, prev, &project, proxy, &trusted_now)?;
     let data_default = default(
         "DATA_PATH",
         Some(prev.map_or(default_data.as_str(), |p| p.data_path.as_str())),
@@ -307,6 +313,7 @@ fn ask_network(
     prev: Option<&InitAnswers>,
     project: &str,
     proxy: Proxy,
+    trusted: &str,
 ) -> Result<NetworkAnswer> {
     let existing = joinable_networks(r, project);
     let own = format!("Its own network (Compose makes {project}_default)");
@@ -325,7 +332,7 @@ fn ask_network(
         });
     }
     if let Some((name, _)) = existing.get(pick - 1) {
-        warn_shared(ui, name, proxy);
+        warn_shared(ui, name, proxy, trusted);
         return Ok(NetworkAnswer {
             name: Some(name.clone()),
             new: false,
@@ -362,7 +369,7 @@ fn ask_network(
             Some(ask.text(ui, "Subnet (CIDR)", old.as_deref(), valid_subnet_answer)?)
         }
     };
-    warn_shared(ui, &name, proxy);
+    warn_shared(ui, &name, proxy, trusted);
     Ok(NetworkAnswer {
         name: Some(name),
         new: true,
@@ -371,16 +378,39 @@ fn ask_network(
 }
 
 /// What sharing a network means for the app.
-fn warn_shared(ui: &mut Ui, name: &str, proxy: Proxy) {
-    match proxy {
-        Proxy::Caddy => ui.info(&format!(
-            "Only Caddy joins {name}; the app stays on its own network"
-        )),
-        Proxy::None => ui.warn(&format!(
-            "every container on {name} reaches the app directly (featherpost:3000), past your \
-             proxy's rules, and the app believes the client address it sends (it comes from a \
-             private address): put only your proxy and containers you trust on {name}"
-        )),
+fn warn_shared(ui: &mut Ui, name: &str, proxy: Proxy, trusted: &str) {
+    match shared_note(name, proxy, trusted) {
+        (true, note) => ui.warn(&note),
+        (false, note) => ui.info(&note),
+    }
+}
+
+/// The note for [`warn_shared`], and whether it is a warning. `trusted` is the
+/// `TRUSTED_PROXIES` value, empty when there is none.
+pub(super) fn shared_note(name: &str, proxy: Proxy, trusted: &str) -> (bool, String) {
+    match (proxy, trusted.is_empty()) {
+        (Proxy::Caddy, _) => (
+            false,
+            format!("Only Caddy joins {name}; the app stays on its own network"),
+        ),
+        (Proxy::None, true) => (
+            true,
+            format!(
+                "every container on {name} reaches the app directly (featherpost:3000), past your \
+                 proxy's rules, and without TRUSTED_PROXIES the app believes the client address \
+                 any of them sends: put only your proxy and containers you trust on {name}, or \
+                 give your proxy container a fixed address there and name it later with \
+                 `fpostctl config publish --proxy <IP>`"
+            ),
+        ),
+        (Proxy::None, false) => (
+            true,
+            format!(
+                "every container on {name} reaches the app directly (featherpost:3000), past your \
+                 proxy's rules; the app believes the client address only from TRUSTED_PROXIES \
+                 ({trusted}), so give your proxy container that address on {name}"
+            ),
+        ),
     }
 }
 

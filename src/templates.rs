@@ -253,19 +253,39 @@ pub fn diff(path: &str, old: &str, new: &str) -> String {
 
 /// What a reverse proxy must do: the leading comment of `docker-compose.no-proxy.yml`,
 /// then sample Caddy and Nginx configs.
-pub fn proxy_requirements(compose_no_proxy: &str) -> String {
+/// The local address every no-proxy deployment publishes the app on.
+const LOCAL_APP: &str = "127.0.0.1:3000";
+
+/// What the proxy must do, then a Caddy and an Nginx example. With `publish` (the more
+/// addresses the deployment publishes the app on), the examples use the first of them, for a
+/// proxy on another server, and a line lists every address.
+pub fn proxy_requirements(compose_no_proxy: &str, publish: &[String]) -> String {
+    let target = publish.first().map_or(LOCAL_APP, String::as_str);
     let mut out = String::new();
     for line in compose_no_proxy.lines() {
         let Some(rest) = line.strip_prefix('#') else {
             break;
         };
-        out.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+        let rest = rest.strip_prefix(' ').unwrap_or(rest);
+        let rest = if rest.contains("forward PUBLIC_HOST") {
+            rest.replace(LOCAL_APP, target)
+        } else {
+            rest.to_string()
+        };
+        out.push_str(&rest);
         out.push('\n');
     }
+    if !publish.is_empty() {
+        out.push_str(&format!(
+            "\nThis deployment publishes the app on {LOCAL_APP} (this server) and {}. The \
+             examples use {target}: put the address your proxy reaches in its configuration.\n",
+            publish.join(", ")
+        ));
+    }
     out.push_str("\nCaddy example:\n\n");
-    out.push_str(SAMPLE_CADDY);
+    out.push_str(&SAMPLE_CADDY.replace(LOCAL_APP, target));
     out.push_str("\nNginx example:\n\n");
-    out.push_str(SAMPLE_NGINX);
+    out.push_str(&SAMPLE_NGINX.replace(LOCAL_APP, target));
     out
 }
 
@@ -445,11 +465,40 @@ mod tests {
 
     #[test]
     fn proxy_requirements_mentions_110_mb() {
-        let t = proxy_requirements(NO_PROXY);
+        let t = proxy_requirements(NO_PROXY, &[]);
         assert!(t.contains("110 MB"), "{t}");
         assert!(t.starts_with("Featherpost only"), "{t}");
         assert!(!t.contains("services:"));
         assert!(t.contains("reverse_proxy") && t.contains("proxy_pass"));
+    }
+
+    #[test]
+    fn proxy_requirements_use_the_published_address() {
+        let local = proxy_requirements(NO_PROXY, &[]);
+        assert!(local.contains("reverse_proxy 127.0.0.1:3000"), "{local}");
+        assert!(
+            local.contains("proxy_pass http://127.0.0.1:3000;"),
+            "{local}"
+        );
+        assert!(!local.contains("This deployment publishes"), "{local}");
+
+        let list = vec!["10.0.0.5:3000".to_string(), "[fd00::5]:3000".to_string()];
+        let t = proxy_requirements(NO_PROXY, &list);
+        assert!(t.contains("reverse_proxy 10.0.0.5:3000"), "{t}");
+        assert!(t.contains("proxy_pass http://10.0.0.5:3000;"), "{t}");
+        assert!(t.contains("ADMIN_HOST to 10.0.0.5:3000"), "{t}");
+        assert!(
+            t.contains(
+                "publishes the app on 127.0.0.1:3000 (this server) and 10.0.0.5:3000, \
+                 [fd00::5]:3000. The examples use 10.0.0.5:3000"
+            ),
+            "{t}"
+        );
+        // The file's own explanation of the default stays as it is.
+        assert!(
+            t.contains("The app is published on 127.0.0.1:3000 only"),
+            "{t}"
+        );
     }
 
     #[test]

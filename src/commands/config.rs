@@ -220,9 +220,16 @@ pub fn publish(ctx: &mut Ctx, addresses: &[String], none: bool) -> Result<()> {
 
 pub fn print_proxy_config(ctx: &mut Ctx) -> Result<()> {
     // The running version's file when there is one and GitHub answers; else the built-in copy.
-    let running = CtlFile::load(&ctx.dir)
-        .ok()
-        .flatten()
+    let file = CtlFile::load(&ctx.dir).ok().flatten();
+    // The addresses of this deployment, also while its init is stopped half way.
+    let publish = file
+        .as_ref()
+        .map(|f| match (&f.state, &f.answers) {
+            (None, Some(a)) => a.publish.clone(),
+            _ => f.publish.clone(),
+        })
+        .unwrap_or_default();
+    let running = file
         .and_then(|f| f.state)
         .map(|s| format!("v{}", s.version.trim_start_matches('v')));
     let remote = running
@@ -234,7 +241,7 @@ pub fn print_proxy_config(ctx: &mut Ctx) -> Result<()> {
     if offline {
         ctx.ui.info("(offline: using the copy built into fpostctl)");
     }
-    ctx.ui.raw(proxy_requirements(&text).trim_end());
+    ctx.ui.raw(proxy_requirements(&text, &publish).trim_end());
     Ok(())
 }
 

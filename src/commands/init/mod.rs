@@ -169,7 +169,7 @@ pub(crate) fn flow(
         pending_version: None,
     });
     file.save(&ctx.dir)?;
-    next_steps(ctx, answers.proxy)?;
+    next_steps(ctx, &answers)?;
     ctx.ui.outro_ok(&format!(
         "Featherpost {version} is set up in {}",
         ctx.dir.display()
@@ -248,7 +248,7 @@ fn finish_step(ui: &mut Ui, step: crate::ui::StepId, res: Result<()>) -> Result<
 }
 
 /// Step 7: how to create the first admin, and for no proxy what the proxy must do.
-fn next_steps(ctx: &mut Ctx, proxy: Proxy) -> Result<()> {
+fn next_steps(ctx: &mut Ctx, answers: &InitAnswers) -> Result<()> {
     let logs = Compose::new(ctx.r, &ctx.dir)
         .logs(APP, 200)
         .unwrap_or_default();
@@ -263,10 +263,11 @@ fn next_steps(ctx: &mut Ctx, proxy: Proxy) -> Result<()> {
             "Next: create the first admin with: fpostctl run -- create-admin --username <you>",
         );
     }
-    if proxy == Proxy::None {
+    if answers.proxy == Proxy::None {
         let compose = std::fs::read_to_string(ctx.dir.join("docker-compose.yml"))?;
         ctx.ui.info("Your reverse proxy must do this:");
-        ctx.ui.raw(proxy_requirements(&compose).trim_end());
+        ctx.ui
+            .raw(proxy_requirements(&compose, &answers.publish).trim_end());
     }
     Ok(())
 }

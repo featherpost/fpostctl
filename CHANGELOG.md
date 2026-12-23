@@ -12,6 +12,9 @@ been removed, so the first one to download is 0.1.0-rc.2.
   `/srv/featherpost` when it exists or for root, else `~/featherpost`. A user
   without root no longer has to pass `--dir` to every command. The command
   prints the folder it picked. README covers running without root and on a Mac.
+- Releases no longer wait for the Apple silicon build: they come out with the
+  two Linux files, and the Mac file and its `SHA256SUMS` line are added when
+  GitHub finds a macOS runner (re-run the failed jobs when it gave up).
 
 ### Fixed
 

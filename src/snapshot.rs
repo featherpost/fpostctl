@@ -99,6 +99,22 @@ fn helper(r: &dyn Runner, mounts: &[String], command: &[&str], what: &str) -> Re
     Ok(out.stdout)
 }
 
+/// The archive the helper container wrote must be in the folder on this machine. When Docker
+/// runs in a VM that does not share the folder (Colima on a Mac, outside the home folder), the container writes into the VM and the snapshot would be empty here.
+fn archive_here(dir: &Path, path: &Path, archive: &str) -> Result<()> {
+    if path.join(archive).is_file() {
+        return Ok(());
+    }
+    Err(CtlError::Failed(format!(
+        "the helper container wrote {archive}, but it is not in {} on this machine: Docker does \
+         not share {} with this machine. Docker in a VM (Colima or Docker Desktop on a Mac) sees \
+         only the folders it shares, Colima only your home folder by default: put the deployment \
+         there (`--dir ~/featherpost`) or share the folder in Docker's settings",
+        path.display(),
+        dir.display()
+    )))
+}
+
 /// Shell that sets `$@` to the members present in the current folder.
 fn present(members: &[&str]) -> String {
     format!(
@@ -126,13 +142,17 @@ fn tar_script(archive: &str, members: &[&str]) -> String {
 fn remove_snapshot(r: &dyn Runner, dir: &Path, name: &str) -> Result<()> {
     let root = std::path::absolute(dir)?.join("snapshots");
     let target = format!("/s/{name}");
-    helper(
+    let removed = helper(
         r,
         &[mount(&root, "/s", false)?],
         &["rm", "-rf", &target],
         "removing",
     )
-    .map(drop)
+    .map(drop);
+    // When Docker does not share the folder, the helper removed its copy in the VM: the
+    // empty folder here is ours to remove (`remove_dir` touches nothing that is not empty).
+    let _ = fs::remove_dir(root.join(name));
+    removed
 }
 
 /// Total size of the files under `path` (what cannot be read counts as nothing).
@@ -263,6 +283,10 @@ fn phases(c: &Compose, dir: &Path, data: &Path, path: &Path, ui: &mut Ui) -> Res
         ui.step_fail(step, "");
         return Err(err);
     }
+    if let Err(err) = archive_here(dir, path, ARCHIVES[0]) {
+        ui.step_fail(step, "");
+        return Err(err);
+    }
     ui.step_ok(step, "");
 
     let step = ui.step_start("Copying the database (app stopped)");
@@ -285,7 +309,7 @@ fn phases(c: &Compose, dir: &Path, data: &Path, path: &Path, ui: &mut Ui) -> Res
             "{a}; the app did not start again either: {s}"
         ))),
     };
-    if let Some(err) = failure {
+    if let Some(err) = failure.or_else(|| archive_here(dir, path, ARCHIVES[1]).err()) {
         ui.step_fail(step, "");
         return Err(err);
     }
@@ -790,6 +814,25 @@ mod tests {
             &rm_call(&dir, "20261214-114500-manual")
         );
         assert!(list(&dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn snapshot_fails_before_stopping_the_app_when_docker_does_not_share_the_folder() {
+        let (_tmp, dir, data) = deployment();
+        let r = FakeRunner::new();
+        r.unshared();
+        r.on("docker run", ok(""));
+        r.on("docker compose", ok(""));
+        let c = Compose::new(&r, &dir);
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+        let err = create(&c, &dir, &data, "manual", &mut ui).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("files.tar.gz, but it is not in"), "{msg}");
+        assert!(msg.contains("Colima"), "{msg}");
+        // The app was never stopped, and the empty snapshot is removed.
+        assert_eq!(labels(&r), vec!["tar files", "rm"]);
+        assert!(list(&dir).unwrap().is_empty());
+        assert_eq!(fs::read_dir(dir.join("snapshots")).unwrap().count(), 0);
     }
 
     #[test]

@@ -8,9 +8,29 @@ been removed, so the first one to download is 0.1.0-rc.2.
 
 ### Changed
 
+- The deployment folder without `--dir`: `FPOSTCTL_DIR` when it is set, else
+  `/srv/featherpost` when it exists or for root, else `~/featherpost`. A user
+  without root no longer has to pass `--dir` to every command. The command
+  prints the folder it picked. README covers running without root and on a Mac.
 - Releases no longer wait for the Apple silicon build: they come out with the
   two Linux files, and the Mac file and its `SHA256SUMS` line are added when
   GitHub finds a macOS runner (re-run the failed jobs when it gave up).
+
+### Fixed
+
+- `config publish` works on an `init` that stopped half way: it saves the new
+  list for `init` (and rewrites the Compose file when there is one) without
+  starting anything. Before, an address the machine does not have stopped
+  `init` at "start", and `config publish` refused to run until `init` finished.
+- A snapshot stops with an error when its archives are not in the deployment
+  folder after the helper container wrote them. Docker in a VM (Colima on a
+  Mac) shares only some folders with it; outside them the snapshot was
+  reported as taken but held only the configuration, and `rollback` failed. The
+  check runs after the files, before the app is stopped.
+- Clearer errors: `init` names the deployment folder it cannot create and how
+  to pick another; "no deployment" mentions `--dir` and `FPOSTCTL_DIR`; a port
+  Docker cannot publish says why (an address this machine does not have, or a
+  port another program uses) and how to change it.
 
 ## [0.1.0-rc.5] - 2026-12-23
 

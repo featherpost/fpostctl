@@ -34,6 +34,26 @@ pub struct Compose<'a> {
     pub dir: PathBuf,
 }
 
+/// What to do when Docker cannot publish a port, from what Docker printed.
+fn bind_hint(said: &str) -> Option<&'static str> {
+    if said.contains("cannot assign requested address") {
+        Some(
+            "This machine has no such IP address: an address the app is published on must be \
+             one of this machine's own (see `ip -br addr`). Docker in a VM, such as Colima on a \
+             Mac, cannot publish on the Mac's addresses. Change the list with \
+             `fpostctl config publish <IP:PORT>...` or `fpostctl config publish --none`.",
+        )
+    } else if said.contains("address already in use") || said.contains("port is already allocated")
+    {
+        Some(
+            "Another program already uses that port: stop it, or publish on another port \
+             (`fpostctl config publish`, without Caddy).",
+        )
+    } else {
+        None
+    }
+}
+
 impl<'a> Compose<'a> {
     pub fn new(r: &'a dyn Runner, dir: impl Into<PathBuf>) -> Compose<'a> {
         Compose { r, dir: dir.into() }
@@ -64,9 +84,12 @@ impl<'a> Compose<'a> {
                 said
             };
             return Err(CtlError::Failed(format!(
-                "docker compose {} failed (exit {}): {said}",
+                "docker compose {} failed (exit {}): {said}{}",
                 rest.join(" "),
-                out.code
+                out.code,
+                bind_hint(said)
+                    .map(|h| format!("\n{h}"))
+                    .unwrap_or_default()
             )));
         }
         Ok(out)
@@ -317,6 +340,30 @@ mod tests {
         r.on("docker compose", fail("no such service: web"));
         let err = Compose::new(&r, "/srv/fp").stop("web").unwrap_err();
         assert!(err.to_string().contains("no such service: web"), "{err}");
+    }
+
+    #[test]
+    fn a_failed_bind_explains_itself() {
+        let r = FakeRunner::new();
+        r.on(
+            "docker compose",
+            fail("Error: failed to bind host port 192.168.0.163:3000/tcp: cannot assign requested address"),
+        );
+        let err = Compose::new(&r, "/srv/fp").up().unwrap_err().to_string();
+        assert!(err.contains("cannot assign requested address"), "{err}");
+        assert!(err.contains("no such IP address"), "{err}");
+        assert!(err.contains("fpostctl config publish --none"), "{err}");
+        let r = FakeRunner::new();
+        r.on(
+            "docker compose",
+            fail("Bind for 0.0.0.0:80 failed: port is already allocated"),
+        );
+        let err = Compose::new(&r, "/srv/fp").up().unwrap_err().to_string();
+        assert!(
+            err.contains("Another program already uses that port"),
+            "{err}"
+        );
+        assert_eq!(bind_hint("no such service: web"), None);
     }
 
     #[test]

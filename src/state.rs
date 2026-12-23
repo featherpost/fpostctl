@@ -92,8 +92,10 @@ impl CtlFile {
 pub fn require(dir: &Path) -> Result<CtlFile> {
     let file = CtlFile::load(dir)?.ok_or_else(|| {
         CtlError::Usage(format!(
-            "no deployment in {}: run fpostctl init",
-            dir.display()
+            "no deployment in {}: run fpostctl init, or name the folder of another one with \
+             --dir or {}",
+            dir.display(),
+            crate::dir::DIR_ENV
         ))
     })?;
     if file.state.is_none() {
@@ -155,7 +157,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = require(dir.path()).unwrap_err();
         assert!(
-            matches!(&err, CtlError::Usage(m) if m.starts_with("no deployment in ") && m.ends_with(": run fpostctl init"))
+            matches!(&err, CtlError::Usage(m) if m.starts_with("no deployment in ") && m.contains(": run fpostctl init, or name the folder"))
         );
         let mut file = sample();
         file.state = None;

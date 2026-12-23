@@ -160,6 +160,8 @@ pub mod fake {
         dns: RefCell<HashMap<String, Vec<IpAddr>>>,
         calls: RefCell<Vec<String>>,
         clock: RefCell<jiff::Timestamp>,
+        /// Docker runs where the host folders are not shared (a VM): helpers write nothing here.
+        unshared: std::cell::Cell<bool>,
     }
 
     impl Default for FakeRunner {
@@ -176,6 +178,7 @@ pub mod fake {
                 dns: RefCell::new(HashMap::new()),
                 calls: RefCell::new(Vec::new()),
                 clock: RefCell::new("2026-12-14T11:45:00Z".parse().unwrap()),
+                unshared: std::cell::Cell::new(false),
             }
         }
 
@@ -202,9 +205,41 @@ pub mod fake {
             self.dns.borrow_mut().insert(host.to_string(), ips);
         }
 
+        /// Docker in a VM that does not share the host folders: a helper's `mv /out/…` leaves
+        /// nothing in the mounted folder.
+        pub fn unshared(&self) {
+            self.unshared.set(true);
+        }
+
         /// Every call so far, one line each.
         pub fn calls(&self) -> Vec<String> {
             self.calls.borrow().clone()
+        }
+    }
+
+    /// Like a real helper container on a shared folder: `docker run -v HOST:/out … mv
+    /// /out/A.part /out/A` leaves `HOST/A` (empty) when the folder exists.
+    fn write_helper_archives(cmd: &Cmd) {
+        if cmd.program != "docker" || cmd.args.first().map(String::as_str) != Some("run") {
+            return;
+        }
+        let Some(out) = cmd.args.iter().find_map(|a| a.strip_suffix(":/out")) else {
+            return;
+        };
+        for arg in &cmd.args {
+            for part in arg.split("mv /out/").skip(1) {
+                if let Some(name) = part
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|d| d.strip_prefix("/out/"))
+                {
+                    let name = name.trim_end_matches(';');
+                    let dir = std::path::Path::new(out);
+                    if dir.is_dir() {
+                        let _ = std::fs::write(dir.join(name), "");
+                    }
+                }
+            }
         }
     }
 
@@ -224,11 +259,15 @@ pub mod fake {
         fn run(&self, cmd: &Cmd) -> std::io::Result<Out> {
             let line = cmd.line();
             self.calls.borrow_mut().push(line.clone());
-            Ok(next(&mut self.scripts.borrow_mut(), &line).unwrap_or(Out {
+            let out = next(&mut self.scripts.borrow_mut(), &line).unwrap_or(Out {
                 code: 127,
                 stdout: String::new(),
                 stderr: format!("fake: no script for `{line}`"),
-            }))
+            });
+            if out.code == 0 && !self.unshared.get() {
+                write_helper_archives(cmd);
+            }
+            Ok(out)
         }
 
         fn run_attached(&self, cmd: &Cmd) -> std::io::Result<i32> {

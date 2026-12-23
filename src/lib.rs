@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod commands;
+pub mod dir;
 pub mod docker;
 pub mod envfile;
 pub mod error;

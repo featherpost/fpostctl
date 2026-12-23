@@ -12,6 +12,7 @@ use fp_ctl::commands::update::UpdateOutcome;
 use fp_ctl::commands::{
     Ctx, config, init, menu, remote, restore, rollback, service, status, update,
 };
+use fp_ctl::dir::Source;
 use fp_ctl::error::{CtlError, Result, exit_code};
 use fp_ctl::runner::SystemRunner;
 use fp_ctl::ui::{Mode, Ui};
@@ -24,13 +25,17 @@ fn run(cli: Cli) -> Result<u8> {
         let code = remote::forward(&SystemRunner, &mut ui, host, &argv)?;
         return Ok(exit_byte(code));
     }
+    let (dir, source) = fp_ctl::dir::resolve_here(cli.dir);
+    if ui.mode == Mode::Pretty && source != Source::Flag {
+        eprintln!("Deployment folder: {} ({})", dir.display(), source.reason());
+    }
     let Some(command) = cli.command else {
         if ui.mode != Mode::Pretty {
             let _ = Cli::command().print_help();
             return Err(CtlError::Usage("no command given".into()));
         }
         let mut ctx = Ctx {
-            dir: cli.dir,
+            dir: dir.clone(),
             r: &SystemRunner,
             ui: &mut ui,
             dry_run: cli.dry_run,
@@ -39,7 +44,7 @@ fn run(cli: Cli) -> Result<u8> {
         return Ok(0);
     };
     let mut ctx = Ctx {
-        dir: cli.dir,
+        dir,
         r: &SystemRunner,
         ui: &mut ui,
         dry_run: cli.dry_run,

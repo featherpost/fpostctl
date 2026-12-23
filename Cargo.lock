@@ -229,6 +229,7 @@ dependencies = [
  "getrandom 0.4.4",
  "indicatif",
  "jiff",
+ "libc",
  "rustls",
  "semver",
  "serde",

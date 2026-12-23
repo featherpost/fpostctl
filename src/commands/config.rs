@@ -4,13 +4,15 @@ use serde_json::json;
 
 use super::{Ctx, hosts, read_env};
 use crate::docker::{APP, Compose, Health};
+use crate::envfile::write_private;
 use crate::envfile::{Finding, Level};
 use crate::error::{CtlError, Result};
 use crate::health::check_hosts;
 use crate::release;
 use crate::state::{self, CtlFile};
 use crate::templates::{
-    diff, has_custom_import, proxy_requirements, valid_publish_list, with_published,
+    diff, has_custom_import, proxy_requirements, valid_publish_list_with, valid_trusted_list,
+    with_published,
 };
 use crate::types::{DeployMode, Proxy};
 use crate::ui::Mode;
@@ -138,7 +140,16 @@ pub fn check(ctx: &mut Ctx) -> Result<()> {
 
 /// `config publish`: show the addresses the app is published on, or replace them, rewrite
 /// `docker-compose.yml` and start a new app container on them.
-pub fn publish(ctx: &mut Ctx, addresses: &[String], none: bool) -> Result<()> {
+/// What `config publish` was given.
+pub struct PublishArgs {
+    pub addresses: Vec<String>,
+    pub none: bool,
+    /// For `TRUSTED_PROXIES`.
+    pub proxy: Vec<String>,
+    pub allow_public: bool,
+}
+
+pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
     // Also on an init that stopped half way: a published address the machine does not have
     // stops init at "start", and this is how to change it before continuing.
     let mut file = match CtlFile::load(&ctx.dir)? {
@@ -146,14 +157,33 @@ pub fn publish(ctx: &mut Ctx, addresses: &[String], none: bool) -> Result<()> {
         _ => state::require(&ctx.dir)?,
     };
     let unfinished = file.state.is_none();
-    if addresses.is_empty() && !none {
+    let env_path = ctx.dir.join(".env");
+    let mut env = if env_path.exists() {
+        Some(read_env(&ctx.dir)?)
+    } else {
+        None
+    };
+    let trusted_now = env
+        .as_ref()
+        .and_then(|e| e.get("TRUSTED_PROXIES"))
+        .filter(|t| !t.is_empty());
+    if args.addresses.is_empty() && !args.none && args.proxy.is_empty() {
         if ctx.ui.mode == Mode::Json {
-            ctx.ui
-                .json(&json!({ "publish": file.publish, "always": "127.0.0.1:3000" }));
+            ctx.ui.json(&json!({
+                "publish": file.publish,
+                "always": "127.0.0.1:3000",
+                "trusted_proxies": trusted_now,
+            }));
         } else {
             ctx.ui.info("127.0.0.1:3000 (always)");
             for p in &file.publish {
                 ctx.ui.info(p);
+            }
+            match &trusted_now {
+                Some(t) => ctx.ui.info(&format!("TRUSTED_PROXIES={t}")),
+                None => ctx.ui.info(
+                    "TRUSTED_PROXIES is not set: any private address may set the client address",
+                ),
             }
         }
         return Ok(());
@@ -165,7 +195,20 @@ pub fn publish(ctx: &mut Ctx, addresses: &[String], none: bool) -> Result<()> {
                 .into(),
         ));
     }
-    let list = valid_publish_list(&addresses.join(",")).map_err(CtlError::Usage)?;
+    let list = if args.addresses.is_empty() && !args.none {
+        // Only `--proxy`: the addresses stay.
+        file.publish.clone()
+    } else {
+        valid_publish_list_with(&args.addresses.join(","), args.allow_public)
+            .map_err(CtlError::Usage)?
+    };
+    let trusted: Option<Vec<String>> = if args.none {
+        Some(Vec::new())
+    } else if args.proxy.is_empty() {
+        None
+    } else {
+        Some(valid_trusted_list(&args.proxy.join(",")).map_err(CtlError::Usage)?)
+    };
     let path = ctx.dir.join("docker-compose.yml");
     // An init stopped before "files" has no Compose file yet: it writes one from the answers.
     let old = match std::fs::read_to_string(&path) {
@@ -176,10 +219,22 @@ pub fn publish(ctx: &mut Ctx, addresses: &[String], none: bool) -> Result<()> {
         .as_deref()
         .map(|o| with_published(o, &list))
         .transpose()?;
+    let new_env = match (&mut env, &trusted) {
+        (Some(e), Some(t)) if !(t.is_empty() && e.get("TRUSTED_PROXIES").is_none()) => {
+            let before = e.to_string();
+            e.set("TRUSTED_PROXIES", &t.join(","));
+            let after = e.to_string();
+            (after != before).then_some((before, after))
+        }
+        _ => None,
+    };
     if ctx.dry_run {
         ctx.ui.info("dry run: nothing is changed. Would write:");
         if let (Some(old), Some(new)) = (&old, &new) {
             ctx.ui.raw(&diff("docker-compose.yml", old, new));
+        }
+        if let Some((before, after)) = &new_env {
+            ctx.ui.raw(&diff(".env", before, after));
         }
         if unfinished {
             ctx.ui.info("and save the list for `fpostctl init`");
@@ -195,11 +250,27 @@ pub fn publish(ctx: &mut Ctx, addresses: &[String], none: bool) -> Result<()> {
         std::fs::write(&tmp, new)?;
         std::fs::rename(&tmp, &path)?;
     }
+    if let Some((_, after)) = &new_env {
+        write_private(&env_path, after)?;
+    }
     if let Some(a) = file.answers.as_mut() {
         a.publish = list.clone();
+        if let Some(t) = &trusted {
+            a.trusted_proxies = t.clone();
+        }
     }
     file.publish = list;
     file.save(&ctx.dir)?;
+    let trusted_after = match &trusted {
+        Some(t) => (!t.is_empty()).then(|| t.join(",")),
+        None => trusted_now,
+    };
+    if !file.publish.is_empty() && trusted_after.is_none() {
+        ctx.ui.warn(
+            "TRUSTED_PROXIES is not set: any host on that private network may set the client \
+             address sign-in rate limiting uses. Name your proxy with `--proxy <IP>`",
+        );
+    }
     if unfinished {
         ctx.ui.outro_ok(
             "Saved. Run `fpostctl init` and continue: it starts the app with these addresses",
@@ -214,7 +285,11 @@ pub fn publish(ctx: &mut Ctx, addresses: &[String], none: bool) -> Result<()> {
     } else {
         format!("127.0.0.1:3000, {}", file.publish.join(", "))
     };
-    ctx.ui.outro_ok(&format!("The app is published on {shown}"));
+    let proxies = trusted_after
+        .map(|t| format!("; TRUSTED_PROXIES={t}"))
+        .unwrap_or_default();
+    ctx.ui
+        .outro_ok(&format!("The app is published on {shown}{proxies}"));
     Ok(())
 }
 
@@ -222,11 +297,11 @@ pub fn print_proxy_config(ctx: &mut Ctx) -> Result<()> {
     // The running version's file when there is one and GitHub answers; else the built-in copy.
     let file = CtlFile::load(&ctx.dir).ok().flatten();
     // The addresses of this deployment, also while its init is stopped half way.
-    let publish = file
+    let (publish, network) = file
         .as_ref()
         .map(|f| match (&f.state, &f.answers) {
-            (None, Some(a)) => a.publish.clone(),
-            _ => f.publish.clone(),
+            (None, Some(a)) => (a.publish.clone(), a.network.clone()),
+            _ => (f.publish.clone(), f.network.clone()),
         })
         .unwrap_or_default();
     let running = file
@@ -241,7 +316,8 @@ pub fn print_proxy_config(ctx: &mut Ctx) -> Result<()> {
     if offline {
         ctx.ui.info("(offline: using the copy built into fpostctl)");
     }
-    ctx.ui.raw(proxy_requirements(&text, &publish).trim_end());
+    ctx.ui
+        .raw(proxy_requirements(&text, &publish, network.as_deref()).trim_end());
     Ok(())
 }
 
@@ -477,8 +553,12 @@ mod tests {
                 ui: &mut ui,
                 dry_run: false,
             },
-            &addresses,
-            none,
+            &PublishArgs {
+                addresses,
+                none,
+                proxy: Vec::new(),
+                allow_public: false,
+            },
         );
         (res, cap)
     }
@@ -589,6 +669,10 @@ mod tests {
             acme_email: None,
             data_path: "/srv/featherpost/data".into(),
             publish: file.publish.clone(),
+            network: None,
+            network_new: false,
+            network_subnet: None,
+            trusted_proxies: Vec::new(),
         });
         file.save(dir).unwrap();
         let compose = with_published(EMBEDDED_NO_PROXY, &file.publish).unwrap();
@@ -638,6 +722,129 @@ mod tests {
         assert!(
             matches!(res, Err(CtlError::Usage(ref m)) if m.contains("run fpostctl init")),
             "{res:?}"
+        );
+    }
+
+    fn publish_with(
+        dir: &std::path::Path,
+        r: &FakeRunner,
+        args: PublishArgs,
+    ) -> (Result<()>, crate::ui::Captured) {
+        let (mut ui, cap) = Ui::capture(Mode::Plain, true);
+        let res = publish(
+            &mut Ctx {
+                dir: dir.to_path_buf(),
+                r,
+                ui: &mut ui,
+                dry_run: false,
+            },
+            &args,
+        );
+        (res, cap)
+    }
+
+    fn healthy(r: &FakeRunner) {
+        r.on(
+            &format!("{P} "),
+            out(
+                0,
+                "{\"Service\":\"featherpost\",\"State\":\"running\",\"Health\":\"healthy\"}\n",
+                "",
+            ),
+        );
+    }
+
+    fn env_value(dir: &std::path::Path, key: &str) -> Option<String> {
+        read_env(dir).unwrap().get(key)
+    }
+
+    #[test]
+    fn publish_with_proxy_writes_trusted_proxies_and_none_drops_it() {
+        let (_t, dir) = deployment(5);
+        no_proxy(&dir);
+        let r = FakeRunner::new();
+        healthy(&r);
+        let args = |a: &[&str], p: &[&str], none| PublishArgs {
+            addresses: a.iter().map(|s| s.to_string()).collect(),
+            none,
+            proxy: p.iter().map(|s| s.to_string()).collect(),
+            allow_public: false,
+        };
+        let (res, cap) = publish_with(&dir, &r, args(&["10.0.0.5:3000"], &["10.0.0.2"], false));
+        res.unwrap();
+        assert_eq!(
+            env_value(&dir, "TRUSTED_PROXIES").as_deref(),
+            Some("10.0.0.2")
+        );
+        assert!(
+            cap.out().contains("TRUSTED_PROXIES=10.0.0.2"),
+            "{}",
+            cap.out()
+        );
+
+        // `--proxy` alone changes the proxy and keeps the addresses.
+        let (res, _) = publish_with(&dir, &r, args(&[], &["10.0.0.3"], false));
+        res.unwrap();
+        assert_eq!(
+            env_value(&dir, "TRUSTED_PROXIES").as_deref(),
+            Some("10.0.0.3")
+        );
+        assert_eq!(
+            CtlFile::load(&dir).unwrap().unwrap().publish,
+            ["10.0.0.5:3000"]
+        );
+
+        let (res, _) = publish_with(&dir, &r, args(&[], &[], true));
+        res.unwrap();
+        assert_eq!(env_value(&dir, "TRUSTED_PROXIES").as_deref(), Some(""));
+        assert!(CtlFile::load(&dir).unwrap().unwrap().publish.is_empty());
+    }
+
+    #[test]
+    fn publish_without_a_proxy_warns_and_public_needs_allow_public() {
+        let (_t, dir) = deployment(5);
+        no_proxy(&dir);
+        let r = FakeRunner::new();
+        healthy(&r);
+        let mut a = PublishArgs {
+            addresses: vec!["10.0.0.5:3000".into()],
+            none: false,
+            proxy: Vec::new(),
+            allow_public: false,
+        };
+        let (res, cap) = publish_with(&dir, &r, PublishArgs { ..a });
+        res.unwrap();
+        assert!(
+            cap.out().contains("TRUSTED_PROXIES is not set"),
+            "{}",
+            cap.out()
+        );
+
+        a = PublishArgs {
+            addresses: vec!["203.0.113.5:3000".into()],
+            none: false,
+            proxy: vec!["10.0.0.2".into()],
+            allow_public: false,
+        };
+        let (res, _) = publish_with(&dir, &r, a);
+        assert!(
+            matches!(res, Err(CtlError::Usage(ref m)) if m.contains("--allow-public")),
+            "{res:?}"
+        );
+        let (res, _) = publish_with(
+            &dir,
+            &r,
+            PublishArgs {
+                addresses: vec!["203.0.113.5:3000".into()],
+                none: false,
+                proxy: vec!["10.0.0.2".into()],
+                allow_public: true,
+            },
+        );
+        res.unwrap();
+        assert_eq!(
+            CtlFile::load(&dir).unwrap().unwrap().publish,
+            ["203.0.113.5:3000"]
         );
     }
 }

@@ -120,8 +120,16 @@ pub enum ConfigCmd {
         /// any, show the list.
         #[arg(value_name = "IP:PORT")]
         addresses: Vec<String>,
-        /// Publish on 127.0.0.1:3000 only.
-        #[arg(long, conflicts_with = "addresses")]
+        /// Publish on 127.0.0.1:3000 only (and drop TRUSTED_PROXIES from .env).
+        #[arg(long, conflicts_with_all = ["addresses", "proxy", "allow_public"])]
         none: bool,
+        /// The reverse proxy's address or range as this server sees it (10.0.0.2); written to
+        /// TRUSTED_PROXIES in .env, so only it may set the client address. Repeat or separate
+        /// with commas for more.
+        #[arg(long, value_name = "IP[/BITS]", value_delimiter = ',')]
+        proxy: Vec<String>,
+        /// Take public addresses too (the app answers in plain HTTP there: keep them firewalled).
+        #[arg(long)]
+        allow_public: bool,
     },
 }

@@ -19,6 +19,7 @@ use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
 use crate::health::check_hosts;
 use crate::release;
+use crate::runner::cmd;
 use crate::state::{CtlFile, InitAnswers, RunState};
 use crate::templates::proxy_requirements;
 use crate::types::{Channel, Proxy};
@@ -119,6 +120,7 @@ pub(crate) fn flow(
         channel: existing.as_ref().map_or(Channel::Stable, |f| f.channel),
         keep_snapshots: existing.as_ref().map_or(5, |f| f.keep_snapshots),
         publish: answers.publish.clone(),
+        network: answers.network.clone(),
         init_step: Some(done.max(1)),
         answers: Some(answers.clone()),
         state: None,
@@ -212,6 +214,9 @@ fn pick_version(ctx: &mut Ctx) -> Result<(String, Channel)> {
 
 /// Step 6: pull, start, wait for health, then ask each host.
 fn start(ctx: &mut Ctx, env: &EnvFile, a: &InitAnswers) -> Result<()> {
+    if let (Some(name), true) = (&a.network, a.network_new) {
+        create_network(ctx, name, a.network_subnet.as_deref())?;
+    }
     let c = Compose::new(ctx.r, &ctx.dir);
     let step = ctx.ui.step_start("Pulling the Featherpost image");
     let pulled = c.pull(APP);
@@ -231,6 +236,40 @@ fn start(ctx: &mut Ctx, env: &EnvFile, a: &InitAnswers) -> Result<()> {
             ));
         }
     }
+    Ok(())
+}
+
+/// The new network of the answers, unless it is already there (an init that resumes).
+fn create_network(ctx: &mut Ctx, name: &str, subnet: Option<&str>) -> Result<()> {
+    let there = ctx
+        .r
+        .run(&cmd(
+            "docker",
+            &["network", "inspect", "--format", "{{.Name}}", name],
+        ))
+        .is_ok_and(|o| o.code == 0);
+    if there {
+        ctx.ui.info(&format!("Network {name} is already there"));
+        return Ok(());
+    }
+    let step = ctx
+        .ui
+        .step_start(&format!("Creating the Docker network {name}"));
+    let mut args = vec!["network", "create"];
+    if let Some(s) = subnet {
+        args.extend(["--subnet", s]);
+    }
+    args.push(name);
+    let out = ctx.r.run(&cmd("docker", &args))?;
+    if out.code != 0 {
+        ctx.ui.step_fail(step, "");
+        return Err(CtlError::Failed(format!(
+            "cannot create the Docker network {name} (exit {}): {}",
+            out.code,
+            out.stderr.trim()
+        )));
+    }
+    ctx.ui.step_ok(step, subnet.unwrap_or(""));
     Ok(())
 }
 
@@ -266,8 +305,9 @@ fn next_steps(ctx: &mut Ctx, answers: &InitAnswers) -> Result<()> {
     if answers.proxy == Proxy::None {
         let compose = std::fs::read_to_string(ctx.dir.join("docker-compose.yml"))?;
         ctx.ui.info("Your reverse proxy must do this:");
-        ctx.ui
-            .raw(proxy_requirements(&compose, &answers.publish).trim_end());
+        ctx.ui.raw(
+            proxy_requirements(&compose, &answers.publish, answers.network.as_deref()).trim_end(),
+        );
     }
     Ok(())
 }

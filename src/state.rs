@@ -27,6 +27,17 @@ pub struct InitAnswers {
     /// More addresses for the app besides `127.0.0.1:3000` (`IP:PORT`), without Caddy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publish: Vec<String>,
+    /// The Docker network the deployment runs on; `None` for its own Compose network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// `network` is made by `init` (with `network_subnet` when given), not one already there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_new: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_subnet: Option<String>,
+    /// The reverse proxy's addresses for `TRUSTED_PROXIES`, with `publish`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxies: Vec<String>,
 }
 
 /// Written by the kit after each deploy.
@@ -55,6 +66,10 @@ pub struct CtlFile {
     /// `init`, `update` and `config publish`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publish: Vec<String>,
+    /// The Docker network the containers join (external to the Compose project), written into
+    /// `docker-compose.yml` by `init` and `update`; `None` for the project's own network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
     pub init_step: Option<u8>,
     pub answers: Option<InitAnswers>,
     pub state: Option<RunState>,
@@ -117,6 +132,7 @@ mod tests {
             channel: Channel::Stable,
             keep_snapshots: 5,
             publish: Vec::new(),
+            network: None,
             init_step: Some(3),
             answers: Some(InitAnswers {
                 mode: DeployMode::Split,
@@ -127,6 +143,10 @@ mod tests {
                 acme_email: Some("me@example.com".into()),
                 data_path: "./data".into(),
                 publish: Vec::new(),
+                network: None,
+                network_new: false,
+                network_subnet: None,
+                trusted_proxies: Vec::new(),
             }),
             state: Some(RunState {
                 version: "0.4.1".into(),

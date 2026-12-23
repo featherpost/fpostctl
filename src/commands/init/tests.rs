@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 const ENV_EXAMPLE: &str = include_str!("../../../deploy/.env.example");
 const NO_PROXY: &str = include_str!("../../../deploy/docker-compose.no-proxy.yml");
+const CADDY_COMPOSE: &str = include_str!("../../../deploy/docker-compose.yml");
 const RELEASES: &str = "https://api.github.com/repos/featherpost/featherpost/releases";
 const HEALTHY: &str =
     "{\"Service\":\"featherpost\",\"State\":\"running\",\"Health\":\"healthy\"}\n";
@@ -137,7 +138,7 @@ fn base(dir: &Path, tags: &[&str]) -> FakeRunner {
     r.on_http(RELEASES, resp(200, &releases_json(tags)));
     for tag in tags {
         r.on_http(&raw(tag, ".env.example"), resp(200, ENV_EXAMPLE));
-        r.on_http(&raw(tag, "docker-compose.yml"), resp(200, "services: {}\n"));
+        r.on_http(&raw(tag, "docker-compose.yml"), resp(200, CADDY_COMPOSE));
         r.on_http(
             &raw(tag, "docker-compose.no-proxy.yml"),
             resp(200, NO_PROXY),
@@ -174,6 +175,7 @@ const SPLIT_CADDY: &[&str] = &[
     "pages.example",
     "Bundled Caddy",
     "me@blog.example",
+    "Its own",
     "",
 ];
 
@@ -191,6 +193,10 @@ fn answers(dir: &Path) -> InitAnswers {
         acme_email: Some("me@blog.example".into()),
         data_path: format!("{}/data", dir.display()),
         publish: Vec::new(),
+        network: None,
+        network_new: false,
+        network_subnet: None,
+        trusted_proxies: Vec::new(),
     }
 }
 
@@ -202,6 +208,7 @@ fn stopped_at(dir: &Path, step: u8) {
         channel: Channel::Stable,
         keep_snapshots: 5,
         publish: Vec::new(),
+        network: None,
         init_step: Some(step),
         answers: Some(answers(dir)),
         state: None,
@@ -394,7 +401,7 @@ fn init_start_over_keeps_session_secret() {
         std::fs::write(dir.join("caddy.d/custom.caddy"), "mine\n").unwrap();
         let r = machine(&dir, &["v0.4.2"]);
         let mut answers = if force { vec![] } else { vec!["Start over"] };
-        answers.extend(["Split", "", "", "", "Bundled Caddy", "", ""]);
+        answers.extend(["Split", "", "", "", "Bundled Caddy", "", "Its own", ""]);
         let mut s = script(&answers);
         let (res, cap) = go(&dir, &r, force, &mut s);
         res.unwrap();
@@ -532,7 +539,14 @@ fn init_busy_port_fails_before_writing() {
 fn init_none_proxy_skips_ports_and_dns() {
     let (_t, dir) = tempdir();
     let r = machine(&dir, &["v0.4.2"]);
-    let mut s = script(&["Single", "blog.example", "None", "On this server", ""]);
+    let mut s = script(&[
+        "Single",
+        "blog.example",
+        "None",
+        "On this server",
+        "Its own",
+        "",
+    ]);
     let (res, cap) = go(&dir, &r, false, &mut s);
     res.unwrap();
     assert!(s.answers.is_empty());
@@ -651,7 +665,7 @@ fn init_single_mode_keeps_sample_hosts_out_of_existing_env() {
     )
     .unwrap();
     let r = machine(&dir, &["v0.4.2"]);
-    let mut s = script(&["Single", "", "None", "On this server", ""]);
+    let mut s = script(&["Single", "", "None", "On this server", "Its own", ""]);
     let (res, _cap) = go(&dir, &r, false, &mut s);
     res.unwrap();
     let env = env_of(&dir);
@@ -678,6 +692,8 @@ fn init_without_caddy_publishes_the_app_on_more_addresses() {
         "None",
         "From other servers",
         "10.0.0.5:3000, 10.8.0.5:3000",
+        "10.0.0.2",
+        "Its own",
         "",
     ]);
     let (res, _cap) = go(&dir, &r, false, &mut s);
@@ -694,6 +710,10 @@ fn init_without_caddy_publishes_the_app_on_more_addresses() {
     );
     let file = CtlFile::load(&dir).unwrap().unwrap();
     assert_eq!(file.publish, ["10.0.0.5:3000", "10.8.0.5:3000"]);
+    assert_eq!(
+        env_of(&dir).get("TRUSTED_PROXIES").as_deref(),
+        Some("10.0.0.2")
+    );
 }
 
 #[test]
@@ -712,4 +732,107 @@ fn a_folder_that_cannot_be_created_is_named_with_the_way_out() {
         "{err}"
     );
     assert!(err.contains("--dir or FPOSTCTL_DIR"), "{err}");
+}
+
+const NETWORKS: &str = "bridge\tbridge\nhost\thost\nnone\tnull\nproxy\tbridge\nrest-net\tbridge\n\
+                        lan\tmacvlan\nswarm\toverlay\n";
+
+#[test]
+fn init_joins_a_docker_network_that_is_there() {
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    r.on("docker network ls", ok(NETWORKS));
+    let mut s = script(&[
+        "Single",
+        "blog.example",
+        "None",
+        "On this server",
+        "Join proxy",
+        "",
+    ]);
+    let (res, cap) = go(&dir, &r, false, &mut s);
+    res.unwrap();
+    assert!(s.answers.is_empty());
+    let compose = std::fs::read_to_string(dir.join("docker-compose.yml")).unwrap();
+    assert!(
+        compose.contains("  featherpost:\n    networks: [default, fpostctl-shared]"),
+        "{compose}"
+    );
+    assert!(
+        compose.ends_with("  fpostctl-shared:\n    name: proxy\n    external: true\n"),
+        "{compose}"
+    );
+    let file = CtlFile::load(&dir).unwrap().unwrap();
+    assert_eq!(file.network.as_deref(), Some("proxy"));
+    assert!(
+        !r.calls()
+            .iter()
+            .any(|c| c.starts_with("docker network create"))
+    );
+    let out = cap.out();
+    assert!(out.contains("reverse_proxy featherpost:3000"), "{out}");
+}
+
+#[test]
+fn init_creates_a_new_network_with_its_subnet_before_starting() {
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    r.on("docker network ls", ok(NETWORKS));
+    r.on(
+        "docker network inspect",
+        Out {
+            code: 1,
+            stdout: String::new(),
+            stderr: "Error: No such network: blog-net".into(),
+        },
+    );
+    r.on("docker network create", ok("abc123\n"));
+    let mut s = script(&[
+        "Split",
+        "blog.example",
+        "admin.example",
+        "pages.example",
+        "Bundled Caddy",
+        "me@blog.example",
+        "Create a new network",
+        "blog-net",
+        "Set a subnet",
+        "172.30.0.0/24",
+        "",
+    ]);
+    let (res, _cap) = go(&dir, &r, false, &mut s);
+    res.unwrap();
+    let calls = r.calls();
+    let create = calls
+        .iter()
+        .position(|c| c == "docker network create --subnet 172.30.0.0/24 blog-net")
+        .unwrap_or_else(|| panic!("{calls:?}"));
+    let up = calls.iter().position(|c| c.contains(" up")).unwrap();
+    assert!(create < up, "{calls:?}");
+    let compose = std::fs::read_to_string(dir.join("docker-compose.yml")).unwrap();
+    assert!(
+        compose.contains("name: blog-net\n    external: true")
+            && compose.contains("  caddy:\n    networks: [default, fpostctl-shared]")
+            && !compose.contains("  featherpost:\n    networks:"),
+        "{compose}"
+    );
+    let file = CtlFile::load(&dir).unwrap().unwrap();
+    assert_eq!(file.network.as_deref(), Some("blog-net"));
+}
+
+#[test]
+fn joinable_networks_leave_out_dockers_own_and_this_folders() {
+    let r = FakeRunner::new();
+    r.on(
+        "docker network ls",
+        ok(&format!(
+            "{NETWORKS}mysite_default\tbridge\nother_default\tbridge\n"
+        )),
+    );
+    let got: Vec<String> = super::ask::joinable_networks(&r, "mysite")
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(got, ["other_default", "proxy", "rest-net"]);
+    assert!(super::ask::joinable_networks(&FakeRunner::new(), "x").is_empty());
 }

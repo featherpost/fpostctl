@@ -318,6 +318,30 @@ fn update_without_caddy_keeps_the_published_addresses() {
 }
 
 #[test]
+fn update_keeps_the_docker_network() {
+    let s = setup(&[HEALTHY]);
+    let mut file = CtlFile::load(&s.dir).unwrap().unwrap();
+    file.proxy = crate::types::Proxy::None;
+    file.network = Some("proxy".into());
+    file.save(&s.dir).unwrap();
+    s.rig.fake.on_http(
+        &format!("{RAW}/v0.4.3/deploy/docker-compose.no-proxy.yml"),
+        resp(200, NO_PROXY),
+    );
+    s.rig
+        .fake
+        .on_http("http://127.0.0.1:3000/healthz", resp(200, ""));
+    let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+    let got = go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap();
+    assert_eq!(got, UpdateOutcome::Updated("0.4.3".into()));
+    let compose = std::fs::read_to_string(s.dir.join("docker-compose.yml")).unwrap();
+    assert!(
+        compose.ends_with("  fpostctl-shared:\n    name: proxy\n    external: true\n"),
+        "{compose}"
+    );
+}
+
+#[test]
 fn pull_happens_before_the_snapshot() {
     let s = setup(&[HEALTHY]);
     let (mut ui, _cap) = Ui::capture(Mode::Plain, false);

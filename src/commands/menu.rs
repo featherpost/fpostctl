@@ -215,6 +215,7 @@ mod tests {
             channel: crate::types::Channel::Stable,
             keep_snapshots: 5,
             publish: Vec::new(),
+            network: None,
             init_step: None,
             answers: None,
             state: None,

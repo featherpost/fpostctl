@@ -152,6 +152,7 @@ pub(crate) mod testutil {
             channel: Channel::Stable,
             keep_snapshots: keep,
             publish: Vec::new(),
+            network: None,
             init_step: None,
             answers: None,
             state: Some(RunState {

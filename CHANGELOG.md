@@ -8,6 +8,13 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+### Fixed
+
+- `init`'s note on a shared Docker network said the app believes the client
+  address every container there sends, also when `TRUSTED_PROXIES` names the
+  proxy. It now says which: with `TRUSTED_PROXIES`, only that address; without,
+  any container, and how to name the proxy (`config publish --proxy`).
+
 ## [0.1.0-rc.7] - 2026-12-23
 
 ### Added

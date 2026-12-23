@@ -836,3 +836,24 @@ fn joinable_networks_leave_out_dockers_own_and_this_folders() {
     assert_eq!(got, ["other_default", "proxy", "rest-net"]);
     assert!(super::ask::joinable_networks(&FakeRunner::new(), "x").is_empty());
 }
+
+#[test]
+fn the_shared_network_note_follows_trusted_proxies() {
+    let (warn, none) = super::ask::shared_note("proxy", Proxy::None, "");
+    assert!(
+        warn && none.contains("without TRUSTED_PROXIES the app believes"),
+        "{none}"
+    );
+    assert!(none.contains("fpostctl config publish --proxy"), "{none}");
+    let (warn, set) = super::ask::shared_note("proxy", Proxy::None, "172.31.250.50");
+    assert!(
+        warn && set.contains("only from TRUSTED_PROXIES (172.31.250.50)"),
+        "{set}"
+    );
+    assert!(!set.contains("believes the client address any"), "{set}");
+    let (warn, caddy) = super::ask::shared_note("proxy", Proxy::Caddy, "");
+    assert!(
+        !warn && caddy.starts_with("Only Caddy joins proxy"),
+        "{caddy}"
+    );
+}

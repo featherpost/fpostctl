@@ -8,6 +8,8 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+## [0.1.0-rc.10] - 2026-12-23
+
 ### Fixed
 
 - `config publish --none` kept `TRUSTED_PROXIES` only for published
@@ -197,7 +199,8 @@ First release candidate.
 - `--host` quotes arguments for a POSIX login shell on the server (sh, bash or
   zsh).
 
-[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.9...main
+[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.10...main
+[0.1.0-rc.10]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.10
 [0.1.0-rc.9]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.9
 [0.1.0-rc.8]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.8
 [0.1.0-rc.7]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.7

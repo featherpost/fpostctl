@@ -379,6 +379,18 @@ pub fn list_aside(dir: &Path) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
+/// Remove a folder of [`list_aside`], through the helper container (the data in it belongs to
+/// the app's user).
+pub fn remove_aside(r: &dyn Runner, dir: &Path, folder: &Path) -> Result<()> {
+    let name = folder
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| list_aside(dir).is_ok_and(|l| l.iter().any(|p| p.ends_with(n))))
+        .ok_or_else(|| CtlError::Failed(format!("{} is not data moved aside", folder.display())))?;
+    remove_snapshot(r, dir, &name)
+        .map_err(|e| CtlError::Failed(format!("cannot remove {}: {e}", folder.display())))
+}
+
 /// Remove all but the `keep` newest snapshots, through the helper container. The names in
 /// `protect` (the snapshot just made, the last update's) are never removed and do not count
 /// toward `keep`, nor is any folder of [`list_aside`]. Returns the names removed, newest first.

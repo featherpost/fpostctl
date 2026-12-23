@@ -109,7 +109,7 @@ These match `fpostctl --help`.
 | `init` | Write the deployment folder and start the server. `--force` replaces a `docker-compose.yml` or Caddyfile that fpostctl did not write and starts a stopped init over without asking (`.env` values are kept); `--print-proxy-config` prints the reverse proxy configuration and exits. |
 | `config check` | Check `.env` and the Compose file. |
 | `config publish [IP:PORT ...]` | Without the bundled Caddy: show, or replace, the addresses the app is published on besides `127.0.0.1:3000`; `--none` keeps `127.0.0.1:3000` only. Starts a new app container. |
-| `update` | Move the server to a newer version. `--check` only looks (exit 10 when there is one); `--to <VERSION>` picks a version; `--channel stable\|rc` picks the release channel; `--image <IMAGE>` uses another image (refused while the Compose file does not read `FEATHERPOST_IMAGE`). |
+| `update` | Move the server to a newer version. `--check` only looks (exit 10 when there is one); `--to <VERSION>` picks a version; `--channel stable\|rc` picks the release channel; `--image <REPOSITORY:TAG>` uses another image (refused while the Compose file does not read `FEATHERPOST_IMAGE`; an image built on this machine is used when it cannot be pulled). `versions` and `update --check` do not compare such an image with the releases; `update --to <VERSION>` goes back to an official one. |
 | `rollback` | Go back to the version before the last update. |
 | `versions` | List the versions that can be installed. |
 | `status` | Show the state of the server. |
@@ -117,7 +117,7 @@ These match `fpostctl --help`.
 | `start`, `stop`, `restart` | Start, stop or restart the server. `restart` starts a new container, so changes to `.env` apply. |
 | `run` | Run a server command in the container, such as `fpostctl run -- create-admin`. |
 | `snapshot` | Copy the data folder to a snapshot. |
-| `snapshots` | List the snapshots. |
+| `snapshots` | List the snapshots. `--remove-aside` removes, after asking, the folders a restore moved the old data into (`<time>-before-restore`). |
 | `restore [SNAPSHOT]` | Put a snapshot, an off-site backup (`--from drive\|s3`) or an export zip (`--file <PATH>`) back. |
 
 Options that every command takes:

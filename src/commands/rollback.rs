@@ -11,8 +11,7 @@ use crate::state;
 use crate::templates;
 use crate::ui::Ui;
 
-/// The image the Compose files use when `FEATHERPOST_IMAGE` is not set.
-pub(crate) const OFFICIAL_IMAGE: &str = "ghcr.io/featherpost/featherpost";
+pub(crate) use crate::envfile::OFFICIAL_IMAGE;
 
 /// A question to the operator; injected so tests can read and answer it.
 type Confirm<'c> = dyn FnMut(&mut Ui, &str) -> Result<bool> + 'c;

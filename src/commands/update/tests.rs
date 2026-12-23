@@ -17,7 +17,7 @@ const DF: &str =
 const RELEASES: &str = "[\
     {\"tag_name\":\"v0.4.3\",\"draft\":false,\"body\":\"Fixes the feed.\",\"published_at\":\"2026-12-10T00:00:00Z\"},\
     {\"tag_name\":\"v0.4.2\",\"draft\":false,\"body\":\"\",\"published_at\":\"2026-12-01T00:00:00Z\"},\
-    {\"tag_name\":\"v0.4.1\",\"draft\":false,\"body\":\"\",\"published_at\":\"2026-11-01T00:00:00Z\"}]";
+    {\"tag_name\":\"v0.4.1\",\"draft\":false,\"body\":\"Notes of 0.4.1\",\"published_at\":\"2026-11-01T00:00:00Z\"}]";
 const GH: &str = "https://api.github.com/repos/featherpost/featherpost";
 const RAW: &str = "https://raw.githubusercontent.com/featherpost/featherpost";
 const EXAMPLE: &str = "DEPLOY_MODE=split\nPUBLIC_HOST=blog.example.com\n\
@@ -854,6 +854,8 @@ fn downgrade_needs_extra_confirm() {
         "{}",
         cap.out()
     );
+    assert!(cap.out().contains("Going back to 0.4.1"), "{}", cap.out());
+    assert!(!cap.out().contains("Notes of 0.4.1"), "{}", cap.out());
     assert!(docker_calls(&s).is_empty(), "{:?}", s.rig.events());
 
     let s = setup(&[HEALTHY]);
@@ -998,6 +1000,44 @@ fn target_caddyfile_without_the_import_warns_about_caddy_d() {
     })
     .unwrap();
     assert!(!cap.out().contains(IGNORED), "{}", cap.out());
+}
+
+#[test]
+fn an_image_that_cannot_be_pulled_is_used_when_it_is_on_this_machine() {
+    let img = "fp-local/featherpost:mine";
+    let s = setup(&[HEALTHY]);
+    std::fs::write(s.dir.join("docker-compose.yml"), IMAGE_COMPOSE).unwrap();
+    s.rig.on("docker pull ", fail("pull access denied"));
+    s.rig.on("docker image inspect", ok("sha256:abc\n"));
+    let (mut ui, cap) = Ui::capture(Mode::Plain, true);
+    let got = go(&s, &mut ui, false, &args(false, None, Some(img)), &mut yes).unwrap();
+    assert_eq!(got, UpdateOutcome::Updated(img.into()));
+    assert!(
+        cap.err()
+            .contains("the image already on this machine is used")
+            || cap
+                .out()
+                .contains("the image already on this machine is used"),
+        "{}{}",
+        cap.out(),
+        cap.err()
+    );
+
+    // Not here either: nothing changes.
+    let s = setup(&[HEALTHY]);
+    std::fs::write(s.dir.join("docker-compose.yml"), IMAGE_COMPOSE).unwrap();
+    s.rig.on("docker pull ", fail("pull access denied"));
+    s.rig.on("docker image inspect", fail("No such image"));
+    let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+    let err = go(&s, &mut ui, false, &args(false, None, Some(img)), &mut yes).unwrap_err();
+    assert!(err.to_string().contains("nothing was changed"), "{err}");
+
+    // The official image is never taken from the machine.
+    let s = setup(&[HEALTHY]);
+    s.rig.on("docker pull ", fail("manifest unknown"));
+    s.rig.on("docker image inspect", ok("sha256:abc\n"));
+    let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+    assert!(go(&s, &mut ui, false, &args(false, None, None), &mut yes).is_err());
 }
 
 #[test]

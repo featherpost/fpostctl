@@ -66,7 +66,7 @@ fn run(cli: Cli) -> Result<u8> {
             return Ok(exit_byte(code));
         }
         Command::Snapshot => service::snapshot(&mut ctx)?,
-        Command::Snapshots => service::snapshots(&mut ctx)?,
+        Command::Snapshots { remove_aside } => service::snapshots(&mut ctx, remove_aside)?,
         Command::Restore {
             snapshot,
             file,

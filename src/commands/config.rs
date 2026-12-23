@@ -75,11 +75,58 @@ fn trusted_findings(env: &crate::envfile::EnvFile, file: &CtlFile) -> Vec<Findin
     out
 }
 
+/// Without Caddy on a shared network, a proxy container there is believed only when
+/// TRUSTED_PROXIES names an address on that network: warn when none of its entries does.
+/// Silent when Docker cannot say the network's subnets.
+fn container_trust(ctx: &Ctx, env: &crate::envfile::EnvFile, file: &CtlFile) -> Vec<Finding> {
+    let (Proxy::None, Some(n)) = (file.proxy, &file.network) else {
+        return Vec::new();
+    };
+    let Some(list) = env
+        .get("TRUSTED_PROXIES")
+        .and_then(|v| valid_trusted_list(&v).ok())
+    else {
+        return Vec::new();
+    };
+    let subnets: Vec<String> = match ctx.r.run(&crate::runner::cmd(
+        "docker",
+        &[
+            "network",
+            "inspect",
+            "--format",
+            "{{range .IPAM.Config}}{{.Subnet}} {{end}}",
+            n,
+        ],
+    )) {
+        Ok(o) if o.code == 0 => o.stdout.split_whitespace().map(String::from).collect(),
+        _ => return Vec::new(),
+    };
+    if subnets.is_empty()
+        || list
+            .iter()
+            .any(|e| subnets.iter().any(|s| crate::templates::in_subnet(e, s)))
+    {
+        return Vec::new();
+    }
+    vec![finding(
+        Level::Warning,
+        "TRUSTED_PROXIES",
+        format!(
+            "names no address on the shared Docker network {n} ({}): a proxy container there \
+             shows every reader as its own address. Add its address (`fpostctl config publish \
+             --proxy {},<IP>`)",
+            subnets.join(", "),
+            list.join(",")
+        ),
+    )]
+}
+
 pub fn findings(ctx: &Ctx) -> Result<Vec<Finding>> {
     let file = state::require(&ctx.dir)?;
     let env = read_env(&ctx.dir)?;
     let mut out = env.check(file.mode, file.proxy);
     out.extend(trusted_findings(&env, &file));
+    out.extend(container_trust(ctx, &env, &file));
 
     if !ctx.dir.join("docker-compose.yml").is_file() {
         out.push(finding(
@@ -957,6 +1004,45 @@ mod tests {
         caddy.proxy = Proxy::Caddy;
         let w = keys(trusted_findings(&env("10.0.0.2"), &caddy));
         assert!(w.iter().any(|(_, m)| m.contains("bundled Caddy")), "{w:?}");
+    }
+
+    #[test]
+    fn check_warns_when_no_trusted_address_is_on_the_shared_network() {
+        let (_t, dir) = deployment(5);
+        no_proxy(&dir);
+        let mut file = CtlFile::load(&dir).unwrap().unwrap();
+        file.network = Some("proxy".into());
+        let env = |v: &str| crate::envfile::EnvFile::parse(&format!("TRUSTED_PROXIES={v}\n"));
+        let found = |r: &FakeRunner, v: &str| {
+            let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+            let ctx = Ctx {
+                dir: dir.clone(),
+                r,
+                ui: &mut ui,
+                dry_run: false,
+            };
+            container_trust(&ctx, &env(v), &file)
+        };
+        let r = FakeRunner::new();
+        r.on(
+            "docker network inspect",
+            Out {
+                code: 0,
+                stdout: "172.31.250.0/24 \n".into(),
+                stderr: String::new(),
+            },
+        );
+        let w = found(&r, "10.0.0.2");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].message.contains("network proxy (172.31.250.0/24)"),
+            "{w:?}"
+        );
+        assert!(w[0].message.contains("--proxy 10.0.0.2,<IP>"), "{w:?}");
+        assert!(found(&r, "10.0.0.2,172.31.250.50").is_empty());
+        assert!(found(&r, "").is_empty());
+        // Docker cannot say: no guess.
+        assert!(found(&FakeRunner::new(), "10.0.0.2").is_empty());
     }
 
     #[test]

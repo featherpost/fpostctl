@@ -256,6 +256,38 @@ pub fn valid_trusted_list(s: &str) -> std::result::Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Whether the address of `entry` (an IP, or a range's first address) lies in `subnet`
+/// (CIDR). False when either does not parse or the families differ.
+pub fn in_subnet(entry: &str, subnet: &str) -> bool {
+    use std::net::IpAddr;
+    let bits = |ip: IpAddr| match ip {
+        IpAddr::V4(a) => (u128::from(u32::from(a)) << 96, 32u32, true),
+        IpAddr::V6(a) => (u128::from(a), 128u32, false),
+    };
+    let addr = entry.split('/').next().unwrap_or("");
+    let Some((net, len)) = subnet.split_once('/') else {
+        return false;
+    };
+    let (Ok(addr), Ok(net), Ok(len)) = (
+        addr.parse::<IpAddr>(),
+        net.parse::<IpAddr>(),
+        len.parse::<u32>(),
+    ) else {
+        return false;
+    };
+    let ((a, width, v4), (n, _, nv4)) = (bits(addr), bits(net));
+    if v4 != nv4 || len > width {
+        return false;
+    }
+    // An IPv4 address sits in the top 32 bits, so one prefix mask serves both families.
+    let mask = if len == 0 {
+        0
+    } else {
+        u128::MAX << (128 - len)
+    };
+    a & mask == n & mask
+}
+
 /// A Docker network name: a letter or digit, then letters, digits, `_`, `.` and `-`.
 pub fn valid_network_name(s: &str) -> std::result::Result<(), String> {
     let mut chars = s.chars();
@@ -843,6 +875,18 @@ mod tests {
             t.contains("blog-app:3000 from a container on the Docker network proxy"),
             "{t}"
         );
+    }
+
+    #[test]
+    fn in_subnet_reads_ips_and_ranges() {
+        assert!(in_subnet("172.31.250.50", "172.31.250.0/24"));
+        assert!(in_subnet("172.31.250.0/28", "172.31.250.0/24"));
+        assert!(!in_subnet("10.0.0.2", "172.31.250.0/24"));
+        assert!(in_subnet("10.9.9.9", "0.0.0.0/0"));
+        assert!(in_subnet("fd00:30::5", "fd00:30::/64"));
+        assert!(!in_subnet("fd00:30::5", "172.31.250.0/24"));
+        assert!(!in_subnet("proxy.lan", "172.31.250.0/24"));
+        assert!(!in_subnet("172.31.250.50", "172.31.250.0/40"));
     }
 
     #[test]

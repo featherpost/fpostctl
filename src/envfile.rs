@@ -389,8 +389,28 @@ impl EnvFile {
             );
         }
 
+        // `update --image` records a custom image's tag here: any Docker tag is a version of it.
+        let custom = val("FEATHERPOST_IMAGE").filter(|i| i != OFFICIAL_IMAGE);
         match val("FEATHERPOST_VERSION") {
             None => add(Level::Error, "FEATHERPOST_VERSION", "is missing".into()),
+            Some(v) if custom.is_some() && version_kind(&v) != VersionKind::Exact => {
+                let image = custom.unwrap_or_default();
+                if docker_tag(&v) {
+                    add(
+                        Level::Warning,
+                        "FEATHERPOST_VERSION",
+                        format!(
+                            "`{v}` is a tag of your own image {image}, so it can change on its own"
+                        ),
+                    );
+                } else {
+                    add(
+                        Level::Error,
+                        "FEATHERPOST_VERSION",
+                        format!("`{v}` is not a Docker tag of {image}"),
+                    );
+                }
+            }
             Some(v) => match version_kind(&v) {
                 VersionKind::Exact => {}
                 VersionKind::Floating => add(
@@ -428,6 +448,7 @@ impl fmt::Display for EnvFile {
     }
 }
 
+#[derive(PartialEq, Eq)]
 enum VersionKind {
     Exact,
     Floating,
@@ -436,6 +457,18 @@ enum VersionKind {
 
 fn numeric(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
+}
+
+/// The image the Compose files use when `FEATHERPOST_IMAGE` is not set.
+pub const OFFICIAL_IMAGE: &str = "ghcr.io/featherpost/featherpost";
+
+/// A Docker tag: `[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}`.
+fn docker_tag(t: &str) -> bool {
+    !t.is_empty()
+        && t.len() <= 128
+        && !t.starts_with(['.', '-'])
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 fn version_kind(v: &str) -> VersionKind {
@@ -725,6 +758,28 @@ mod tests {
         env.set("FEATHERPOST_VERSION", "0.5.0-rc.1");
         assert!(env.check(DeployMode::Split, Proxy::Caddy).is_empty());
         env.set("FEATHERPOST_VERSION", "banana");
+        assert_eq!(errors(&env.check(DeployMode::Split, Proxy::Caddy)).len(), 1);
+    }
+
+    #[test]
+    fn a_custom_image_takes_any_docker_tag() {
+        let mut env = good();
+        env.set("FEATHERPOST_IMAGE", "localhost:5000/me/featherpost");
+        env.set("FEATHERPOST_VERSION", "edge");
+        let f = env.check(DeployMode::Split, Proxy::Caddy);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].level, Level::Warning);
+        assert!(
+            f[0].message.contains("localhost:5000/me/featherpost"),
+            "{f:?}"
+        );
+        env.set("FEATHERPOST_VERSION", "0.4.2");
+        assert!(env.check(DeployMode::Split, Proxy::Caddy).is_empty());
+        env.set("FEATHERPOST_VERSION", "bad tag");
+        assert_eq!(errors(&env.check(DeployMode::Split, Proxy::Caddy)).len(), 1);
+        // The official image keeps the release rule.
+        env.set("FEATHERPOST_IMAGE", OFFICIAL_IMAGE);
+        env.set("FEATHERPOST_VERSION", "edge");
         assert_eq!(errors(&env.check(DeployMode::Split, Proxy::Caddy)).len(), 1);
     }
 

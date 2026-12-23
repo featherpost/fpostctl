@@ -8,6 +8,28 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+### Added
+
+- `snapshots --remove-aside` removes the folders a restore or rollback moved the old
+  data into, after asking; `status` names them on one line and points at it.
+
+### Fixed
+
+- After `update --image <repository>:<tag>`, `config check` called a tag such as `edge`
+  "not a version", so every later `update` stopped at the pre-flight check. A custom
+  image now takes any Docker tag (a warning that it can change); the official image
+  keeps the release rule.
+- `versions` and `status` on a custom image said "cannot read the running version";
+  they now say the image is not compared with the releases and how to go back.
+- `update --image` uses an image that exists only on this machine (`docker build -t`)
+  when it cannot be pulled, with a warning; the official image is always pulled.
+- `config check` warns when the app is on a shared Docker network and no entry of
+  `TRUSTED_PROXIES` lies on it: a proxy container there would show every reader as its
+  own address.
+- `update --to` an older version no longer prints that version's release notes and
+  migrations, which describe the way up.
+- `status` no longer shows "up …" for a container that keeps restarting.
+
 ## [0.1.0-rc.11] - 2026-12-23
 
 ### Changed

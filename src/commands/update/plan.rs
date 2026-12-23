@@ -24,6 +24,8 @@ pub(super) struct Target {
     pub(super) tag: String,
     /// The release (none for `--image`) and the tag of the running version, if it is one.
     pub(super) release: Option<(Release, Option<String>)>,
+    /// The release is older than the running one (`--to` an earlier version).
+    pub(super) older: bool,
 }
 
 /// What the update writes, computed before anything changes.
@@ -84,6 +86,7 @@ pub(super) fn target(
             repo: Some(repo),
             tag,
             release: None,
+            older: false,
         }));
     }
     let releases = release::list(ctx.r)?;
@@ -100,7 +103,9 @@ pub(super) fn target(
             .map_or_else(|| format!("v{c}"), |r| r.tag.clone())
     });
     let v = rel.version.to_string();
+    let older = current.is_some_and(|c| rel.version < *c);
     Ok(Some(Target {
+        older,
         label: v.clone(),
         image: format!("{OFFICIAL_IMAGE}:{v}"),
         repo: None,
@@ -119,11 +124,20 @@ pub(super) fn prepare(ctx: &Ctx, file: &CtlFile, t: &Target, old_env: &str) -> R
     let mut files = None;
     match &t.release {
         Some((rel, from_tag)) => {
-            if !rel.notes.trim().is_empty() {
+            // Going back, the notes and migrations of the older release say what it added on
+            // the way up: nothing of that applies.
+            if t.older {
+                lines.push(format!(
+                    "Going back to {}: its release notes and migrations describe the way up, \
+                     not back",
+                    rel.version
+                ));
+            } else if !rel.notes.trim().is_empty() {
                 lines.push("Release notes:".into());
                 lines.extend(rel.notes.trim().lines().map(|l| format!("  {l}")));
             }
             lines.push(match from_tag {
+                _ if t.older => "New migrations: none on the way back".into(),
                 Some(from) => {
                     let added = release::new_migrations(
                         &release::migrations_at(r, from)?,

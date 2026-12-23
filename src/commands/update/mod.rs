@@ -246,14 +246,40 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
         Ok(out) => Some(format!("exit {}: {}", out.code, out.stderr.trim())),
         Err(e) => Some(e.to_string()),
     };
-    if let Some(said) = said {
-        ctx.ui.step_fail(step, "");
-        return Err(CtlError::Failed(format!(
-            "could not pull {} ({said}); nothing was changed: {} is still running",
-            t.image, st.version
-        )));
+    // An image of one's own may exist only here (`docker build -t`): use it as it is.
+    let local = said.is_some()
+        && t.repo.is_some()
+        && ctx
+            .r
+            .run(&Cmd {
+                program: "docker".into(),
+                args: vec![
+                    "image".into(),
+                    "inspect".into(),
+                    "--format".into(),
+                    "{{.Id}}".into(),
+                    t.image.clone(),
+                ],
+            })
+            .is_ok_and(|o| o.code == 0);
+    match said {
+        Some(_) if local => {
+            ctx.ui
+                .step_ok(step, "not pulled: the image on this machine");
+            ctx.ui.warn(&format!(
+                "{} could not be pulled, so the image already on this machine is used",
+                t.image
+            ));
+        }
+        Some(said) => {
+            ctx.ui.step_fail(step, "");
+            return Err(CtlError::Failed(format!(
+                "could not pull {} ({said}); nothing was changed: {} is still running",
+                t.image, st.version
+            )));
+        }
+        None => ctx.ui.step_ok(step, ""),
     }
-    ctx.ui.step_ok(step, "");
 
     let mut file = file;
     let snap = if finishing {

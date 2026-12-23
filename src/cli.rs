@@ -96,7 +96,12 @@ pub enum Command {
     /// Copy the data folder to a snapshot.
     Snapshot,
     /// List the snapshots.
-    Snapshots,
+    Snapshots {
+        /// Remove the folders a restore moved the old data into (`<time>-before-restore`),
+        /// after asking.
+        #[arg(long)]
+        remove_aside: bool,
+    },
     /// Put a snapshot, an off-site backup or an export zip back.
     Restore {
         /// The snapshot to restore.

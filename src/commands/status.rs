@@ -106,8 +106,10 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     let env = read_env(&ctx.dir).ok();
     let c = Compose::new(ctx.r, &ctx.dir);
 
-    let health = c.health(APP).map(health_word).unwrap_or("unavailable");
-    let uptime = running_for(&c);
+    let state = c.health(APP).ok();
+    let health = state.map(health_word).unwrap_or("unavailable");
+    // Docker's "up" of a container that keeps restarting counts from its last start: noise.
+    let uptime = running_for(&c).filter(|_| state != Some(Health::Restarting));
     let host_names = env
         .as_ref()
         .map(|e| hosts(e, file.mode))
@@ -132,6 +134,9 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     let update: std::result::Result<Option<String>, String> = release::list(ctx.r)
         .map_err(|e| e.to_string())
         .and_then(|rels| {
+            if let Some(note) = own_image(&st) {
+                return Err(note);
+            }
             let current = Version::parse(st.version.trim_start_matches('v'))
                 .map_err(|e| format!("cannot read the running version: {e}"))?;
             Ok(release::newer_than(&rels, &current, file.channel)
@@ -209,28 +214,55 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     match &update {
         Ok(Some(v)) => ui.info(&format!("Update: {v} is available")),
         Ok(None) => ui.info("Update: up to date"),
+        Err(e) if own_image(&st).is_some() => ui.info(&format!("Update: not checked: {e}")),
         Err(e) => ui.info(&format!("update check: unavailable ({e})")),
     }
-    for p in &aside {
+    if !aside.is_empty() {
+        let list: Vec<String> = aside.iter().map(|p| p.display().to_string()).collect();
         ui.warn(&format!(
-            "data moved aside when a snapshot was put back: {} \u{2014} remove it when you no longer need it",
-            p.display()
+            "data moved aside when a snapshot was put back: {} \u{2014} remove it when you no \
+             longer need it (`fpostctl snapshots --remove-aside`)",
+            list.join(", ")
         ));
     }
     Ok(())
 }
 
+/// Why releases are not compared, when the deployment runs an image of its own (`update
+/// --image`): its tag is no release.
+fn own_image(st: &RunState) -> Option<String> {
+    let image = st.image.as_ref()?;
+    Version::parse(st.version.trim_start_matches('v'))
+        .is_err()
+        .then(|| {
+            format!(
+                "this deployment runs your own image {image}, which fpostctl cannot compare \
+                 with the releases (`fpostctl update --to <VERSION>` goes back to an official one)"
+            )
+        })
+}
+
 pub fn versions(ctx: &mut Ctx) -> Result<()> {
     let (file, st) = deployed(ctx)?;
-    let current = Version::parse(st.version.trim_start_matches('v'))
-        .map_err(|e| CtlError::Failed(format!("cannot read the running version: {e}")))?;
-    let releases = release::list(ctx.r)?;
-    let newer = release::newer_than(&releases, &current, file.channel);
+    let note = own_image(&st);
+    let newer = match &note {
+        Some(_) => Vec::new(),
+        None => {
+            let current = Version::parse(st.version.trim_start_matches('v'))
+                .map_err(|e| CtlError::Failed(format!("cannot read the running version: {e}")))?;
+            let releases = release::list(ctx.r)?;
+            release::newer_than(&releases, &current, file.channel)
+                .into_iter()
+                .cloned()
+                .collect()
+        }
+    };
     if ctx.ui.mode == Mode::Json {
         let value = json!({
             "running": st.version,
             "previous": st.previous_version,
             "pending": st.pending_version,
+            "note": note,
             "newer": newer.iter().map(|r| json!({
                 "version": r.version.to_string(), "tag": r.tag, "published": r.published,
             })).collect::<Vec<_>>(),
@@ -247,7 +279,9 @@ pub fn versions(ctx: &mut Ctx) -> Result<()> {
         Some(p) => ui.info(&format!("Previous: {p}")),
         None => ui.info("Previous: none"),
     }
-    if newer.is_empty() {
+    if let Some(n) = &note {
+        ui.info(&format!("Newer: not checked: {n}"));
+    } else if newer.is_empty() {
         ui.info("Newer: none");
     }
     for r in newer {
@@ -336,7 +370,7 @@ mod tests {
             "TLS: valid",
             "Update: 0.4.3 is available",
             "warning: data moved aside when a snapshot was put back:",
-            "remove it when you no longer need it",
+            "remove it when you no longer need it (`fpostctl snapshots --remove-aside`)",
         ] {
             assert!(out.contains(want), "missing `{want}` in:\n{out}");
         }
@@ -432,6 +466,59 @@ mod tests {
         assert!(out.contains("Running: 0.4.2"), "{out}");
         assert!(out.contains("Previous: 0.4.1"), "{out}");
         assert!(out.contains("0.4.3"), "{out}");
+    }
+
+    #[test]
+    fn status_and_versions_explain_an_image_of_ones_own() {
+        let (_t, dir) = deployment(5);
+        let mut file = CtlFile::load(&dir).unwrap().unwrap();
+        let st = file.state.as_mut().unwrap();
+        st.version = "localhost:5000/me/featherpost:edge".into();
+        st.image = Some("localhost:5000/me/featherpost".into());
+        file.save(&dir).unwrap();
+        let r = FakeRunner::new();
+        script(&r, resp(200, RELEASES));
+        let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+        let mut ctx = Ctx {
+            dir: dir.clone(),
+            r: &r,
+            ui: &mut ui,
+            dry_run: false,
+        };
+        versions(&mut ctx).unwrap();
+        run(&mut ctx).unwrap();
+        let out = cap.out();
+        assert!(out.contains("Newer: not checked: this deployment runs your own image localhost:5000/me/featherpost"), "{out}");
+        assert!(
+            out.contains("Update: not checked: this deployment runs your own image"),
+            "{out}"
+        );
+        assert!(!out.contains("cannot read the running version"), "{out}");
+    }
+
+    #[test]
+    fn a_restarting_container_shows_no_uptime() {
+        let (_t, dir) = deployment(5);
+        let r = FakeRunner::new();
+        r.on(
+            "docker compose",
+            ok("{\"Service\":\"featherpost\",\"State\":\"restarting\",\"Health\":\"\",\"RunningFor\":\"3 seconds ago\"}\n"),
+        );
+        script(&r, resp(200, RELEASES));
+        let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+        run(&mut Ctx {
+            dir,
+            r: &r,
+            ui: &mut ui,
+            dry_run: false,
+        })
+        .unwrap();
+        let out = cap.out();
+        assert!(
+            out.contains("Container: restarting (it stops at start: see `fpostctl logs`)\n"),
+            "{out}"
+        );
+        assert!(!out.contains("(up 3 seconds ago)"), "{out}");
     }
 
     #[test]

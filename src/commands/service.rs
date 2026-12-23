@@ -210,8 +210,11 @@ pub fn snapshot(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
-pub fn snapshots(ctx: &mut Ctx) -> Result<()> {
+pub fn snapshots(ctx: &mut Ctx, remove_aside: bool) -> Result<()> {
     load(ctx)?;
+    if remove_aside {
+        return remove_moved_aside(ctx);
+    }
     let list = snapshot::list(&ctx.dir)?;
     if ctx.ui.mode == Mode::Json {
         let value = json!(
@@ -230,6 +233,48 @@ pub fn snapshots(ctx: &mut Ctx) -> Result<()> {
     for s in &list {
         ctx.ui
             .info(&format!("{} ({})", s.name, human_bytes(s.bytes)));
+    }
+    Ok(())
+}
+
+/// `snapshots --remove-aside`: remove the folders a restore moved the old data into.
+fn remove_moved_aside(ctx: &mut Ctx) -> Result<()> {
+    let aside = snapshot::list_aside(&ctx.dir)?;
+    let names: Vec<String> = aside.iter().map(|p| p.display().to_string()).collect();
+    if aside.is_empty() {
+        if ctx.ui.mode == Mode::Json {
+            ctx.ui.json(&json!({ "removed": [] }));
+        } else {
+            ctx.ui.info("No data moved aside: nothing to remove.");
+        }
+        return Ok(());
+    }
+    if ctx.dry_run {
+        ctx.ui.info("dry run: nothing is changed. Would remove:");
+        for n in &names {
+            ctx.ui.info(&format!("  {n}"));
+        }
+        return Ok(());
+    }
+    let question = format!(
+        "Remove {} folder(s) of data a restore moved aside? It cannot be brought back:\n  {}",
+        aside.len(),
+        names.join("\n  ")
+    );
+    if !ctx.ui.confirm(&question, false)? {
+        ctx.ui.info("Nothing removed.");
+        return Ok(());
+    }
+    let mut removed = Vec::new();
+    for (p, n) in aside.iter().zip(&names) {
+        snapshot::remove_aside(ctx.r, &ctx.dir, p)?;
+        removed.push(n.clone());
+    }
+    if ctx.ui.mode == Mode::Json {
+        ctx.ui.json(&json!({ "removed": removed }));
+    } else {
+        ctx.ui
+            .outro_ok(&format!("Removed {} folder(s)", removed.len()));
     }
     Ok(())
 }
@@ -613,16 +658,71 @@ mod tests {
         make_snapshot(&dir, "20261202-000000-before-update");
         let r = FakeRunner::new();
         let (mut ui, cap) = Ui::capture(Mode::Plain, false);
-        snapshots(&mut Ctx {
-            dir,
-            r: &r,
-            ui: &mut ui,
-            dry_run: false,
-        })
+        snapshots(
+            &mut Ctx {
+                dir,
+                r: &r,
+                ui: &mut ui,
+                dry_run: false,
+            },
+            false,
+        )
         .unwrap();
         let out = cap.out();
         let a = out.find("20261202-000000-before-update").unwrap();
         let b = out.find("20261201-000000-manual").unwrap();
         assert!(a < b, "{out}");
+    }
+
+    #[test]
+    fn remove_aside_removes_only_the_moved_data_after_asking() {
+        let (_t, dir) = deployment(5);
+        make_snapshot(&dir, "20261201-000000-manual");
+        std::fs::create_dir_all(dir.join("snapshots/20261202-000000-before-restore/data")).unwrap();
+        let r = FakeRunner::new();
+        r.on(
+            "docker run",
+            Out {
+                code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        );
+        // Without --yes and no terminal: refused, nothing run.
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+        fn ctx<'a>(
+            dir: &std::path::Path,
+            r: &'a FakeRunner,
+            ui: &'a mut Ui,
+            dry_run: bool,
+        ) -> Ctx<'a> {
+            Ctx {
+                dir: dir.to_path_buf(),
+                r,
+                ui,
+                dry_run,
+            }
+        }
+        assert!(snapshots(&mut ctx(&dir, &r, &mut ui, false), true).is_err());
+        assert!(r.calls().is_empty(), "{:?}", r.calls());
+        // Dry run: lists, runs nothing.
+        let (mut ui, cap) = Ui::capture(Mode::Plain, true);
+        snapshots(&mut ctx(&dir, &r, &mut ui, true), true).unwrap();
+        assert!(
+            cap.out().contains("20261202-000000-before-restore"),
+            "{}",
+            cap.out()
+        );
+        assert!(r.calls().is_empty(), "{:?}", r.calls());
+        // --yes: one rm of that folder, never of the snapshot.
+        let (mut ui, cap) = Ui::capture(Mode::Plain, true);
+        snapshots(&mut ctx(&dir, &r, &mut ui, false), true).unwrap();
+        let calls = r.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(
+            calls[0].contains("rm -rf /s/20261202-000000-before-restore"),
+            "{calls:?}"
+        );
+        assert!(cap.out().contains("Removed 1 folder(s)"), "{}", cap.out());
     }
 }

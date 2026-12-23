@@ -202,8 +202,14 @@ pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
         valid_publish_list_with(&args.addresses.join(","), args.allow_public)
             .map_err(CtlError::Usage)?
     };
+    // On a shared Docker network every container there reaches the app, so TRUSTED_PROXIES
+    // stays needed without published addresses: `--none` keeps it then.
+    let shared = file
+        .network
+        .clone()
+        .or_else(|| file.answers.as_ref().and_then(|a| a.network.clone()));
     let trusted: Option<Vec<String>> = if args.none {
-        Some(Vec::new())
+        shared.is_none().then(Vec::new)
     } else if args.proxy.is_empty() {
         None
     } else {
@@ -265,11 +271,19 @@ pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
         Some(t) => (!t.is_empty()).then(|| t.join(",")),
         None => trusted_now,
     };
-    if !file.publish.is_empty() && trusted_after.is_none() {
-        ctx.ui.warn(
-            "TRUSTED_PROXIES is not set: any host on that private network may set the client \
-             address sign-in rate limiting uses. Name your proxy with `--proxy <IP>`",
-        );
+    if trusted_after.is_none() {
+        if !file.publish.is_empty() {
+            ctx.ui.warn(
+                "TRUSTED_PROXIES is not set: any host on that private network may set the \
+                 client address sign-in rate limiting uses. Name your proxy with `--proxy <IP>`",
+            );
+        } else if let Some(n) = &shared {
+            ctx.ui.warn(&format!(
+                "TRUSTED_PROXIES is not set: any container on the Docker network {n} may set \
+                 the client address sign-in rate limiting uses. Name your proxy container with \
+                 `--proxy <IP>`"
+            ));
+        }
     }
     if unfinished {
         ctx.ui.outro_ok(
@@ -798,6 +812,49 @@ mod tests {
         res.unwrap();
         assert_eq!(env_value(&dir, "TRUSTED_PROXIES").as_deref(), Some(""));
         assert!(CtlFile::load(&dir).unwrap().unwrap().publish.is_empty());
+    }
+
+    #[test]
+    fn none_keeps_trusted_proxies_on_a_shared_network() {
+        let (_t, dir) = deployment(5);
+        no_proxy(&dir);
+        let mut file = CtlFile::load(&dir).unwrap().unwrap();
+        file.network = Some("proxy".into());
+        file.save(&dir).unwrap();
+        let r = FakeRunner::new();
+        healthy(&r);
+        let args = |a: &[&str], p: &[&str], none| PublishArgs {
+            addresses: a.iter().map(|s| s.to_string()).collect(),
+            none,
+            proxy: p.iter().map(|s| s.to_string()).collect(),
+            allow_public: false,
+        };
+        let (res, _) = publish_with(&dir, &r, args(&["10.0.0.5:3000"], &["172.20.0.5"], false));
+        res.unwrap();
+        let (res, cap) = publish_with(&dir, &r, args(&[], &[], true));
+        res.unwrap();
+        assert_eq!(
+            env_value(&dir, "TRUSTED_PROXIES").as_deref(),
+            Some("172.20.0.5")
+        );
+        assert!(CtlFile::load(&dir).unwrap().unwrap().publish.is_empty());
+        assert!(
+            cap.out().contains("TRUSTED_PROXIES=172.20.0.5"),
+            "{}",
+            cap.out()
+        );
+
+        // Without one, the warning names the network.
+        let mut env = std::fs::read_to_string(dir.join(".env")).unwrap();
+        env = env.replace("TRUSTED_PROXIES=172.20.0.5", "TRUSTED_PROXIES=");
+        std::fs::write(dir.join(".env"), env).unwrap();
+        let (res, cap) = publish_with(&dir, &r, args(&[], &[], true));
+        res.unwrap();
+        let all = format!("{}{}", cap.out(), cap.err());
+        assert!(
+            all.contains("any container on the Docker network proxy"),
+            "{all}"
+        );
     }
 
     #[test]

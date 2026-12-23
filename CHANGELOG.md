@@ -8,6 +8,19 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+### Fixed
+
+- `config publish --none` kept `TRUSTED_PROXIES` only for published
+  addresses: on a shared Docker network it dropped it, and any container there
+  could set the client address again, without a warning. It now keeps it on a
+  shared network, and warns when a shared network has none.
+
+### Removed
+
+- The Mac (Apple silicon) download. GitHub's macOS runners often took no job,
+  so the file came late or not at all: on a Mac, build from a checkout
+  (`cargo install --locked --path .`). Earlier releases keep theirs.
+
 ## [0.1.0-rc.9] - 2026-12-23
 
 ### Fixed

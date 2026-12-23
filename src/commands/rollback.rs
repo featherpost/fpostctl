@@ -8,6 +8,7 @@ use crate::docker::{APP, Compose};
 use crate::error::{CtlError, Result};
 use crate::snapshot::{self, Snapshot};
 use crate::state;
+use crate::templates;
 use crate::ui::Ui;
 
 /// The image the Compose files use when `FEATHERPOST_IMAGE` is not set.
@@ -227,6 +228,12 @@ pub(crate) fn put_back_snapshot(
     st.pending_version = None;
     st.image = custom_image(&ctx.dir);
     file.state = Some(st);
+    // The Compose file came back from the snapshot: its published addresses and shared
+    // network are now the deployment's, or the next update would write today's back.
+    if let Ok(compose) = std::fs::read_to_string(ctx.dir.join("docker-compose.yml")) {
+        file.publish = templates::published_in(&compose);
+        file.network = templates::network_in(&compose);
+    }
     file.save(&ctx.dir)?;
     Ok(bad)
 }

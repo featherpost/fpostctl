@@ -25,6 +25,9 @@ pub enum Health {
     /// The container exists but has exited (after `stop`, or it crashed). Docker keeps the
     /// last health status of such a container, so this is read from its state first.
     Stopped,
+    /// The container exited and Docker is starting it again (its restart policy): it stops
+    /// at start, such as on a bad setting.
+    Restarting,
     Missing,
 }
 
@@ -164,6 +167,9 @@ impl<'a> Compose<'a> {
                 }
                 Health::Unhealthy => break format!("{service} is unhealthy"),
                 Health::Stopped => break format!("{service} stopped"),
+                Health::Restarting => {
+                    break format!("{service} keeps restarting: it stops at start (see the logs)");
+                }
                 Health::Starting | Health::Missing if waited >= HEALTH_TIMEOUT => {
                     let state = if health == Health::Missing {
                         "no container"
@@ -251,7 +257,8 @@ fn parse_health(service: &str, text: &str) -> Result<Health> {
             // services (Caddy) have none, so running is as good as it gets.
             (_, "running") if service == APP => Health::Starting,
             (_, "running") => Health::Healthy,
-            (_, "created" | "restarting") => Health::Starting,
+            (_, "restarting") => Health::Restarting,
+            (_, "created") => Health::Starting,
             _ => Health::Unhealthy,
         },
     )
@@ -395,7 +402,7 @@ mod tests {
         let dead = "{\"Service\":\"featherpost\",\"State\":\"dead\",\"Health\":\"healthy\"}";
         assert_eq!(parse_health(APP, dead).unwrap(), Health::Stopped);
         let restarting = "{\"Service\":\"featherpost\",\"State\":\"restarting\",\"Health\":\"\"}";
-        assert_eq!(parse_health(APP, restarting).unwrap(), Health::Starting);
+        assert_eq!(parse_health(APP, restarting).unwrap(), Health::Restarting);
         assert!(parse_health(APP, "not json").is_err());
     }
 

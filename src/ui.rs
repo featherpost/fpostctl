@@ -296,9 +296,30 @@ impl Ui {
         q.interact().map_err(prompt_error)
     }
 
+    /// [`Ui::input`] for a question that may be left empty: Enter on an empty line (without
+    /// a default) gives `""` to `validate` and returns it.
+    pub fn input_optional(
+        &mut self,
+        prompt: &str,
+        default: Option<&str>,
+        validate: fn(&str) -> std::result::Result<(), String>,
+    ) -> Result<String> {
+        if !self.interactive() {
+            return Ok(default.unwrap_or_default().to_string());
+        }
+        let mut q = cliclack::input(prompt)
+            .required(false)
+            .validate(move |s: &String| validate(s));
+        if let Some(d) = default {
+            q = q.default_input(d);
+        }
+        q.interact().map_err(prompt_error)
+    }
+
     /// One line of program output (log lines) exactly as given, without decoration.
+    /// With `--json` it goes to stderr: stdout holds only the JSON line.
     pub fn raw(&mut self, text: &str) {
-        let _ = writeln!(self.out, "{text}");
+        self.line(text);
     }
 
     /// The one thing `--json` writes to stdout: a single line.

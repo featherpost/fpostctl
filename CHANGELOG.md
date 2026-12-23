@@ -8,6 +8,49 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+### Changed
+
+- Without the bundled Caddy, a proxy container on the shared Docker network
+  reaches the app as `<folder>-app:3000` (such as `featherpost-app:3000`), not
+  `featherpost:3000`: every deployment's app service has that name, so two
+  deployments on one network answered to it in turn. The next `update` writes
+  the name into `docker-compose.yml`. `featherpost:3000` keeps answering, so a
+  proxy set up before works on; move it to the new name when a second
+  deployment joins the network.
+- `config publish --none` takes `--proxy`, to name the proxy container on a
+  shared network while dropping the published addresses.
+- With `--json`, text such as diffs and log lines goes to stderr. `update
+  --dry-run`, `config publish` (also with `--dry-run`) and `init
+  --print-proxy-config` print a JSON result.
+
+### Fixed
+
+- The proxy container question of `init` can be left empty (or answered
+  `none`), as it says; Enter was refused with "Input required".
+- `init` with a proxy on another server and a shared Docker network asks for
+  both proxies, and trusts both, instead of reusing the remote one's address.
+- `TRUSTED_PROXIES` follows the answers of `init`, also over an existing
+  `.env`: starting over with the bundled Caddy no longer keeps a remote
+  proxy's address, which hid every reader behind Caddy's.
+- `rollback` and `restore` read the published addresses and the shared network
+  back from the restored `docker-compose.yml`; before, `fpostctl.toml` kept
+  the newer list, and the next `update` published it again.
+- `config check` reports a bad `TRUSTED_PROXIES` entry (the app does not start
+  with it), one set with the bundled Caddy, and none while the app is
+  published for other servers or on a shared network.
+- Waiting for the app stops when its container keeps restarting, with its
+  logs, instead of after 180 s; `status` shows the container as restarting.
+- `init` no longer replaces a `docker-compose.yml` or Caddyfile it did not
+  write without `--force`, as its help said.
+- HTTPS checks of `localhost` and `.localhost` names accept the certificate of
+  Caddy's local authority, so `config check` and `update` work for a local
+  test deployment.
+- `config publish` and `init --print-proxy-config` on a deployment with the
+  bundled Caddy say there is nothing to configure; on a shared network without
+  `TRUSTED_PROXIES`, `config publish` names the network.
+- On a Mac, `init` checks ports and addresses with `lsof` and `ifconfig` (no
+  `ss` or `ip`), and `status` shows the memory of Docker's VM.
+
 ## [0.1.0-rc.10] - 2026-12-23
 
 ### Fixed

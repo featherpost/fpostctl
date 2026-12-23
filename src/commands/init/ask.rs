@@ -7,7 +7,10 @@ use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
 use crate::runner::{Runner, cmd};
 use crate::state::InitAnswers;
-use crate::templates::{valid_network_name, valid_publish_list, valid_subnet, valid_trusted_list};
+use crate::templates::{
+    compose_project, network_app, valid_network_name, valid_publish_list, valid_subnet,
+    valid_trusted_list,
+};
 use crate::types::{DeployMode, Proxy};
 use crate::ui::Ui;
 
@@ -25,6 +28,16 @@ pub(crate) trait Ask {
         default: Option<&str>,
         validate: Validate,
     ) -> Result<String>;
+    /// A text question that may be left empty.
+    fn text_optional(
+        &mut self,
+        ui: &mut Ui,
+        prompt: &str,
+        default: Option<&str>,
+        validate: Validate,
+    ) -> Result<String> {
+        self.text(ui, prompt, default, validate)
+    }
 }
 
 /// The operator at the terminal.
@@ -48,6 +61,16 @@ impl Ask for Terminal {
         validate: Validate,
     ) -> Result<String> {
         ui.input(prompt, default, validate)
+    }
+
+    fn text_optional(
+        &mut self,
+        ui: &mut Ui,
+        prompt: &str,
+        default: Option<&str>,
+        validate: Validate,
+    ) -> Result<String> {
+        ui.input_optional(prompt, default, validate)
     }
 }
 
@@ -200,7 +223,8 @@ pub(super) fn ask_answers(
         Proxy::Caddy => Vec::new(),
         Proxy::None => ask_publish(ui, ask, prev.map_or(&[][..], |p| p.publish.as_slice()))?,
     };
-    let trusted_proxies = if publish.is_empty() {
+    // A proxy on another server, when the app is published for one.
+    let mut trusted_proxies = if publish.is_empty() {
         Vec::new()
     } else {
         let old = default(
@@ -219,39 +243,56 @@ pub(super) fn ask_answers(
         valid_trusted_list(&answer).map_err(CtlError::Usage)?
     };
     let network = ask_network(r, ui, ask, prev, &project)?;
-    // On a shared network without Caddy every container there reaches the app: ask which one
-    // is the proxy when the publish question did not already.
-    let mut trusted_proxies = trusted_proxies;
-    if let (Proxy::None, Some(name), true) =
-        (proxy, network.name.as_deref(), trusted_proxies.is_empty())
-    {
-        let old = default(
-            "TRUSTED_PROXIES",
-            prev.map(|p| p.trusted_proxies.join(", "))
-                .filter(|t| !t.is_empty())
-                .as_deref(),
-        );
-        let answer = ask.text(
+    // On a shared network without Caddy every container there reaches the app: the proxy
+    // container on it is a second address, asked on its own (a remote proxy's address is
+    // not the container's).
+    if let (Proxy::None, Some(name)) = (proxy, network.name.as_deref()) {
+        let old = if publish.is_empty() {
+            default(
+                "TRUSTED_PROXIES",
+                prev.map(|p| p.trusted_proxies.join(", "))
+                    .filter(|t| !t.is_empty())
+                    .as_deref(),
+            )
+        } else {
+            None
+        };
+        let empty = if trusted_proxies.is_empty() {
+            "any container there may set the client address"
+        } else {
+            "no container there may set it, only the proxy above"
+        };
+        let answer = ask.text_optional(
             ui,
             &format!(
                 "Your proxy container's address on {name}, for TRUSTED_PROXIES (IP or range, \
-                 such as 172.20.0.5; empty: any container there may set the client address)"
+                 such as 172.20.0.5; empty or `none`: {empty})"
             ),
             old.as_deref(),
             valid_trusted_or_empty,
         )?;
-        if !answer.trim().is_empty() {
-            trusted_proxies = valid_trusted_list(&answer).map_err(CtlError::Usage)?;
+        let mut container = Vec::new();
+        if !is_none_answer(&answer) {
+            container = valid_trusted_list(&answer).map_err(CtlError::Usage)?;
         }
-    }
-    if let Some(name) = network.name.as_deref() {
-        // What the app will believe: these answers, or a TRUSTED_PROXIES the .env already has.
-        let trusted_now = if trusted_proxies.is_empty() {
-            default("TRUSTED_PROXIES", None).unwrap_or_default()
-        } else {
-            trusted_proxies.join(",")
-        };
-        warn_shared(ui, name, proxy, &trusted_now);
+        let remote = trusted_proxies.clone();
+        for t in &container {
+            if !trusted_proxies.contains(t) {
+                trusted_proxies.push(t.clone());
+            }
+        }
+        warn_shared(
+            ui,
+            name,
+            proxy,
+            &Trust {
+                remote: &remote,
+                container: &container,
+            },
+            &network_app(&project),
+        );
+    } else if let Some(name) = network.name.as_deref() {
+        warn_shared(ui, name, proxy, &Trust::default(), &network_app(&project));
     }
     let data_default = default(
         "DATA_PATH",
@@ -283,23 +324,18 @@ fn valid_trusted_answer(s: &str) -> std::result::Result<(), String> {
     valid_trusted_list(s).map(drop)
 }
 
+/// An empty answer, or `none`, to an optional question.
+fn is_none_answer(s: &str) -> bool {
+    let s = s.trim();
+    s.is_empty() || s.eq_ignore_ascii_case("none")
+}
+
 fn valid_trusted_or_empty(s: &str) -> std::result::Result<(), String> {
-    if s.trim().is_empty() {
+    if is_none_answer(s) {
         Ok(())
     } else {
         valid_trusted_answer(s)
     }
-}
-
-/// The Compose project name Docker gives the folder (its own network is `<project>_default`).
-fn compose_project(dir: &Path) -> String {
-    std::path::absolute(dir)
-        .ok()
-        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_lowercase()))
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        .collect()
 }
 
 /// The Docker networks a deployment can join: `(name, driver)`, without Docker's own
@@ -384,7 +420,10 @@ fn ask_network(
     let own = format!("Its own network (Compose makes {project}_default)");
     let mut labels: Vec<String> = vec![own];
     labels.extend(existing.iter().map(|(n, d)| {
-        format!("Join {n} ({d}): containers on it reach the app as featherpost:3000")
+        format!(
+            "Join {n} ({d}): containers on it reach the app as {}",
+            network_app(project)
+        )
     }));
     labels.push("Create a new network".into());
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -440,38 +479,57 @@ fn ask_network(
     })
 }
 
+/// The `TRUSTED_PROXIES` answers: a proxy on another server, and the proxy container on the
+/// shared network.
+#[derive(Default)]
+pub(super) struct Trust<'a> {
+    pub remote: &'a [String],
+    pub container: &'a [String],
+}
+
 /// What sharing a network means for the app.
-fn warn_shared(ui: &mut Ui, name: &str, proxy: Proxy, trusted: &str) {
-    match shared_note(name, proxy, trusted) {
+fn warn_shared(ui: &mut Ui, name: &str, proxy: Proxy, trust: &Trust, target: &str) {
+    match shared_note(name, proxy, trust, target) {
         (true, note) => ui.warn(&note),
         (false, note) => ui.info(&note),
     }
 }
 
-/// The note for [`warn_shared`], and whether it is a warning. `trusted` is the
-/// `TRUSTED_PROXIES` value, empty when there is none.
-pub(super) fn shared_note(name: &str, proxy: Proxy, trusted: &str) -> (bool, String) {
-    match (proxy, trusted.is_empty()) {
-        (Proxy::Caddy, _) => (
+/// The note for [`warn_shared`], and whether it is a warning.
+pub(super) fn shared_note(name: &str, proxy: Proxy, trust: &Trust, target: &str) -> (bool, String) {
+    let reach = format!(
+        "every container on {name} reaches the app directly ({target}), past your proxy's rules"
+    );
+    match (proxy, trust.container.is_empty(), trust.remote.is_empty()) {
+        (Proxy::Caddy, _, _) => (
             false,
             format!("Only Caddy joins {name}; the app stays on its own network"),
         ),
-        (Proxy::None, true) => (
+        (Proxy::None, false, _) => (
             true,
             format!(
-                "every container on {name} reaches the app directly (featherpost:3000), past your \
-                 proxy's rules, and without TRUSTED_PROXIES the app believes the client address \
-                 any of them sends: put only your proxy and containers you trust on {name}, or \
-                 give your proxy container a fixed address there and name it later with \
-                 `fpostctl config publish --proxy <IP>`"
+                "{reach}; the app believes the client address only from TRUSTED_PROXIES, so \
+                 give your proxy container the address {} on {name}",
+                trust.container.join(", ")
             ),
         ),
-        (Proxy::None, false) => (
+        (Proxy::None, true, false) => (
             true,
             format!(
-                "every container on {name} reaches the app directly (featherpost:3000), past your \
-                 proxy's rules; the app believes the client address only from TRUSTED_PROXIES \
-                 ({trusted}), so give your proxy container that address on {name}"
+                "{reach}; the app believes the client address only from {}, so a proxy \
+                 container there would show every reader as its own address: add its address \
+                 later (`fpostctl config publish --proxy {},<IP>`)",
+                trust.remote.join(", "),
+                trust.remote.join(",")
+            ),
+        ),
+        (Proxy::None, true, true) => (
+            true,
+            format!(
+                "{reach}, and without TRUSTED_PROXIES the app believes the client address any \
+                 of them sends: put only your proxy and containers you trust on {name}, or give \
+                 your proxy container a fixed address there and name it later with `fpostctl \
+                 config publish --proxy <IP>`"
             ),
         ),
     }

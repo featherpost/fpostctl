@@ -77,6 +77,21 @@ pub(crate) fn flow(
     if let Some(file) = &existing {
         refuse_if_done(file, &ctx.dir)?;
     }
+    // Files fpostctl did not write (no fpostctl.toml yet) are replaced only with --force.
+    if existing.is_none() && !force {
+        let theirs: Vec<&str> = ["docker-compose.yml", "Caddyfile.single", "Caddyfile.split"]
+            .into_iter()
+            .filter(|f| ctx.dir.join(f).exists())
+            .collect();
+        if !theirs.is_empty() {
+            return Err(CtlError::Usage(format!(
+                "{} already has {}, not written by fpostctl (there is no fpostctl.toml): move \
+                 it away, or run `fpostctl init --force` to replace it",
+                ctx.dir.display(),
+                theirs.join(", ")
+            )));
+        }
+    }
     ctx.ui.intro("Featherpost init");
     let prev = existing.as_ref().and_then(|f| f.answers.clone());
     let stopped = existing
@@ -306,7 +321,13 @@ fn next_steps(ctx: &mut Ctx, answers: &InitAnswers) -> Result<()> {
         let compose = std::fs::read_to_string(ctx.dir.join("docker-compose.yml"))?;
         ctx.ui.info("Your reverse proxy must do this:");
         ctx.ui.raw(
-            proxy_requirements(&compose, &answers.publish, answers.network.as_deref()).trim_end(),
+            proxy_requirements(
+                &compose,
+                &answers.publish,
+                answers.network.as_deref(),
+                &crate::templates::compose_project(&ctx.dir),
+            )
+            .trim_end(),
         );
     }
     Ok(())

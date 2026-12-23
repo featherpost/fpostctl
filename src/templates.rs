@@ -189,6 +189,28 @@ pub fn with_published(compose: &str, publish: &[String]) -> Result<String> {
     Ok(out)
 }
 
+/// The addresses an earlier [`with_published`] added to `compose`, in order.
+pub fn published_in(compose: &str) -> Vec<String> {
+    compose
+        .lines()
+        .filter(|l| l.trim_end().ends_with(PUBLISH_MARK))
+        .filter_map(|l| {
+            let v = l.trim_start().strip_prefix("- \"")?;
+            let v = v.split('"').next()?;
+            v.strip_suffix(":3000").map(str::to_string)
+        })
+        .collect()
+}
+
+/// The shared Docker network an earlier [`with_network`] wrote into `compose`.
+pub fn network_in(compose: &str) -> Option<String> {
+    let at = compose.find(&format!("\n{NETWORK_MARK}: "))?;
+    compose[at..]
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("name: "))
+        .map(|n| n.trim().to_string())
+}
+
 /// The line that starts the block [`with_network`] writes at the end of the Compose file.
 const NETWORK_MARK: &str = "# fpostctl network";
 
@@ -263,14 +285,49 @@ pub fn valid_subnet(s: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// The Compose project name Docker gives the deployment folder (its own network is
+/// `<project>_default`).
+pub fn compose_project(dir: &Path) -> String {
+    let p: String = std::path::absolute(dir)
+        .ok()
+        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect();
+    if p.is_empty() {
+        "featherpost".into()
+    } else {
+        p
+    }
+}
+
+/// The app's own name on a shared Docker network: `<project>-app`. Every deployment's app
+/// service is called `featherpost`, so on a network two of them share, only this name tells
+/// them apart.
+pub fn app_alias(project: &str) -> String {
+    format!("{project}-app")
+}
+
+/// How a proxy container on the deployment's shared Docker network reaches the app.
+pub fn network_app(project: &str) -> String {
+    format!("{}:3000", app_alias(project))
+}
+
 /// The Compose network name fpostctl gives the external network inside the file.
 const NETWORK_KEY: &str = "fpostctl-shared";
 
 /// The Compose file with `service` also on the external Docker network `network`, besides
 /// the project's own network (`None`: only its own). With Caddy the service is `caddy`, so
 /// the app itself stays off the shared network; without, it is the app, for a proxy
-/// container on that network. An earlier change of ours is replaced.
-pub fn with_network(compose: &str, network: Option<&str>, service: &str) -> Result<String> {
+/// container on that network, which reaches it as [`app_alias`] of `project`. An earlier
+/// change of ours is replaced.
+pub fn with_network(
+    compose: &str,
+    network: Option<&str>,
+    service: &str,
+    project: &str,
+) -> Result<String> {
     // Our block at the end starts with the mark on a line of its own.
     let head = match compose.find(&format!("\n{NETWORK_MARK}: ")) {
         Some(at) => compose[..at].trim_end().to_string() + "\n",
@@ -300,9 +357,17 @@ pub fn with_network(compose: &str, network: Option<&str>, service: &str) -> Resu
         out.push_str(line);
         if line.trim_end() == key {
             found = true;
-            out.push_str(&format!(
-                "    networks: [default, {NETWORK_KEY}]  {NETWORK_MARK}\n"
-            ));
+            if service == crate::docker::APP {
+                let alias = app_alias(project);
+                out.push_str(&format!(
+                    "    networks:  {NETWORK_MARK}\n      default:  {NETWORK_MARK}\n      \
+                     {NETWORK_KEY}:  {NETWORK_MARK}\n        aliases: [{alias}]  {NETWORK_MARK}\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "    networks: [default, {NETWORK_KEY}]  {NETWORK_MARK}\n"
+                ));
+            }
         }
     }
     if !found {
@@ -327,6 +392,7 @@ pub fn plan(
     mode: DeployMode,
     publish: &[String],
     network: Option<&str>,
+    project: &str,
 ) -> Result<FilePlan> {
     let mut files = Vec::new();
     match proxy {
@@ -341,6 +407,7 @@ pub fn plan(
                     &release::file_at(r, tag, "deploy/docker-compose.yml")?,
                     network,
                     "caddy",
+                    project,
                 )?,
                 kind: FileKind::Replace,
             });
@@ -364,6 +431,7 @@ pub fn plan(
                 )?,
                 network,
                 crate::docker::APP,
+                project,
             )?,
             kind: FileKind::Replace,
         }),
@@ -437,9 +505,6 @@ pub fn diff(path: &str, old: &str, new: &str) -> String {
 /// The local address every no-proxy deployment publishes the app on.
 const LOCAL_APP: &str = "127.0.0.1:3000";
 
-/// How a proxy container on the deployment's Docker network reaches the app.
-const NETWORK_APP: &str = "featherpost:3000";
-
 /// What the proxy must do, then a Caddy and an Nginx example. The examples use the address a
 /// proxy most likely reaches: on `network`, the app's name there (a proxy container on that
 /// network); else the first of `publish` (a proxy on another server); else `127.0.0.1:3000`.
@@ -448,9 +513,11 @@ pub fn proxy_requirements(
     compose_no_proxy: &str,
     publish: &[String],
     network: Option<&str>,
+    project: &str,
 ) -> String {
+    let on_network = network_app(project);
     let target = match (network, publish.first()) {
-        (Some(_), _) => NETWORK_APP,
+        (Some(_), _) => on_network.as_str(),
         (None, Some(p)) => p.as_str(),
         (None, None) => LOCAL_APP,
     };
@@ -479,7 +546,7 @@ pub fn proxy_requirements(
     }
     if let Some(n) = network {
         ways.push(format!(
-            "{NETWORK_APP} from a container on the Docker network {n}"
+            "{on_network} from a container on the Docker network {n}"
         ));
     }
     if !publish.is_empty() || network.is_some() {
@@ -596,6 +663,7 @@ mod tests {
             DeployMode::Split,
             &[],
             None,
+            "blog",
         )
         .unwrap();
         let got: Vec<(String, FileKind)> = p
@@ -624,6 +692,7 @@ mod tests {
             DeployMode::Single,
             &[],
             None,
+            "blog",
         )
         .unwrap();
         assert_eq!(single.files[1].path, PathBuf::from("Caddyfile.single"));
@@ -638,6 +707,7 @@ mod tests {
             DeployMode::Split,
             &[],
             None,
+            "blog",
         )
         .unwrap();
         assert_eq!(p.files.len(), 1);
@@ -656,6 +726,7 @@ mod tests {
             DeployMode::Split,
             &[],
             None,
+            "blog",
         )
         .unwrap();
         let first = apply(tmp.path(), &p).unwrap();
@@ -709,25 +780,25 @@ mod tests {
             "10.0.0.5:3000".to_string(),
             "[::1]:3002".to_string(),
         ];
-        let t = proxy_requirements(NO_PROXY, &list, Some("proxy"));
+        let t = proxy_requirements(NO_PROXY, &list, Some("proxy"), "blog");
         assert!(
             t.contains(
                 "answers on 127.0.0.1:3000 and 127.0.0.1:3001 and [::1]:3002 from this server, \
-                 10.0.0.5:3000 from other servers, featherpost:3000 from a container on the \
+                 10.0.0.5:3000 from other servers, blog-app:3000 from a container on the \
                  Docker network proxy."
             ),
             "{t}"
         );
-        let t = proxy_requirements(NO_PROXY, &[], Some("proxy"));
+        let t = proxy_requirements(NO_PROXY, &[], Some("proxy"), "blog");
         assert!(
-            t.contains("answers on 127.0.0.1:3000 from this server, featherpost:3000 from"),
+            t.contains("answers on 127.0.0.1:3000 from this server, blog-app:3000 from"),
             "{t}"
         );
     }
 
     #[test]
     fn proxy_requirements_mentions_110_mb() {
-        let t = proxy_requirements(NO_PROXY, &[], None);
+        let t = proxy_requirements(NO_PROXY, &[], None, "blog");
         assert!(t.contains("110 MB"), "{t}");
         assert!(t.starts_with("Featherpost only"), "{t}");
         assert!(!t.contains("services:"));
@@ -736,7 +807,7 @@ mod tests {
 
     #[test]
     fn proxy_requirements_use_the_published_address() {
-        let local = proxy_requirements(NO_PROXY, &[], None);
+        let local = proxy_requirements(NO_PROXY, &[], None, "blog");
         assert!(local.contains("reverse_proxy 127.0.0.1:3000"), "{local}");
         assert!(
             local.contains("proxy_pass http://127.0.0.1:3000;"),
@@ -745,7 +816,7 @@ mod tests {
         assert!(!local.contains("This deployment's app answers"), "{local}");
 
         let list = vec!["10.0.0.5:3000".to_string(), "[fd00::5]:3000".to_string()];
-        let t = proxy_requirements(NO_PROXY, &list, None);
+        let t = proxy_requirements(NO_PROXY, &list, None, "blog");
         assert!(t.contains("reverse_proxy 10.0.0.5:3000"), "{t}");
         assert!(t.contains("proxy_pass http://10.0.0.5:3000;"), "{t}");
         assert!(t.contains("ADMIN_HOST to 10.0.0.5:3000"), "{t}");
@@ -765,21 +836,34 @@ mod tests {
 
     #[test]
     fn proxy_requirements_on_a_network_use_the_app_name() {
-        let t = proxy_requirements(NO_PROXY, &[], Some("proxy"));
-        assert!(t.contains("reverse_proxy featherpost:3000"), "{t}");
-        assert!(t.contains("proxy_pass http://featherpost:3000;"), "{t}");
+        let t = proxy_requirements(NO_PROXY, &[], Some("proxy"), "blog");
+        assert!(t.contains("reverse_proxy blog-app:3000"), "{t}");
+        assert!(t.contains("proxy_pass http://blog-app:3000;"), "{t}");
         assert!(
-            t.contains("featherpost:3000 from a container on the Docker network proxy"),
+            t.contains("blog-app:3000 from a container on the Docker network proxy"),
             "{t}"
         );
     }
 
     #[test]
+    fn published_and_network_are_read_back() {
+        let list = vec!["10.0.0.5:3000".to_string(), "[fd00::5]:3001".to_string()];
+        let c = with_published(NO_PROXY, &list).unwrap();
+        let c = with_network(&c, Some("proxy"), "featherpost", "blog").unwrap();
+        assert_eq!(published_in(&c), list);
+        assert_eq!(network_in(&c).as_deref(), Some("proxy"));
+        assert!(c.contains("aliases: [blog-app]"), "{c}");
+        assert!(published_in(NO_PROXY).is_empty() && network_in(NO_PROXY).is_none());
+    }
+
+    #[test]
     fn with_network_adds_replaces_and_removes_its_block() {
-        let one = with_network(NO_PROXY, Some("proxy"), "featherpost").unwrap();
+        let one = with_network(NO_PROXY, Some("proxy"), "featherpost", "blog").unwrap();
         assert!(
             one.contains(
-                "  featherpost:\n    networks: [default, fpostctl-shared]  # fpostctl network\n"
+                "  featherpost:\n    networks:  # fpostctl network\n      default:  # fpostctl \
+                 network\n      fpostctl-shared:  # fpostctl network\n        aliases: [blog-app]  \
+                 # fpostctl network\n"
             ),
             "{one}"
         );
@@ -787,24 +871,27 @@ mod tests {
             one.ends_with("networks:\n  fpostctl-shared:\n    name: proxy\n    external: true\n"),
             "{one}"
         );
-        let two = with_network(&one, Some("rest-net"), "featherpost").unwrap();
-        assert_eq!(two.matches("fpostctl-shared]").count(), 1, "{two}");
+        let two = with_network(&one, Some("rest-net"), "featherpost", "blog").unwrap();
+        assert_eq!(two.matches("aliases:").count(), 1, "{two}");
         assert!(two.contains("name: rest-net") && !two.contains("name: proxy"));
-        assert_eq!(with_network(&two, None, "featherpost").unwrap(), NO_PROXY);
         assert_eq!(
-            with_network(NO_PROXY, None, "featherpost").unwrap(),
+            with_network(&two, None, "featherpost", "blog").unwrap(),
+            NO_PROXY
+        );
+        assert_eq!(
+            with_network(NO_PROXY, None, "featherpost", "blog").unwrap(),
             NO_PROXY
         );
         let theirs = format!("{NO_PROXY}networks:\n  web: {{}}\n");
-        assert!(with_network(&theirs, Some("proxy"), "featherpost").is_err());
-        assert!(with_network(NO_PROXY, Some("bad name"), "featherpost").is_err());
-        assert!(with_network(NO_PROXY, Some("proxy"), "caddy").is_err());
+        assert!(with_network(&theirs, Some("proxy"), "featherpost", "blog").is_err());
+        assert!(with_network(NO_PROXY, Some("bad name"), "featherpost", "blog").is_err());
+        assert!(with_network(NO_PROXY, Some("proxy"), "caddy", "blog").is_err());
     }
 
     #[test]
     fn with_caddy_only_caddy_joins_the_network() {
         let compose = include_str!("../deploy/docker-compose.yml");
-        let out = with_network(compose, Some("proxy"), "caddy").unwrap();
+        let out = with_network(compose, Some("proxy"), "caddy", "blog").unwrap();
         assert!(
             out.contains(
                 "  caddy:\n    networks: [default, fpostctl-shared]  # fpostctl network\n"
@@ -812,7 +899,7 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("  featherpost:\n    networks:"), "{out}");
-        assert_eq!(with_network(&out, None, "caddy").unwrap(), compose);
+        assert_eq!(with_network(&out, None, "caddy", "blog").unwrap(), compose);
     }
 
     #[test]
@@ -942,6 +1029,7 @@ mod tests {
             DeployMode::Split,
             &["10.0.0.5:3000".into()],
             None,
+            "blog",
         )
         .unwrap();
         assert!(
@@ -957,6 +1045,7 @@ mod tests {
             DeployMode::Split,
             &["10.0.0.5:3000".into()],
             None,
+            "blog",
         )
         .unwrap();
         assert_eq!(c.files[0].content, "compose");

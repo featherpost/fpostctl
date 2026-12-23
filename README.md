@@ -62,7 +62,8 @@ the first of these:
 3. `/srv/featherpost`, when it exists or when you run as root;
 4. `~/featherpost` otherwise.
 
-When it is not `--dir`, the command prints the folder it picked. `sudo
+When it is not `--dir`, the command prints the folder it picked on a terminal
+(not with `--json` or when its output goes to a pipe or a file). `sudo
 fpostctl` runs as root, with root's home: it finds a deployment in
 `/srv/featherpost`, not one in your `~/featherpost`.
 
@@ -105,7 +106,7 @@ These match `fpostctl --help`.
 
 | Command | What it does |
 |---------|--------------|
-| `init` | Write the deployment folder and start the server. `--force` replaces files that exist (never `.env` values); `--print-proxy-config` prints the reverse proxy configuration and exits. |
+| `init` | Write the deployment folder and start the server. `--force` replaces a `docker-compose.yml` or Caddyfile that fpostctl did not write and starts a stopped init over without asking (`.env` values are kept); `--print-proxy-config` prints the reverse proxy configuration and exits. |
 | `config check` | Check `.env` and the Compose file. |
 | `config publish [IP:PORT ...]` | Without the bundled Caddy: show, or replace, the addresses the app is published on besides `127.0.0.1:3000`; `--none` keeps `127.0.0.1:3000` only. Starts a new app container. |
 | `update` | Move the server to a newer version. `--check` only looks (exit 10 when there is one); `--to <VERSION>` picks a version; `--channel stable\|rc` picks the release channel; `--image <IMAGE>` uses another image (refused while the Compose file does not read `FEATHERPOST_IMAGE`). |
@@ -156,7 +157,9 @@ app answers there in plain HTTP).
 
 The proxy's address goes into `TRUSTED_PROXIES` in `.env` (Featherpost
 0.4.0-rc.7 or later reads it; `--none` empties it, except on a shared Docker
-network). Only that peer may then
+network, where `--none --proxy <IP>` names the proxy container instead;
+`config check` reports a bad entry, which stops the app at start). Only that
+peer may then
 set the client address with `X-Forwarded-For`, which the sign-in IP lock uses.
 Without it the app believes any private address, so every other host on that
 network (other customers on a provider's private network, other VPN peers)
@@ -196,13 +199,17 @@ if you give one). fpostctl writes the choice into `docker-compose.yml`
 - With the bundled Caddy, only Caddy joins the network, so it can reach other
   containers there; the app stays on its own.
 - Without, the app joins it, and a proxy container on that network reaches it
-  as `featherpost:3000`. Every container on that network can then reach the app
-  directly, past your proxy. Without `TRUSTED_PROXIES` the app also believes the
-  client address any of them sends. So `init` then asks for your proxy
-  container's address on the network: give the container a fixed address
-  there (`ipv4_address` in its Compose file) and enter it. Left empty, put only
-  containers you trust on the network; `fpostctl config publish --proxy <IP>`
-  sets it later.
+  as `<folder>-app:3000`, where `<folder>` is the deployment folder's name
+  (`featherpost-app:3000` for `~/featherpost`); `init` and the proxy examples
+  print it. Every deployment's app service is called `featherpost`, so on a
+  network two deployments share only that name reaches the right one. Every
+  container on that network can then reach the app directly, past your proxy.
+  Without `TRUSTED_PROXIES` the app also believes the client address any of
+  them sends. So `init` then asks for your proxy container's address on the
+  network, also when it asked for a proxy on another server (both are
+  trusted): give the container a fixed address there (`ipv4_address` in its
+  Compose file) and enter it. Left empty (or `none`), put only containers you
+  trust on the network; `fpostctl config publish --proxy <IP>` sets it later.
 
 Only `bridge` networks are offered: on `macvlan` or `ipvlan` the app would get
 an address of its own on the physical network, and `overlay` reaches other

@@ -38,9 +38,6 @@ fn answer_values(a: &InitAnswers) -> Vec<(&'static str, String)> {
         v.push(("CADDYFILE", format!("./Caddyfile.{}", a.mode.as_str())));
     }
     v.push(("DATA_PATH", a.data_path.clone()));
-    if !a.trusted_proxies.is_empty() {
-        v.push(("TRUSTED_PROXIES", a.trusted_proxies.join(",")));
-    }
     v
 }
 
@@ -64,6 +61,7 @@ pub(super) fn write_files(ctx: &mut Ctx, a: &InitAnswers, version: &str, tag: &s
         a.mode,
         &a.publish,
         a.network.as_deref(),
+        &templates::compose_project(&ctx.dir),
     )?;
     let path = ctx.dir.join(".env");
     let fresh = !path.exists();
@@ -81,6 +79,25 @@ pub(super) fn write_files(ctx: &mut Ctx, a: &InitAnswers, version: &str, tag: &s
                 }
             }
             _ => env.set(key, &value),
+        }
+    }
+    // TRUSTED_PROXIES follows the answers, also over an existing .env: a value left from
+    // other answers (a proxy on another server, then the bundled Caddy) would make the app
+    // ignore the real proxy's X-Forwarded-For, or believe a peer no longer meant.
+    let want = a.trusted_proxies.join(",");
+    let old = env.get("TRUSTED_PROXIES").unwrap_or_default();
+    if old != want {
+        env.set("TRUSTED_PROXIES", &want);
+        if !old.is_empty() {
+            let new = if want.is_empty() {
+                "empty"
+            } else {
+                want.as_str()
+            };
+            kept.push(format!(
+                "TRUSTED_PROXIES was `{old}` in the existing .env and is now {new}, from the \
+                 answers"
+            ));
         }
     }
     if !fresh {

@@ -197,14 +197,16 @@ if you give one). fpostctl writes the choice into `docker-compose.yml`
 - Without, the app joins it, and a proxy container on that network reaches it
   as `featherpost:3000`. Every container on that network can then reach the app
   directly, past your proxy. Without `TRUSTED_PROXIES` the app also believes the
-  client address any of them sends: give your proxy container a fixed address
-  on the network (`ipv4_address` in its Compose file) and name it with
-  `fpostctl config publish --proxy <IP>`, or put only containers you trust on
-  it.
+  client address any of them sends. So `init` then asks for your proxy
+  container's address on the network: give the container a fixed address
+  there (`ipv4_address` in its Compose file) and enter it. Left empty, put only
+  containers you trust on the network; `fpostctl config publish --proxy <IP>`
+  sets it later.
 
 Only `bridge` networks are offered: on `macvlan` or `ipvlan` the app would get
 an address of its own on the physical network, and `overlay` reaches other
-hosts.
+hosts. The own network of another Featherpost deployment on the machine is
+left out too.
 
 ## Update and rollback
 

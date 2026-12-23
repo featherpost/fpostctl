@@ -210,6 +210,16 @@ pub fn valid_trusted_proxy(s: &str) -> std::result::Result<(), String> {
 }
 
 /// `TRUSTED_PROXIES` entries, separated by commas or spaces; at least one. Duplicates go.
+/// Whether a publish address (`IP:PORT` or `[IPv6]:PORT`) is on loopback.
+fn is_loopback_publish(p: &str) -> bool {
+    let host = match p.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => p.rsplit_once(':').map_or(p, |(h, _)| h),
+    };
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 pub fn valid_trusted_list(s: &str) -> std::result::Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for item in s.split([',', ' ']).map(str::trim).filter(|i| !i.is_empty()) {
@@ -458,14 +468,21 @@ pub fn proxy_requirements(
         out.push_str(&rest);
         out.push('\n');
     }
-    let mut ways = vec![format!("{LOCAL_APP} from this server")];
+    let (here, other): (Vec<&String>, Vec<&String>) =
+        publish.iter().partition(|p| is_loopback_publish(p));
+    let mut local = vec![LOCAL_APP.to_string()];
+    local.extend(here.into_iter().cloned());
+    let mut ways = vec![format!("{} from this server", local.join(" and "))];
+    if !other.is_empty() {
+        let other: Vec<&str> = other.iter().map(|p| p.as_str()).collect();
+        ways.push(format!("{} from other servers", other.join(" and ")));
+    }
     if let Some(n) = network {
         ways.push(format!(
             "{NETWORK_APP} from a container on the Docker network {n}"
         ));
     }
-    ways.extend(publish.iter().cloned());
-    if ways.len() > 1 {
+    if !publish.is_empty() || network.is_some() {
         out.push_str(&format!(
             "\nThis deployment's app answers on {}. The examples use {target}: put the address \
              your proxy reaches in its configuration.\n",
@@ -686,6 +703,29 @@ mod tests {
     }
 
     #[test]
+    fn proxy_requirements_group_the_addresses() {
+        let list = vec![
+            "127.0.0.1:3001".to_string(),
+            "10.0.0.5:3000".to_string(),
+            "[::1]:3002".to_string(),
+        ];
+        let t = proxy_requirements(NO_PROXY, &list, Some("proxy"));
+        assert!(
+            t.contains(
+                "answers on 127.0.0.1:3000 and 127.0.0.1:3001 and [::1]:3002 from this server, \
+                 10.0.0.5:3000 from other servers, featherpost:3000 from a container on the \
+                 Docker network proxy."
+            ),
+            "{t}"
+        );
+        let t = proxy_requirements(NO_PROXY, &[], Some("proxy"));
+        assert!(
+            t.contains("answers on 127.0.0.1:3000 from this server, featherpost:3000 from"),
+            "{t}"
+        );
+    }
+
+    #[test]
     fn proxy_requirements_mentions_110_mb() {
         let t = proxy_requirements(NO_PROXY, &[], None);
         assert!(t.contains("110 MB"), "{t}");
@@ -711,8 +751,8 @@ mod tests {
         assert!(t.contains("ADMIN_HOST to 10.0.0.5:3000"), "{t}");
         assert!(
             t.contains(
-                "answers on 127.0.0.1:3000 from this server, 10.0.0.5:3000, [fd00::5]:3000. \
-                 The examples use 10.0.0.5:3000"
+                "answers on 127.0.0.1:3000 from this server, 10.0.0.5:3000 and \
+                 [fd00::5]:3000 from other servers. The examples use 10.0.0.5:3000"
             ),
             "{t}"
         );

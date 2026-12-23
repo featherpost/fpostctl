@@ -56,7 +56,10 @@ impl Ask for Script {
         self.asked
             .push((prompt.to_string(), default.map(str::to_string)));
         let a = self.answers.pop_front().expect("no scripted answer left");
-        let v = if a.is_empty() {
+        // "" takes the default; "<empty>" answers with nothing.
+        let v = if a == "<empty>" {
+            String::new()
+        } else if a.is_empty() {
             default.expect("no default to take").to_string()
         } else {
             a.to_string()
@@ -748,11 +751,21 @@ fn init_joins_a_docker_network_that_is_there() {
         "None",
         "On this server",
         "Join proxy",
+        "172.20.0.5",
         "",
     ]);
     let (res, cap) = go(&dir, &r, false, &mut s);
     res.unwrap();
     assert!(s.answers.is_empty());
+    let env = std::fs::read_to_string(dir.join(".env")).unwrap();
+    assert!(env.contains("\nTRUSTED_PROXIES=172.20.0.5\n"), "{env}");
+    assert!(
+        cap.out().contains("only from TRUSTED_PROXIES (172.20.0.5)")
+            || cap.err().contains("only from TRUSTED_PROXIES (172.20.0.5)"),
+        "{}{}",
+        cap.out(),
+        cap.err()
+    );
     let compose = std::fs::read_to_string(dir.join("docker-compose.yml")).unwrap();
     assert!(
         compose.contains("  featherpost:\n    networks: [default, fpostctl-shared]"),
@@ -818,6 +831,49 @@ fn init_creates_a_new_network_with_its_subnet_before_starting() {
     );
     let file = CtlFile::load(&dir).unwrap().unwrap();
     assert_eq!(file.network.as_deref(), Some("blog-net"));
+}
+
+#[test]
+fn a_shared_network_without_a_proxy_address_keeps_trusted_proxies_unset() {
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    r.on("docker network ls", ok(NETWORKS));
+    let mut s = script(&[
+        "Single",
+        "blog.example",
+        "None",
+        "On this server",
+        "Join proxy",
+        "<empty>",
+        "",
+    ]);
+    let (res, _cap) = go(&dir, &r, false, &mut s);
+    res.unwrap();
+    assert!(s.answers.is_empty());
+    let env = std::fs::read_to_string(dir.join(".env")).unwrap();
+    assert!(!env.contains("\nTRUSTED_PROXIES="), "{env}");
+}
+
+#[test]
+fn joinable_networks_leave_out_other_featherpost_deployments() {
+    let r = FakeRunner::new();
+    r.on(
+        "docker network ls",
+        ok(&format!(
+            "{NETWORKS}blog2_default\tbridge\nshop_default\tbridge\n"
+        )),
+    );
+    r.on(
+        "docker container ls",
+        ok("blog2\tghcr.io/featherpost/featherpost:0.4.0-rc.7\n\
+            shop\tnginx:1\n\
+            \tredis:7\n"),
+    );
+    let got: Vec<String> = super::ask::joinable_networks(&r, "mysite")
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(got, ["proxy", "rest-net", "shop_default"]);
 }
 
 #[test]

@@ -8,6 +8,18 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+### Fixed
+
+- `init` without the bundled Caddy asks for the proxy container's address
+  (`TRUSTED_PROXIES`) when the app joins a shared Docker network, also when it
+  is published on this server only; before, it asked only for addresses on
+  other servers, and any container on the network could set the client
+  address. The answer may be left empty.
+- `init` no longer offers to join the own network of another Featherpost
+  deployment on the machine.
+- The proxy examples list the app's addresses by where they answer: this
+  server, other servers, the shared Docker network.
+
 ## [0.1.0-rc.8] - 2026-12-23
 
 ### Fixed

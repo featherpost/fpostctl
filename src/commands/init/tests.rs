@@ -760,15 +760,16 @@ fn init_joins_a_docker_network_that_is_there() {
     let env = std::fs::read_to_string(dir.join(".env")).unwrap();
     assert!(env.contains("\nTRUSTED_PROXIES=172.20.0.5\n"), "{env}");
     assert!(
-        cap.out().contains("only from TRUSTED_PROXIES (172.20.0.5)")
-            || cap.err().contains("only from TRUSTED_PROXIES (172.20.0.5)"),
+        cap.out().contains("the address 172.20.0.5 on proxy")
+            || cap.err().contains("the address 172.20.0.5 on proxy"),
         "{}{}",
         cap.out(),
         cap.err()
     );
     let compose = std::fs::read_to_string(dir.join("docker-compose.yml")).unwrap();
     assert!(
-        compose.contains("  featherpost:\n    networks: [default, fpostctl-shared]"),
+        compose.contains("  featherpost:\n    networks:  # fpostctl network\n")
+            && compose.contains("-app]  # fpostctl network\n"),
         "{compose}"
     );
     assert!(
@@ -783,7 +784,11 @@ fn init_joins_a_docker_network_that_is_there() {
             .any(|c| c.starts_with("docker network create"))
     );
     let out = cap.out();
-    assert!(out.contains("reverse_proxy featherpost:3000"), "{out}");
+    let alias = format!(
+        "reverse_proxy {}",
+        crate::templates::network_app(&crate::templates::compose_project(&dir))
+    );
+    assert!(out.contains(&alias), "{out}");
 }
 
 #[test]
@@ -895,21 +900,127 @@ fn joinable_networks_leave_out_dockers_own_and_this_folders() {
 
 #[test]
 fn the_shared_network_note_follows_trusted_proxies() {
-    let (warn, none) = super::ask::shared_note("proxy", Proxy::None, "");
+    use super::ask::{Trust, shared_note};
+    let t = "blog-app:3000";
+    let (warn, none) = shared_note("proxy", Proxy::None, &Trust::default(), t);
     assert!(
         warn && none.contains("without TRUSTED_PROXIES the app believes"),
         "{none}"
     );
     assert!(none.contains("fpostctl config publish --proxy"), "{none}");
-    let (warn, set) = super::ask::shared_note("proxy", Proxy::None, "172.31.250.50");
+    let c = vec!["172.31.250.50".to_string()];
+    let (warn, set) = shared_note(
+        "proxy",
+        Proxy::None,
+        &Trust {
+            remote: &[],
+            container: &c,
+        },
+        t,
+    );
     assert!(
-        warn && set.contains("only from TRUSTED_PROXIES (172.31.250.50)"),
+        warn && set.contains("the address 172.31.250.50 on proxy"),
         "{set}"
     );
-    assert!(!set.contains("believes the client address any"), "{set}");
-    let (warn, caddy) = super::ask::shared_note("proxy", Proxy::Caddy, "");
+    let r = vec!["10.0.0.2".to_string()];
+    let (_, remote) = shared_note(
+        "proxy",
+        Proxy::None,
+        &Trust {
+            remote: &r,
+            container: &[],
+        },
+        t,
+    );
+    assert!(
+        remote.contains("only from 10.0.0.2") && remote.contains("--proxy 10.0.0.2,<IP>"),
+        "{remote}"
+    );
+    assert!(!remote.contains("give your proxy container the address 10.0.0.2"));
+    let (warn, caddy) = shared_note("proxy", Proxy::Caddy, &Trust::default(), t);
     assert!(
         !warn && caddy.starts_with("Only Caddy joins proxy"),
         "{caddy}"
+    );
+}
+
+#[test]
+fn init_does_not_replace_a_compose_file_it_did_not_write() {
+    let (_t, dir) = tempdir();
+    std::fs::write(dir.join("docker-compose.yml"), "services: {}\n").unwrap();
+    let r = machine(&dir, &["v0.4.2"]);
+    let mut s = script(&[]);
+    let (res, _cap) = go(&dir, &r, false, &mut s);
+    assert!(
+        matches!(res, Err(CtlError::Usage(ref m)) if m.contains("docker-compose.yml") && m.contains("--force")),
+        "{res:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("docker-compose.yml")).unwrap(),
+        "services: {}\n"
+    );
+    assert!(r.calls().is_empty());
+}
+
+#[test]
+fn start_over_with_caddy_empties_an_old_trusted_proxies() {
+    let (_t, dir) = tempdir();
+    stopped_at(&dir, 5);
+    let old = format!(
+        "DEPLOY_MODE=split\nPUBLIC_HOST=old.example\nSESSION_SECRET=existing-secret-existing-secret-1\n\
+         FEATHERPOST_VERSION=0.4.1\nDATA_PATH={}/data\nTRUSTED_PROXIES=10.0.0.2\n",
+        dir.display()
+    );
+    std::fs::write(dir.join(".env"), &old).unwrap();
+    let r = machine(&dir, &["v0.4.2"]);
+    let mut s = script(&[
+        "Start over",
+        "Split",
+        "",
+        "",
+        "",
+        "Bundled Caddy",
+        "",
+        "Its own",
+        "",
+    ]);
+    let (res, cap) = go(&dir, &r, false, &mut s);
+    res.unwrap();
+    let env = std::fs::read_to_string(dir.join(".env")).unwrap();
+    assert!(env.contains("\nTRUSTED_PROXIES=\n"), "{env}");
+    let all = format!("{}{}", cap.out(), cap.err());
+    assert!(all.contains("TRUSTED_PROXIES was `10.0.0.2`"), "{all}");
+}
+
+#[test]
+fn a_remote_proxy_and_a_proxy_container_are_both_trusted() {
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    r.on("docker network ls", ok(NETWORKS));
+    let mut s = script(&[
+        "Single",
+        "blog.example",
+        "None",
+        "From other servers",
+        "10.0.0.5:3000",
+        "10.0.0.2",
+        "Join proxy",
+        "172.20.0.5",
+        "",
+    ]);
+    let (res, _cap) = go(&dir, &r, false, &mut s);
+    res.unwrap();
+    assert!(s.answers.is_empty());
+    let env = std::fs::read_to_string(dir.join(".env")).unwrap();
+    assert!(
+        env.contains("\nTRUSTED_PROXIES=10.0.0.2,172.20.0.5\n"),
+        "{env}"
+    );
+    let asked: Vec<&str> = s.asked.iter().map(|(p, _)| p.as_str()).collect();
+    assert!(
+        asked
+            .iter()
+            .any(|p| p.starts_with("Your proxy container's address on proxy")),
+        "{asked:?}"
     );
 }

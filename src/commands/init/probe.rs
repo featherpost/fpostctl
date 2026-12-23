@@ -54,14 +54,44 @@ pub(super) fn busy_ports(ss: &str) -> Vec<u16> {
     out
 }
 
+/// The ports 80 and 443 listening in `lsof -nP -iTCP:80 -iTCP:443 -sTCP:LISTEN` output (on a
+/// Mac, which has no `ss`).
+fn busy_ports_lsof(text: &str) -> Vec<u16> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let Some(name) = line.split_whitespace().rev().nth(1) else {
+            continue;
+        };
+        for p in [80, 443] {
+            if name.ends_with(&format!(":{p}")) && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
 fn check_ports(ctx: &mut Ctx) -> Result<()> {
+    let lsof = || {
+        ctx.r.run(&cmd(
+            "lsof",
+            &["-nP", "-iTCP:80", "-iTCP:443", "-sTCP:LISTEN"],
+        ))
+    };
     let busy = match ctx.r.run(&cmd("ss", &["-ltnH"])) {
         Ok(out) if out.code == 0 => busy_ports(&out.stdout),
-        _ => {
-            ctx.ui
-                .warn("cannot tell whether ports 80 and 443 are free (`ss -ltnH` failed)");
-            return Ok(());
-        }
+        // lsof exits 1 with nothing printed when no port matches.
+        _ => match lsof() {
+            Ok(out) if out.code == 0 || (out.code == 1 && out.stdout.trim().is_empty()) => {
+                busy_ports_lsof(&out.stdout)
+            }
+            _ => {
+                ctx.ui.warn(
+                    "cannot tell whether ports 80 and 443 are free (`ss -ltnH` and `lsof` failed)",
+                );
+                return Ok(());
+            }
+        },
     };
     if busy.is_empty() {
         ctx.ui.info("Ports 80 and 443 are free");
@@ -70,7 +100,7 @@ fn check_ports(ctx: &mut Ctx) -> Result<()> {
     // A run that stopped after starting the containers holds the ports with its own Caddy.
     let ours = matches!(
         Compose::new(ctx.r, &ctx.dir).health("caddy"),
-        Ok(Health::Healthy | Health::Starting | Health::Unhealthy)
+        Ok(Health::Healthy | Health::Starting | Health::Unhealthy | Health::Restarting)
     );
     if ours {
         ctx.ui
@@ -86,12 +116,26 @@ fn check_ports(ctx: &mut Ctx) -> Result<()> {
     )))
 }
 
-/// The machine's addresses from `ip -j addr`; `None` when it cannot tell.
+/// The addresses in `ifconfig` output (a Mac has no `ip`).
+fn ifconfig_addresses(text: &str) -> Vec<IpAddr> {
+    text.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            match w.next()? {
+                "inet" | "inet6" => w.next()?.split('%').next()?.parse().ok(),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The machine's addresses from `ip -j addr`, else `ifconfig`; `None` when it cannot tell.
 fn machine_addresses(ctx: &Ctx) -> Option<Vec<IpAddr>> {
-    let out = ctx.r.run(&cmd("ip", &["-j", "addr"])).ok()?;
-    if out.code != 0 {
-        return None;
-    }
+    let out = ctx.r.run(&cmd("ip", &["-j", "addr"])).ok();
+    let Some(out) = out.filter(|o| o.code == 0) else {
+        let out = ctx.r.run(&cmd("ifconfig", &[])).ok()?;
+        return (out.code == 0).then(|| ifconfig_addresses(&out.stdout));
+    };
     let ifaces: Vec<serde_json::Value> = serde_json::from_str(&out.stdout).ok()?;
     let ips = ifaces
         .iter()
@@ -112,7 +156,7 @@ fn join_ips(ips: &[IpAddr]) -> String {
 fn check_dns(ctx: &mut Ctx, hosts: &[String]) {
     let Some(here) = machine_addresses(ctx) else {
         ctx.ui
-            .warn("cannot read this machine's addresses (`ip -j addr` failed): DNS not checked");
+            .warn("cannot read this machine's addresses (`ip -j addr` and `ifconfig` failed): DNS not checked");
         return;
     };
     for host in hosts {
@@ -130,5 +174,23 @@ fn check_dns(ctx: &mut Ctx, hosts: &[String]) {
                 join_ips(&here)
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod mac_tests {
+    #[test]
+    fn lsof_and_ifconfig_are_read() {
+        let lsof = "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n\
+                    limactl  1234 me   12u  IPv4 0x1      0t0  TCP *:443 (LISTEN)\n\
+                    limactl  1234 me   13u  IPv6 0x2      0t0  TCP [::1]:8080 (LISTEN)\n";
+        assert_eq!(super::busy_ports_lsof(lsof), [443]);
+        let ifc = "en0: flags=8863<UP>\n\tinet 192.168.1.20 netmask 0xffffff00\n\
+                   \tinet6 fe80::1%en0 prefixlen 64\nlo0: flags=8049\n\tinet 127.0.0.1 netmask 0xff000000\n";
+        let got: Vec<String> = super::ifconfig_addresses(ifc)
+            .iter()
+            .map(|i| i.to_string())
+            .collect();
+        assert_eq!(got, ["192.168.1.20", "fe80::1", "127.0.0.1"]);
     }
 }

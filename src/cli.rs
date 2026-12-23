@@ -35,7 +35,8 @@ pub struct Cli {
 pub enum Command {
     /// Write the deployment folder and start the server.
     Init {
-        /// Replace files that already exist (never `.env` values).
+        /// Replace a docker-compose.yml or Caddyfile that fpostctl did not write, and start a
+        /// stopped init over without asking (`.env` values are kept).
         #[arg(long)]
         force: bool,
         /// Print the reverse proxy configuration and exit.
@@ -121,8 +122,9 @@ pub enum ConfigCmd {
         #[arg(value_name = "IP:PORT")]
         addresses: Vec<String>,
         /// Publish on 127.0.0.1:3000 only, and drop TRUSTED_PROXIES from .env unless the app
-        /// is on a shared Docker network (every container there still reaches it).
-        #[arg(long, conflicts_with_all = ["addresses", "proxy", "allow_public"])]
+        /// is on a shared Docker network (every container there still reaches it). With
+        /// --proxy, TRUSTED_PROXIES becomes that address (the proxy container's there).
+        #[arg(long, conflicts_with_all = ["addresses", "allow_public"])]
         none: bool,
         /// The reverse proxy's address or range as this server sees it (10.0.0.2); written to
         /// TRUSTED_PROXIES in .env, so only it may set the client address. Repeat or separate

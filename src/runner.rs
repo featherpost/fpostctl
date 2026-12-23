@@ -73,11 +73,23 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(-1)
 }
 
-fn agent() -> ureq::Agent {
+/// Whether `url` is HTTPS to `localhost` or a `.localhost` name: those always resolve to
+/// this machine, and Caddy serves them with a certificate of its own local authority, which
+/// no public root signs.
+fn local_https(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', ':']).next().unwrap_or("");
+    host == "localhost" || host.ends_with(".localhost")
+}
+
+fn agent(verify: bool) -> ureq::Agent {
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let tls = ureq::tls::TlsConfig::builder()
         .unversioned_rustls_crypto_provider(Arc::new(provider))
+        .disable_verification(!verify)
         .build();
     ureq::Agent::config_builder()
         .tls_config(tls)
@@ -112,7 +124,7 @@ impl Runner for SystemRunner {
         host_header: Option<&str>,
     ) -> std::result::Result<HttpResp, String> {
         let started = Instant::now();
-        let mut req = agent().get(url);
+        let mut req = agent(!local_https(url)).get(url);
         if let Some(h) = host_header {
             req = req.header("Host", h);
         }
@@ -376,5 +388,18 @@ pub mod fake {
         r.sleep(Duration::from_secs(2));
         assert_eq!(r.now().to_string(), "2026-12-14T11:45:02Z");
         assert_eq!(r.now().duration_since(t0).as_secs(), 2);
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    #[test]
+    fn only_localhost_names_skip_certificate_checks() {
+        assert!(super::local_https("https://localhost/healthz"));
+        assert!(super::local_https("https://blog.localhost/healthz"));
+        assert!(super::local_https("https://admin.localhost:8443/x"));
+        assert!(!super::local_https("http://blog.localhost/healthz"));
+        assert!(!super::local_https("https://blog.example.com/healthz"));
+        assert!(!super::local_https("https://localhost.example.com/"));
     }
 }

@@ -20,6 +20,7 @@ pub(super) fn health_word(h: Health) -> &'static str {
         Health::Starting => "starting",
         Health::Unhealthy => "unhealthy",
         Health::Stopped => "stopped",
+        Health::Restarting => "restarting (it stops at start: see `fpostctl logs`)",
         Health::Missing => "not running",
     }
 }
@@ -66,6 +67,17 @@ fn running_for(c: &Compose) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The memory Docker's machine has, for a host without `/proc/meminfo` (a Mac, where
+/// Docker runs in a VM): the total only.
+fn docker_memory(ctx: &Ctx) -> Option<u64> {
+    let out = ctx
+        .r
+        .run(&cmd("docker", &["info", "--format", "{{.MemTotal}}"]))
+        .ok()
+        .filter(|o| o.code == 0)?;
+    out.stdout.trim().parse().ok()
+}
+
 /// `(total, available)` bytes from `/proc/meminfo`.
 fn memory(ctx: &Ctx) -> Option<(u64, u64)> {
     let out = ctx
@@ -106,6 +118,7 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
         .as_ref()
         .and_then(|e| snapshot::bytes_to_copy(ctx.r, &data_path(e, &ctx.dir)).ok());
     let mem = memory(ctx);
+    let vm_mem = mem.is_none().then(|| docker_memory(ctx)).flatten();
     let newest = snapshot::list(&ctx.dir)
         .ok()
         .and_then(|l| l.into_iter().next());
@@ -137,7 +150,9 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
             })).collect::<Vec<_>>(),
             "disk_free_bytes": free,
             "data_bytes": data,
-            "memory": mem.map(|(t, a)| json!({ "total_bytes": t, "available_bytes": a })),
+            "memory": mem
+                .map(|(t, a)| json!({ "total_bytes": t, "available_bytes": a }))
+                .or(vm_mem.map(|t| json!({ "total_bytes": t, "available_bytes": null }))),
             "newest_snapshot": newest.as_ref().map(|s| json!({ "name": s.name, "bytes": s.bytes })),
             "tls": tls,
             "update": match &update {
@@ -172,7 +187,13 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
             human_bytes(a),
             human_bytes(t)
         )),
-        None => ui.info("Memory: unknown"),
+        None => match vm_mem {
+            Some(t) => ui.info(&format!(
+                "Memory: {} in Docker's VM (available unknown)",
+                human_bytes(t)
+            )),
+            None => ui.info("Memory: unknown"),
+        },
     }
     match &newest {
         Some(s) => ui.info(&format!(

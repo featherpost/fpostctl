@@ -171,6 +171,7 @@ pub(super) fn prepare(ctx: &Ctx, file: &CtlFile, t: &Target, old_env: &str) -> R
                 file.mode,
                 &file.publish,
                 file.network.as_deref(),
+                &templates::compose_project(&ctx.dir),
             )?;
             // Releases before the caddy.d/ mount ship a Caddyfile without the import line.
             let ignores_rules = plan.files.iter().any(|f| {

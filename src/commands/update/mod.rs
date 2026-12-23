@@ -182,8 +182,17 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
                 _ => "on failure: roll back to the snapshot".to_string(),
             },
         ]);
-        for l in steps {
+        for l in &steps {
             ui.info(&format!("  {l}"));
+        }
+        if ui.mode == Mode::Json {
+            ui.json(&json!({
+                "dry_run": true,
+                "from": st.version,
+                "to": t.label,
+                "diffs": prep.diffs,
+                "steps": steps,
+            }));
         }
         return Ok(Available(t.label));
     }

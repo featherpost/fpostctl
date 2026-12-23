@@ -29,10 +29,57 @@ fn finding(level: Level, key: &str, message: impl Into<String>) -> Finding {
 }
 
 /// Everything wrong with the deployment, without printing.
+/// `TRUSTED_PROXIES` against the deployment: a bad entry stops the app at start, a value
+/// with the bundled Caddy hides every reader behind Caddy's address, and a deployment
+/// reachable from other hosts or containers without one believes any of them.
+fn trusted_findings(env: &crate::envfile::EnvFile, file: &CtlFile) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let value = env.get("TRUSTED_PROXIES").filter(|v| !v.trim().is_empty());
+    if let Some(v) = &value
+        && let Err(e) = valid_trusted_list(v)
+    {
+        out.push(finding(
+            Level::Error,
+            "TRUSTED_PROXIES",
+            format!("{e}: the app does not start with it"),
+        ));
+    }
+    match (file.proxy, &value) {
+        (Proxy::Caddy, Some(_)) => out.push(finding(
+            Level::Warning,
+            "TRUSTED_PROXIES",
+            "is set, but the bundled Caddy is the proxy: the app then ignores Caddy's \
+             X-Forwarded-For and sees every reader as one address. Leave it empty",
+        )),
+        (Proxy::None, None) if !file.publish.is_empty() => out.push(finding(
+            Level::Warning,
+            "TRUSTED_PROXIES",
+            "is not set while the app is published for other servers: any host on that \
+             private network may set the client address (`fpostctl config publish --proxy <IP>`)",
+        )),
+        (Proxy::None, None) => {
+            if let Some(n) = &file.network {
+                out.push(finding(
+                    Level::Warning,
+                    "TRUSTED_PROXIES",
+                    format!(
+                        "is not set while the app is on the shared Docker network {n}: any \
+                         container there may set the client address (`fpostctl config publish \
+                         --proxy <IP>`)"
+                    ),
+                ));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 pub fn findings(ctx: &Ctx) -> Result<Vec<Finding>> {
     let file = state::require(&ctx.dir)?;
     let env = read_env(&ctx.dir)?;
     let mut out = env.check(file.mode, file.proxy);
+    out.extend(trusted_findings(&env, &file));
 
     if !ctx.dir.join("docker-compose.yml").is_file() {
         out.push(finding(
@@ -167,7 +214,22 @@ pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
         .as_ref()
         .and_then(|e| e.get("TRUSTED_PROXIES"))
         .filter(|t| !t.is_empty());
+    let shared = file
+        .network
+        .clone()
+        .or_else(|| file.answers.as_ref().and_then(|a| a.network.clone()));
     if args.addresses.is_empty() && !args.none && args.proxy.is_empty() {
+        if file.proxy == Proxy::Caddy {
+            let note = "the bundled Caddy reaches the app inside Docker: the app is published on \
+                        nothing else, and TRUSTED_PROXIES stays empty";
+            if ctx.ui.mode == Mode::Json {
+                ctx.ui
+                    .json(&json!({ "proxy": "caddy", "publish": [], "note": note }));
+            } else {
+                ctx.ui.info(note);
+            }
+            return Ok(());
+        }
         if ctx.ui.mode == Mode::Json {
             ctx.ui.json(&json!({
                 "publish": file.publish,
@@ -181,9 +243,16 @@ pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
             }
             match &trusted_now {
                 Some(t) => ctx.ui.info(&format!("TRUSTED_PROXIES={t}")),
-                None => ctx.ui.info(
-                    "TRUSTED_PROXIES is not set: any private address may set the client address",
-                ),
+                None => match &shared {
+                    Some(n) => ctx.ui.info(&format!(
+                        "TRUSTED_PROXIES is not set: any container on the Docker network {n} \
+                         (and any private address) may set the client address"
+                    )),
+                    None => ctx.ui.info(
+                        "TRUSTED_PROXIES is not set: any private address may set the client \
+                         address",
+                    ),
+                },
             }
         }
         return Ok(());
@@ -204,16 +273,12 @@ pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
     };
     // On a shared Docker network every container there reaches the app, so TRUSTED_PROXIES
     // stays needed without published addresses: `--none` keeps it then.
-    let shared = file
-        .network
-        .clone()
-        .or_else(|| file.answers.as_ref().and_then(|a| a.network.clone()));
-    let trusted: Option<Vec<String>> = if args.none {
-        shared.is_none().then(Vec::new)
-    } else if args.proxy.is_empty() {
-        None
-    } else {
+    let trusted: Option<Vec<String>> = if !args.proxy.is_empty() {
         Some(valid_trusted_list(&args.proxy.join(",")).map_err(CtlError::Usage)?)
+    } else if args.none {
+        shared.is_none().then(Vec::new)
+    } else {
+        None
     };
     let path = ctx.dir.join("docker-compose.yml");
     // An init stopped before "files" has no Compose file yet: it writes one from the answers.
@@ -236,11 +301,23 @@ pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
     };
     if ctx.dry_run {
         ctx.ui.info("dry run: nothing is changed. Would write:");
+        let mut diffs = Vec::new();
         if let (Some(old), Some(new)) = (&old, &new) {
-            ctx.ui.raw(&diff("docker-compose.yml", old, new));
+            diffs.push(diff("docker-compose.yml", old, new));
         }
         if let Some((before, after)) = &new_env {
-            ctx.ui.raw(&diff(".env", before, after));
+            diffs.push(diff(".env", before, after));
+        }
+        for d in &diffs {
+            ctx.ui.raw(d);
+        }
+        if ctx.ui.mode == Mode::Json {
+            ctx.ui.json(&json!({
+                "dry_run": true,
+                "publish": list,
+                "trusted_proxies": trusted.as_ref().map(|t| t.join(",")),
+                "diffs": diffs,
+            }));
         }
         if unfinished {
             ctx.ui.info("and save the list for `fpostctl init`");
@@ -285,7 +362,18 @@ pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
             ));
         }
     }
+    let result = |started: bool| {
+        json!({
+            "publish": file.publish,
+            "always": "127.0.0.1:3000",
+            "trusted_proxies": trusted_after,
+            "started": started,
+        })
+    };
     if unfinished {
+        if ctx.ui.mode == Mode::Json {
+            ctx.ui.json(&result(false));
+        }
         ctx.ui.outro_ok(
             "Saved. Run `fpostctl init` and continue: it starts the app with these addresses",
         );
@@ -299,6 +387,10 @@ pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
     } else {
         format!("127.0.0.1:3000, {}", file.publish.join(", "))
     };
+    if ctx.ui.mode == Mode::Json {
+        let value = result(true);
+        ctx.ui.json(&value);
+    }
     let proxies = trusted_after
         .map(|t| format!("; TRUSTED_PROXIES={t}"))
         .unwrap_or_default();
@@ -318,6 +410,17 @@ pub fn print_proxy_config(ctx: &mut Ctx) -> Result<()> {
             _ => (f.publish.clone(), f.network.clone()),
         })
         .unwrap_or_default();
+    if file.as_ref().is_some_and(|f| f.proxy == Proxy::Caddy) {
+        let note = "this deployment runs the bundled Caddy, which reaches the app inside Docker: \
+                    there is no reverse proxy to configure. The settings below are for a \
+                    deployment without it";
+        if ctx.ui.mode == Mode::Json {
+            ctx.ui.json(&json!({ "proxy": "caddy", "note": note }));
+            return Ok(());
+        }
+        ctx.ui.warn(note);
+    }
+    let project = crate::templates::compose_project(&ctx.dir);
     let running = file
         .and_then(|f| f.state)
         .map(|s| format!("v{}", s.version.trim_start_matches('v')));
@@ -330,8 +433,18 @@ pub fn print_proxy_config(ctx: &mut Ctx) -> Result<()> {
     if offline {
         ctx.ui.info("(offline: using the copy built into fpostctl)");
     }
-    ctx.ui
-        .raw(proxy_requirements(&text, &publish, network.as_deref()).trim_end());
+    let config = proxy_requirements(&text, &publish, network.as_deref(), &project);
+    if ctx.ui.mode == Mode::Json {
+        ctx.ui.json(&json!({
+            "publish": publish,
+            "network": network,
+            "app_on_network": network.as_ref().map(|_| crate::templates::network_app(&project)),
+            "offline": offline,
+            "text": config.trim_end(),
+        }));
+    } else {
+        ctx.ui.raw(config.trim_end());
+    }
     Ok(())
 }
 
@@ -811,6 +924,64 @@ mod tests {
         let (res, _) = publish_with(&dir, &r, args(&[], &[], true));
         res.unwrap();
         assert_eq!(env_value(&dir, "TRUSTED_PROXIES").as_deref(), Some(""));
+        assert!(CtlFile::load(&dir).unwrap().unwrap().publish.is_empty());
+    }
+
+    #[test]
+    fn check_reads_trusted_proxies() {
+        let (_t, dir) = deployment(5);
+        no_proxy(&dir);
+        let file = CtlFile::load(&dir).unwrap().unwrap();
+        let env = |v: &str| crate::envfile::EnvFile::parse(&format!("TRUSTED_PROXIES={v}\n"));
+        let keys = |f: Vec<Finding>| -> Vec<(Level, String)> {
+            f.into_iter().map(|f| (f.level, f.message)).collect()
+        };
+        let bad = keys(trusted_findings(&env("proxy.lan"), &file));
+        assert!(
+            bad.iter()
+                .any(|(l, m)| *l == Level::Error && m.contains("does not start")),
+            "{bad:?}"
+        );
+        assert!(trusted_findings(&env("10.0.0.2"), &file).is_empty());
+        assert!(trusted_findings(&env(""), &file).is_empty());
+
+        let mut shared = file.clone();
+        shared.network = Some("proxy".into());
+        let w = keys(trusted_findings(&env(""), &shared));
+        assert!(w.iter().any(|(_, m)| m.contains("network proxy")), "{w:?}");
+        let mut published = file.clone();
+        published.publish = vec!["10.0.0.5:3000".into()];
+        let w = keys(trusted_findings(&env(""), &published));
+        assert!(w.iter().any(|(_, m)| m.contains("other servers")), "{w:?}");
+        let mut caddy = file;
+        caddy.proxy = Proxy::Caddy;
+        let w = keys(trusted_findings(&env("10.0.0.2"), &caddy));
+        assert!(w.iter().any(|(_, m)| m.contains("bundled Caddy")), "{w:?}");
+    }
+
+    #[test]
+    fn none_with_proxy_sets_the_proxy_container() {
+        let (_t, dir) = deployment(5);
+        no_proxy(&dir);
+        let mut file = CtlFile::load(&dir).unwrap().unwrap();
+        file.network = Some("proxy".into());
+        file.save(&dir).unwrap();
+        let r = FakeRunner::new();
+        healthy(&r);
+        let args = |a: &[&str], p: &[&str], none| PublishArgs {
+            addresses: a.iter().map(|s| s.to_string()).collect(),
+            none,
+            proxy: p.iter().map(|s| s.to_string()).collect(),
+            allow_public: false,
+        };
+        let (res, _) = publish_with(&dir, &r, args(&["10.0.0.5:3000"], &["10.0.0.2"], false));
+        res.unwrap();
+        let (res, _) = publish_with(&dir, &r, args(&[], &["172.20.0.5"], true));
+        res.unwrap();
+        assert_eq!(
+            env_value(&dir, "TRUSTED_PROXIES").as_deref(),
+            Some("172.20.0.5")
+        );
         assert!(CtlFile::load(&dir).unwrap().unwrap().publish.is_empty());
     }
 

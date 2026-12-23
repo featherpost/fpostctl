@@ -218,13 +218,41 @@ pub(super) fn ask_answers(
         )?;
         valid_trusted_list(&answer).map_err(CtlError::Usage)?
     };
-    // What the app will believe: this answer, or a TRUSTED_PROXIES the .env already has.
-    let trusted_now = if trusted_proxies.is_empty() {
-        default("TRUSTED_PROXIES", None).unwrap_or_default()
-    } else {
-        trusted_proxies.join(",")
-    };
-    let network = ask_network(r, ui, ask, prev, &project, proxy, &trusted_now)?;
+    let network = ask_network(r, ui, ask, prev, &project)?;
+    // On a shared network without Caddy every container there reaches the app: ask which one
+    // is the proxy when the publish question did not already.
+    let mut trusted_proxies = trusted_proxies;
+    if let (Proxy::None, Some(name), true) =
+        (proxy, network.name.as_deref(), trusted_proxies.is_empty())
+    {
+        let old = default(
+            "TRUSTED_PROXIES",
+            prev.map(|p| p.trusted_proxies.join(", "))
+                .filter(|t| !t.is_empty())
+                .as_deref(),
+        );
+        let answer = ask.text(
+            ui,
+            &format!(
+                "Your proxy container's address on {name}, for TRUSTED_PROXIES (IP or range, \
+                 such as 172.20.0.5; empty: any container there may set the client address)"
+            ),
+            old.as_deref(),
+            valid_trusted_or_empty,
+        )?;
+        if !answer.trim().is_empty() {
+            trusted_proxies = valid_trusted_list(&answer).map_err(CtlError::Usage)?;
+        }
+    }
+    if let Some(name) = network.name.as_deref() {
+        // What the app will believe: these answers, or a TRUSTED_PROXIES the .env already has.
+        let trusted_now = if trusted_proxies.is_empty() {
+            default("TRUSTED_PROXIES", None).unwrap_or_default()
+        } else {
+            trusted_proxies.join(",")
+        };
+        warn_shared(ui, name, proxy, &trusted_now);
+    }
     let data_default = default(
         "DATA_PATH",
         Some(prev.map_or(default_data.as_str(), |p| p.data_path.as_str())),
@@ -255,6 +283,14 @@ fn valid_trusted_answer(s: &str) -> std::result::Result<(), String> {
     valid_trusted_list(s).map(drop)
 }
 
+fn valid_trusted_or_empty(s: &str) -> std::result::Result<(), String> {
+    if s.trim().is_empty() {
+        Ok(())
+    } else {
+        valid_trusted_answer(s)
+    }
+}
+
 /// The Compose project name Docker gives the folder (its own network is `<project>_default`).
 fn compose_project(dir: &Path) -> String {
     std::path::absolute(dir)
@@ -267,8 +303,8 @@ fn compose_project(dir: &Path) -> String {
 }
 
 /// The Docker networks a deployment can join: `(name, driver)`, without Docker's own
-/// `bridge`, `host` and `none` and without this folder's own Compose network. Empty when
-/// Docker does not answer.
+/// `bridge`, `host` and `none`, without this folder's own Compose network and without the
+/// own network of another Featherpost deployment. Empty when Docker does not answer.
 pub(super) fn joinable_networks(r: &dyn Runner, project: &str) -> Vec<(String, String)> {
     let out = r.run(&cmd(
         "docker",
@@ -279,6 +315,7 @@ pub(super) fn joinable_networks(r: &dyn Runner, project: &str) -> Vec<(String, S
         _ => return Vec::new(),
     };
     let own = format!("{project}_default");
+    let others = featherpost_networks(r);
     let mut list: Vec<(String, String)> = out
         .stdout
         .lines()
@@ -290,10 +327,40 @@ pub(super) fn joinable_networks(r: &dyn Runner, project: &str) -> Vec<(String, S
             !matches!(n.as_str(), "bridge" | "host" | "none")
                 && d == "bridge"
                 && *n != own
+                && !others.contains(n)
                 && valid_network_name(n).is_ok()
         })
         .collect();
     list.sort();
+    list
+}
+
+/// The own (Compose default) networks of the Featherpost deployments Docker knows: a
+/// project with a container of the Featherpost image. Empty when Docker does not answer.
+fn featherpost_networks(r: &dyn Runner) -> Vec<String> {
+    let out = r.run(&cmd(
+        "docker",
+        &[
+            "container",
+            "ls",
+            "--all",
+            "--format",
+            "{{.Label \"com.docker.compose.project\"}}\t{{.Image}}",
+        ],
+    ));
+    let Ok(out) = out else { return Vec::new() };
+    if out.code != 0 {
+        return Vec::new();
+    }
+    let mut list: Vec<String> = out
+        .stdout
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(p, image)| !p.trim().is_empty() && image.contains("featherpost/featherpost"))
+        .map(|(p, _)| format!("{}_default", p.trim()))
+        .collect();
+    list.sort();
+    list.dedup();
     list
 }
 
@@ -312,8 +379,6 @@ fn ask_network(
     ask: &mut dyn Ask,
     prev: Option<&InitAnswers>,
     project: &str,
-    proxy: Proxy,
-    trusted: &str,
 ) -> Result<NetworkAnswer> {
     let existing = joinable_networks(r, project);
     let own = format!("Its own network (Compose makes {project}_default)");
@@ -332,7 +397,6 @@ fn ask_network(
         });
     }
     if let Some((name, _)) = existing.get(pick - 1) {
-        warn_shared(ui, name, proxy, trusted);
         return Ok(NetworkAnswer {
             name: Some(name.clone()),
             new: false,
@@ -369,7 +433,6 @@ fn ask_network(
             Some(ask.text(ui, "Subnet (CIDR)", old.as_deref(), valid_subnet_answer)?)
         }
     };
-    warn_shared(ui, &name, proxy, trusted);
     Ok(NetworkAnswer {
         name: Some(name),
         new: true,

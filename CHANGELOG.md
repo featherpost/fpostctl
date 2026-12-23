@@ -6,6 +6,12 @@ been removed, so the first one to download is 0.1.0-rc.2.
 
 ## [Unreleased]
 
+### Changed
+
+- Releases no longer wait for the Apple silicon build: they come out with the
+  two Linux files, and the Mac file and its `SHA256SUMS` line are added when
+  GitHub finds a macOS runner (re-run the failed jobs when it gave up).
+
 ## [0.1.0-rc.5] - 2026-12-23
 
 ### Added

@@ -1,6 +1,6 @@
 [package]
 name = "fpostctl"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 edition = "2024"
 rust-version = "1.100"
 description = "fpostctl: deploy and operate a Featherpost server with Docker Compose."

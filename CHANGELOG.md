@@ -2,9 +2,13 @@
 
 All notable changes to `fpostctl` are listed here. Releases are tagged
 `vX.Y.Z`. 0.1.0-rc.1 was built in the featherpost repository; its release has
-been removed, so the first one to download is 0.1.0-rc.2.
+been removed, so the first one to download is 0.1.0-rc.2. 0.1.0-rc.5 was
+tagged but never released (its Apple silicon build found no runner): its
+changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
+
+## [0.1.0-rc.6] - 2026-12-23
 
 ### Changed
 
@@ -127,8 +131,9 @@ First release candidate.
 - `--host` quotes arguments for a POSIX login shell on the server (sh, bash or
   zsh).
 
-[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.5...main
-[0.1.0-rc.5]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.5
+[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.6...main
+[0.1.0-rc.6]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.6
+[0.1.0-rc.5]: https://github.com/featherpost/fpostctl/tree/v0.1.0-rc.5
 [0.1.0-rc.4]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.4
 [0.1.0-rc.3]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.3
 [0.1.0-rc.2]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.2

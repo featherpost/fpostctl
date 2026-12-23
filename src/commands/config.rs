@@ -139,7 +139,13 @@ pub fn check(ctx: &mut Ctx) -> Result<()> {
 /// `config publish`: show the addresses the app is published on, or replace them, rewrite
 /// `docker-compose.yml` and start a new app container on them.
 pub fn publish(ctx: &mut Ctx, addresses: &[String], none: bool) -> Result<()> {
-    let mut file = state::require(&ctx.dir)?;
+    // Also on an init that stopped half way: a published address the machine does not have
+    // stops init at "start", and this is how to change it before continuing.
+    let mut file = match CtlFile::load(&ctx.dir)? {
+        Some(f) if f.state.is_none() && f.answers.is_some() => f,
+        _ => state::require(&ctx.dir)?,
+    };
+    let unfinished = file.state.is_none();
     if addresses.is_empty() && !none {
         if ctx.ui.mode == Mode::Json {
             ctx.ui
@@ -161,21 +167,45 @@ pub fn publish(ctx: &mut Ctx, addresses: &[String], none: bool) -> Result<()> {
     }
     let list = valid_publish_list(&addresses.join(",")).map_err(CtlError::Usage)?;
     let path = ctx.dir.join("docker-compose.yml");
-    let old = std::fs::read_to_string(&path)?;
-    let new = with_published(&old, &list)?;
+    // An init stopped before "files" has no Compose file yet: it writes one from the answers.
+    let old = match std::fs::read_to_string(&path) {
+        Err(e) if unfinished && e.kind() == std::io::ErrorKind::NotFound => None,
+        other => Some(other?),
+    };
+    let new = old
+        .as_deref()
+        .map(|o| with_published(o, &list))
+        .transpose()?;
     if ctx.dry_run {
         ctx.ui.info("dry run: nothing is changed. Would write:");
-        ctx.ui.raw(&diff("docker-compose.yml", &old, &new));
-        ctx.ui.info(&format!("and start a new {APP} container"));
+        if let (Some(old), Some(new)) = (&old, &new) {
+            ctx.ui.raw(&diff("docker-compose.yml", old, new));
+        }
+        if unfinished {
+            ctx.ui.info("and save the list for `fpostctl init`");
+        } else {
+            ctx.ui.info(&format!("and start a new {APP} container"));
+        }
         return Ok(());
     }
-    if new != old {
+    if let (Some(old), Some(new)) = (&old, &new)
+        && new != old
+    {
         let tmp = ctx.dir.join("docker-compose.yml.fpostctl-tmp");
-        std::fs::write(&tmp, &new)?;
+        std::fs::write(&tmp, new)?;
         std::fs::rename(&tmp, &path)?;
+    }
+    if let Some(a) = file.answers.as_mut() {
+        a.publish = list.clone();
     }
     file.publish = list;
     file.save(&ctx.dir)?;
+    if unfinished {
+        ctx.ui.outro_ok(
+            "Saved. Run `fpostctl init` and continue: it starts the app with these addresses",
+        );
+        return Ok(());
+    }
     let c = Compose::new(ctx.r, &ctx.dir);
     c.recreate(APP)?;
     c.wait_healthy(APP, ctx.ui)?;
@@ -534,5 +564,73 @@ mod tests {
             EMBEDDED_NO_PROXY
         );
         assert!(r.calls().is_empty());
+    }
+
+    /// The test deployment as an init that stopped at "start", with `publish` in its answers.
+    fn stopped_init(dir: &std::path::Path, publish: &[&str]) {
+        no_proxy(dir);
+        let mut file = CtlFile::load(dir).unwrap().unwrap();
+        file.state = None;
+        file.init_step = Some(5);
+        file.publish = publish.iter().map(|p| p.to_string()).collect();
+        file.answers = Some(crate::state::InitAnswers {
+            mode: DeployMode::Single,
+            public_host: "blog.example.com".into(),
+            admin_host: None,
+            pages_host: None,
+            proxy: Proxy::None,
+            acme_email: None,
+            data_path: "/srv/featherpost/data".into(),
+            publish: file.publish.clone(),
+        });
+        file.save(dir).unwrap();
+        let compose = with_published(EMBEDDED_NO_PROXY, &file.publish).unwrap();
+        std::fs::write(dir.join("docker-compose.yml"), compose).unwrap();
+    }
+
+    #[test]
+    fn publish_on_a_stopped_init_saves_for_init_and_starts_nothing() {
+        let (_t, dir) = deployment(5);
+        stopped_init(&dir, &["192.168.0.163:3000"]);
+        let r = FakeRunner::new();
+        let (res, cap) = publish_run(&dir, &r, &[], true);
+        res.unwrap();
+        let compose = std::fs::read_to_string(dir.join("docker-compose.yml")).unwrap();
+        assert_eq!(compose, EMBEDDED_NO_PROXY);
+        let file = CtlFile::load(&dir).unwrap().unwrap();
+        assert!(file.publish.is_empty());
+        assert!(file.answers.unwrap().publish.is_empty());
+        assert!(file.state.is_none() && file.init_step == Some(5));
+        assert!(
+            cap.out().contains("Run `fpostctl init` and continue"),
+            "{}",
+            cap.out()
+        );
+        assert!(r.calls().is_empty());
+    }
+
+    #[test]
+    fn publish_on_an_init_stopped_before_the_files_keeps_the_answers_only() {
+        let (_t, dir) = deployment(5);
+        stopped_init(&dir, &[]);
+        std::fs::remove_file(dir.join("docker-compose.yml")).unwrap();
+        let r = FakeRunner::new();
+        let (res, _) = publish_run(&dir, &r, &["10.0.0.5:3000"], false);
+        res.unwrap();
+        assert!(!dir.join("docker-compose.yml").exists());
+        let file = CtlFile::load(&dir).unwrap().unwrap();
+        assert_eq!(file.answers.unwrap().publish, ["10.0.0.5:3000"]);
+        assert!(r.calls().is_empty());
+    }
+
+    #[test]
+    fn publish_without_any_init_points_to_init() {
+        let t = tempfile::tempdir().unwrap();
+        let r = FakeRunner::new();
+        let (res, _) = publish_run(t.path(), &r, &["10.0.0.5:3000"], false);
+        assert!(
+            matches!(res, Err(CtlError::Usage(ref m)) if m.contains("run fpostctl init")),
+            "{res:?}"
+        );
     }
 }

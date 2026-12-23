@@ -105,13 +105,13 @@ fn run_takes_trailing_args() {
 #[test]
 fn global_flags_and_defaults() {
     let cli = parse(&["status"]);
-    assert_eq!(cli.dir, PathBuf::from("/srv/featherpost"));
+    assert_eq!(cli.dir, None);
     assert_eq!(cli.host, None);
     assert!(!cli.dry_run && !cli.json && !cli.yes);
     let cli = parse(&[
         "--dir", "/x", "--host", "me@h", "--json", "--yes", "restart",
     ]);
-    assert_eq!(cli.dir, PathBuf::from("/x"));
+    assert_eq!(cli.dir, Some(PathBuf::from("/x")));
     assert_eq!(cli.host.as_deref(), Some("me@h"));
     assert!(cli.json && cli.yes);
     assert!(matches!(cli.command, Some(Command::Restart)));
@@ -196,4 +196,20 @@ fn init_without_a_terminal_is_usage_and_writes_nothing() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("init needs a terminal"));
     assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn the_folder_comes_from_fpostctl_dir_without_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
+        .env("FPOSTCTL_DIR", tmp.path())
+        .arg("status")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("no deployment in {}", tmp.path().display())),
+        "{err}"
+    );
 }

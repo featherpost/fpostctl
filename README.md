@@ -50,8 +50,47 @@ the data folder. It writes `.env`, the Compose file and the proxy configuration
 into the deployment folder, starts the server and waits until it is healthy. It then
 prints the one-time link to create the first administrator. It needs a
 terminal in this version, so it cannot run from a script or a pipe. If it
-stops half way, run it again: it resumes. The default folder is
-`/srv/featherpost`; use `--dir` for another one.
+stops half way, run it again: it resumes.
+
+The deployment folder holds `.env`, the Compose file, `fpostctl.toml`,
+`snapshots/` and, unless you answer otherwise, `data/`. Every command works on
+the first of these:
+
+1. `--dir <PATH>`;
+2. the `FPOSTCTL_DIR` environment variable (set it once in your shell's
+   profile instead of passing `--dir` every time);
+3. `/srv/featherpost`, when it exists or when you run as root;
+4. `~/featherpost` otherwise.
+
+When it is not `--dir`, the command prints the folder it picked. `sudo
+fpostctl` runs as root, with root's home: it finds a deployment in
+`/srv/featherpost`, not one in your `~/featherpost`.
+
+### Without root
+
+fpostctl does not need root. It needs a user that can use Docker and write
+to the deployment folder:
+
+```bash
+sudo usermod -aG docker $USER          # then log out and in again
+sudo mkdir /srv/featherpost && sudo chown $USER: /srv/featherpost   # or use ~/featherpost
+```
+
+The data folder belongs to the app's user inside the container (uid 65532):
+fpostctl creates it, snapshots and restores it through a short-lived
+container, so that needs no `sudo` either. Being in the `docker` group is
+close to being root on that machine (a container can mount any folder): add
+only users you trust. Rootless Docker is not tested.
+
+### On a Mac
+
+Docker Desktop and Colima run Docker in a VM that sees only the Mac folders it
+shares; Colima shares only your home folder by default. Keep the deployment
+folder in a shared one (the default `~/featherpost` is): elsewhere, such as
+`/tmp` with Colima, the containers write into the VM, and a snapshot stops with
+an error that says so. Colima also
+cannot publish the app on the Mac's own network addresses (`config publish`);
+`127.0.0.1:3000` works.
 
 Already have Nginx, Traefik or a tunnel in front? Answer "None" to the proxy
 question, and use `fpostctl init --print-proxy-config` to print the proxy
@@ -84,7 +123,7 @@ Options that every command takes:
 
 | Option | What it does |
 |--------|--------------|
-| `--dir <PATH>` | The deployment folder (default `/srv/featherpost`). |
+| `--dir <PATH>` | The deployment folder (default: `$FPOSTCTL_DIR`, else `/srv/featherpost` when it exists or for root, else `~/featherpost`). |
 | `--host <SSH>` | Run the command on another machine over SSH. |
 | `--dry-run` | Show what would change and change nothing. |
 | `--json` | Print machine-readable output. |

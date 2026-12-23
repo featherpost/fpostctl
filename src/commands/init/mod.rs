@@ -112,7 +112,7 @@ pub(crate) fn flow(
         (Some(a), 1..) => a.clone(),
         _ => ask_answers(ctx, ask, prev.as_ref())?,
     };
-    std::fs::create_dir_all(&ctx.dir)?;
+    create_deployment_dir(&ctx.dir)?;
     let mut file = CtlFile {
         proxy: answers.proxy,
         mode: answers.mode,
@@ -175,6 +175,19 @@ pub(crate) fn flow(
         ctx.dir.display()
     ));
     Ok(())
+}
+
+/// The deployment folder, or an error that names it and how to pick another.
+fn create_deployment_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).map_err(|e| {
+        CtlError::Failed(format!(
+            "cannot create the deployment folder {}: {e}. Create it and give it to this user \
+             (sudo mkdir -p {0} && sudo chown $USER: {0}), or use another folder with --dir \
+             or {}",
+            dir.display(),
+            crate::dir::DIR_ENV
+        ))
+    })
 }
 
 fn progress(file: &mut CtlFile, dir: &Path, step: u8) -> Result<()> {

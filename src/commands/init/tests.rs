@@ -695,3 +695,21 @@ fn init_without_caddy_publishes_the_app_on_more_addresses() {
     let file = CtlFile::load(&dir).unwrap().unwrap();
     assert_eq!(file.publish, ["10.0.0.5:3000", "10.8.0.5:3000"]);
 }
+
+#[test]
+fn a_folder_that_cannot_be_created_is_named_with_the_way_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let blocker = tmp.path().join("file");
+    std::fs::write(&blocker, "").unwrap();
+    let err = create_deployment_dir(&blocker.join("deploy"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with(&format!(
+            "cannot create the deployment folder {}: ",
+            blocker.join("deploy").display()
+        )),
+        "{err}"
+    );
+    assert!(err.contains("--dir or FPOSTCTL_DIR"), "{err}");
+}

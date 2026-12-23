@@ -11,14 +11,10 @@ use crate::types::Channel;
 #[command(name = "fpostctl", version = VERSION)]
 #[command(about = "Deploy and operate a Featherpost server with Docker Compose")]
 pub struct Cli {
-    /// The deployment folder.
-    #[arg(
-        long,
-        global = true,
-        value_name = "PATH",
-        default_value = "/srv/featherpost"
-    )]
-    pub dir: PathBuf,
+    /// The deployment folder. Default: $FPOSTCTL_DIR, else /srv/featherpost when it exists
+    /// or for root, else ~/featherpost.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub dir: Option<PathBuf>,
     /// Run the command on another machine over SSH.
     #[arg(long, global = true, value_name = "SSH")]
     pub host: Option<String>,

@@ -3,11 +3,8 @@
 # version in Cargo.toml and the Rust checks pass on the tagged
 # commit. No manual run: a branch has no version to tag a release with.
 #
-# The release waits for the two Linux builds only. The Apple silicon build
-# runs beside them and is attached when it is done: GitHub's macOS arm64
-# runners are often short, and a missing Mac file must not hold the release.
-# When that job is cancelled, re-run the failed jobs of this run: the Mac
-# file and its SHA256SUMS line are added to the existing release.
+# Only Linux is built (x86_64 and aarch64, static): on a Mac, build from a
+# checkout (`cargo install --locked --path .`).
 name: Release fpostctl
 
 on:
@@ -73,35 +70,6 @@ jobs:
           path: dist/fpostctl-${{ matrix.target }}.tar.gz
           retention-days: 1
 
-  build-macos:
-    name: build aarch64-apple-darwin
-    needs: [version, checks]
-    runs-on: macos-latest
-    timeout-minutes: 30
-    env:
-      TARGET: aarch64-apple-darwin
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: "1.100"
-          targets: aarch64-apple-darwin
-      - name: Build
-        run: cargo build --release --locked --target "$TARGET"
-      - name: Pack
-        run: |
-          mkdir -p dist
-          tar -C "target/$TARGET/release" -czf "dist/fpostctl-$TARGET.tar.gz" fpostctl
-      - name: Smoke test
-        run: |
-          tar -xzf "dist/fpostctl-$TARGET.tar.gz" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/fpostctl" --version
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: fpostctl-aarch64-apple-darwin
-          path: dist/fpostctl-aarch64-apple-darwin.tar.gz
-          retention-days: 7
-
   release:
     name: GitHub release
     needs: build
@@ -113,7 +81,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
-          pattern: fpostctl-*-linux-musl
+          pattern: fpostctl-*
           merge-multiple: true
       - name: Checksums
         working-directory: dist
@@ -135,27 +103,3 @@ jobs:
           case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
           gh release create "$GITHUB_REF_NAME" dist/fpostctl-*.tar.gz dist/SHA256SUMS \
             --title "fpostctl ${GITHUB_REF_NAME#v}" --notes-file notes.md $prerelease
-
-  # The Mac file joins the release once both exist, with its line in SHA256SUMS.
-  attach-macos:
-    name: attach aarch64-apple-darwin
-    needs: [build-macos, release]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: fpostctl-aarch64-apple-darwin
-          path: dist
-      - name: Attach with its checksum
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        working-directory: dist
-        run: |
-          gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS
-          grep -v ' fpostctl-aarch64-apple-darwin.tar.gz$' SHA256SUMS > sums || true
-          sha256sum fpostctl-aarch64-apple-darwin.tar.gz >> sums
-          mv sums SHA256SUMS && cat SHA256SUMS
-          gh release upload "$GITHUB_REF_NAME" fpostctl-aarch64-apple-darwin.tar.gz SHA256SUMS --clobber

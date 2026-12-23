@@ -18,16 +18,16 @@ Download the file for your machine from the
 |---------|------|
 | Linux, Intel or AMD | `fpostctl-x86_64-unknown-linux-musl.tar.gz` |
 | Linux, ARM | `fpostctl-aarch64-unknown-linux-musl.tar.gz` |
-| Mac, Apple silicon | `fpostctl-aarch64-apple-darwin.tar.gz` (may follow the Linux files by a while) |
 
 ```bash
-sha256sum --check --ignore-missing SHA256SUMS   # on a Mac: shasum -a 256 --check --ignore-missing SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
 tar -xzf fpostctl-x86_64-unknown-linux-musl.tar.gz
 sudo install fpostctl /usr/local/bin/
 fpostctl --version
 ```
 
-Or build it from a checkout of the repository:
+Or build it from a checkout of the repository (the way to get it on a Mac:
+there is no Mac download):
 
 ```bash
 cargo install --locked --path .
@@ -155,7 +155,8 @@ the public address too, and a public address only with `--allow-public` (the
 app answers there in plain HTTP).
 
 The proxy's address goes into `TRUSTED_PROXIES` in `.env` (Featherpost
-0.4.0-rc.7 or later reads it; `--none` empties it). Only that peer may then
+0.4.0-rc.7 or later reads it; `--none` empties it, except on a shared Docker
+network). Only that peer may then
 set the client address with `X-Forwarded-For`, which the sign-in IP lock uses.
 Without it the app believes any private address, so every other host on that
 network (other customers on a provider's private network, other VPN peers)
@@ -281,11 +282,7 @@ builds the binaries and the GitHub release:
    check passes, then builds each target on a machine of its own kind, runs
    `fpostctl --version` from each archive, and publishes the archives,
    `SHA256SUMS` and the changelog section. A tag with a dash, such as
-   `v0.2.0-rc.1`, makes a pre-release. The release waits for the Linux
-   builds only; the Apple silicon file and its `SHA256SUMS` line are added
-   when that build is done. GitHub's macOS runners are often short: when the
-   Mac job is cancelled, re-run the run's failed jobs
-   (`gh run rerun <run> --failed`) to add the file later.
+   `v0.2.0-rc.1`, makes a pre-release. Only the two Linux targets are built.
 
 0.1.0-rc.1 was built in the featherpost repository; its release has been
 removed. Every release since 0.1.0-rc.2 is on this repository's releases page.

@@ -120,7 +120,8 @@ pub enum ConfigCmd {
         /// any, show the list.
         #[arg(value_name = "IP:PORT")]
         addresses: Vec<String>,
-        /// Publish on 127.0.0.1:3000 only (and drop TRUSTED_PROXIES from .env).
+        /// Publish on 127.0.0.1:3000 only, and drop TRUSTED_PROXIES from .env unless the app
+        /// is on a shared Docker network (every container there still reaches it).
         #[arg(long, conflicts_with_all = ["addresses", "proxy", "allow_public"])]
         none: bool,
         /// The reverse proxy's address or range as this server sees it (10.0.0.2); written to

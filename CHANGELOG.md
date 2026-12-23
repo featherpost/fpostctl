@@ -8,6 +8,8 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+## [0.1.0-rc.7] - 2026-12-23
+
 ### Added
 
 - `init` asks which Docker network the containers use: their own, an existing
@@ -159,7 +161,8 @@ First release candidate.
 - `--host` quotes arguments for a POSIX login shell on the server (sh, bash or
   zsh).
 
-[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.6...main
+[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.7...main
+[0.1.0-rc.7]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.7
 [0.1.0-rc.6]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.6
 [0.1.0-rc.5]: https://github.com/featherpost/fpostctl/tree/v0.1.0-rc.5
 [0.1.0-rc.4]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.4

@@ -136,37 +136,72 @@ an update.
 
 Without the bundled Caddy the app is published on `127.0.0.1:3000`. When your
 proxy runs on another server, `init` asks for more addresses (`IP:PORT`, such
-as the private address `10.0.0.5:3000`), and `fpostctl config publish` changes
-them later:
+as the private address `10.0.0.5:3000`) and for the proxy's own address, and
+`fpostctl config publish` changes them later:
 
 ```bash
-fpostctl config publish 10.0.0.5:3000 10.8.0.5:3000   # replace the list
-fpostctl config publish                               # show it
-fpostctl config publish --none                        # 127.0.0.1:3000 only
+fpostctl config publish 10.0.0.5:3000 --proxy 10.0.0.2   # replace the list, name the proxy
+fpostctl config publish --proxy 10.0.0.3                 # another proxy, same addresses
+fpostctl config publish                                  # show both
+fpostctl config publish --none                           # 127.0.0.1:3000 only
 ```
 
 fpostctl keeps the list in `fpostctl.toml` and writes it into
 `docker-compose.yml` (lines ending in `# fpostctl publish`), also after each
 `update`. `127.0.0.1:3000` always stays: `status` and `update` check the app
-there. Every address must be a single one: `0.0.0.0` would publish the app on
-the public address too.
+there. Every address must be a single private one (`10.x`, `172.16-31.x`,
+`192.168.x`, `100.64-127.x`, `fd00::/8`): `0.0.0.0` would publish the app on
+the public address too, and a public address only with `--allow-public` (the
+app answers there in plain HTTP).
 
-Then:
+The proxy's address goes into `TRUSTED_PROXIES` in `.env` (Featherpost
+0.4.0-rc.7 or later reads it; `--none` empties it). Only that peer may then
+set the client address with `X-Forwarded-For`, which the sign-in IP lock uses.
+Without it the app believes any private address, so every other host on that
+network (other customers on a provider's private network, other VPN peers)
+could reach the port and pick a new client address for each sign-in attempt.
+Use the address the app sees: the proxy's address on the private network, or
+its Tailscale address (`100.x`). Then:
 
-- Allow only the proxy to reach that port. Docker writes its own iptables
-  rules, so ufw does not filter ports it publishes: use the provider's firewall
-  or the `DOCKER-USER` chain, for example
-  `iptables -I DOCKER-USER -p tcp -d 10.0.0.5 --dport 3000 ! -s 10.0.0.2 -j DROP`.
-  The app trusts the last `X-Forwarded-For` entry for its sign-in IP lock, so
-  anyone else who reaches the port could get round it.
-- The app reads `X-Forwarded-For` only from a private address (`10.0.0.0/8`,
-  `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`). A proxy that comes from
-  another address, such as Tailscale's `100.64.0.0/10`, is not trusted, and
-  every reader then shares the proxy's sign-in lock.
-- Traffic between the proxy and the app is plain HTTP: keep it on a private
-  network, or join the servers with WireGuard on private addresses.
-- `fpostctl init --print-proxy-config` prints what the proxy must do; use
-  `http://10.0.0.5:3000` where it says `127.0.0.1:3000`.
+- **Allow only the proxy to reach that port.** Docker writes its own iptables
+  rules, so ufw does not filter ports it publishes. Use the provider's
+  firewall, or the `DOCKER-USER` chain matched on the original destination
+  (Docker has rewritten `-d` to the container's address by then):
+
+  ```bash
+  iptables -I DOCKER-USER -p tcp -m conntrack --ctorigdst 10.0.0.5 \
+    --ctorigdstport 3000 ! -s 10.0.0.2 -j DROP
+  ```
+
+  Rules added by hand are lost at reboot: save them with your distribution's
+  tool (`iptables-persistent`, for example). Without a firewall, anyone who
+  reaches the port also reaches the admin (the app picks the site by the
+  `Host` header), past any rule of your proxy.
+- **Encrypt the hop** unless the private network is yours alone. Between the
+  proxy and the app, sign-in passwords, session cookies, set-up and invite
+  links and uploads travel in plain HTTP. Join the servers with WireGuard (or
+  Tailscale) and publish on that interface's address.
+- `fpostctl init --print-proxy-config` prints what the proxy must do, with the
+  first published address in its Caddy and Nginx examples.
+
+## A shared Docker network
+
+`init` also asks which Docker network the containers use: their own (the
+default), an existing bridge network, or a new one it creates (with a subnet
+if you give one). fpostctl writes the choice into `docker-compose.yml`
+(`fpostctl-shared`, lines marked `# fpostctl network`), also after each
+`update`; it never removes the network.
+
+- With the bundled Caddy, only Caddy joins the network, so it can reach other
+  containers there; the app stays on its own.
+- Without, the app joins it, and a proxy container on that network reaches it
+  as `featherpost:3000`. Every container on that network can then reach the app
+  directly, past your proxy, and the app believes the client address it sends:
+  put only your proxy and containers you trust on it.
+
+Only `bridge` networks are offered: on `macvlan` or `ipvlan` the app would get
+an address of its own on the physical network, and `overlay` reaches other
+hosts.
 
 ## Update and rollback
 

@@ -24,10 +24,16 @@
 # a line per address under `ports`, such as "10.0.0.5:3000:3000" (always with the
 # IP: without it Docker publishes on the public address too), and keep the
 # 127.0.0.1 line. With fpostctl, run `fpostctl config publish 10.0.0.5:3000`
-# instead: it writes the lines here, also after each update. Then allow only the
-# proxy to reach that port (ufw does not filter ports Docker publishes: use the
-# provider's firewall or the DOCKER-USER chain), and keep the traffic on a private
-# network: X-Forwarded-For is read only from private addresses.
+# instead: it writes the lines here, also after each update. Then:
+#   - set TRUSTED_PROXIES in .env to the proxy's address (10.0.0.2): by default any
+#     private address may set X-Forwarded-For, so would every host on that network;
+#   - allow only the proxy to reach that port. ufw does not filter ports Docker
+#     publishes: use the provider's firewall, or the DOCKER-USER chain matching the
+#     original address (Docker rewrites it before that chain):
+#       iptables -I DOCKER-USER -p tcp -m conntrack --ctorigdst 10.0.0.5 \
+#         --ctorigdstport 3000 ! -s 10.0.0.2 -j DROP
+#   - encrypt the hop (WireGuard, for example) unless the network is yours alone:
+#     sign-in passwords and session cookies cross it in plain HTTP.
 
 services:
   featherpost:

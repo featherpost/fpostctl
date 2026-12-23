@@ -8,6 +8,34 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+### Added
+
+- `init` asks which Docker network the containers use: their own, an existing
+  bridge network, or a new one it creates (optionally with a subnet). The
+  choice is kept in `fpostctl.toml` and written into `docker-compose.yml` by
+  `init` and `update`. With the bundled Caddy only Caddy joins it; without, the
+  app does, for a proxy container that reaches it as `featherpost:3000`.
+- `TRUSTED_PROXIES`: with published addresses, `init` asks for the proxy's
+  address and writes it to `.env`; `config publish --proxy <IP>` sets it later
+  and `--none` empties it. Featherpost 0.4.0-rc.7 or later then believes
+  `X-Forwarded-For` from that peer only, not from every private address.
+- The proxy examples (`init`, `init --print-proxy-config`) use the address the
+  proxy reaches: `featherpost:3000` on a shared network, else the first
+  published address. They also set HSTS, redirect HTTP to HTTPS (Nginx) and
+  list the HTML pages host.
+
+### Changed
+
+- `config publish` and `init` take private addresses only (10/8, 172.16/12,
+  192.168/16, 100.64/10, fc00::/7); a public one needs `--allow-public`.
+
+### Fixed
+
+- README: the `DOCKER-USER` example matched `-d`, which Docker has already
+  rewritten in that chain, so it blocked nothing; it now matches the original
+  destination (`--ctorigdst`). It also says to encrypt the hop between the
+  proxy and the app unless the private network is yours alone.
+
 ## [0.1.0-rc.6] - 2026-12-23
 
 ### Changed

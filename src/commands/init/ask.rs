@@ -5,8 +5,9 @@ use std::path::Path;
 use crate::commands::Ctx;
 use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
+use crate::runner::{Runner, cmd};
 use crate::state::InitAnswers;
-use crate::templates::valid_publish_list;
+use crate::templates::{valid_network_name, valid_publish_list, valid_subnet, valid_trusted_list};
 use crate::types::{DeployMode, Proxy};
 use crate::ui::Ui;
 
@@ -122,6 +123,8 @@ pub(super) fn ask_answers(
     };
     let default_data = std::path::absolute(&ctx.dir)?.join("data");
     let default_data = default_data.display().to_string();
+    let project = compose_project(&ctx.dir);
+    let r = ctx.r;
     let ui = &mut *ctx.ui;
     let mode = match ask.choose(
         ui,
@@ -197,6 +200,25 @@ pub(super) fn ask_answers(
         Proxy::Caddy => Vec::new(),
         Proxy::None => ask_publish(ui, ask, prev.map_or(&[][..], |p| p.publish.as_slice()))?,
     };
+    let trusted_proxies = if publish.is_empty() {
+        Vec::new()
+    } else {
+        let old = default(
+            "TRUSTED_PROXIES",
+            prev.map(|p| p.trusted_proxies.join(", "))
+                .filter(|t| !t.is_empty())
+                .as_deref(),
+        );
+        let answer = ask.text(
+            ui,
+            "Your reverse proxy's address as this server sees it, for TRUSTED_PROXIES (IP or \
+             range, such as 10.0.0.2): only it may set the client address",
+            old.as_deref(),
+            valid_trusted_answer,
+        )?;
+        valid_trusted_list(&answer).map_err(CtlError::Usage)?
+    };
+    let network = ask_network(r, ui, ask, prev, &project, proxy)?;
     let data_default = default(
         "DATA_PATH",
         Some(prev.map_or(default_data.as_str(), |p| p.data_path.as_str())),
@@ -216,7 +238,157 @@ pub(super) fn ask_answers(
         acme_email,
         data_path,
         publish,
+        network: network.name,
+        network_new: network.new,
+        network_subnet: network.subnet,
+        trusted_proxies,
     })
+}
+
+fn valid_trusted_answer(s: &str) -> std::result::Result<(), String> {
+    valid_trusted_list(s).map(drop)
+}
+
+/// The Compose project name Docker gives the folder (its own network is `<project>_default`).
+fn compose_project(dir: &Path) -> String {
+    std::path::absolute(dir)
+        .ok()
+        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect()
+}
+
+/// The Docker networks a deployment can join: `(name, driver)`, without Docker's own
+/// `bridge`, `host` and `none` and without this folder's own Compose network. Empty when
+/// Docker does not answer.
+pub(super) fn joinable_networks(r: &dyn Runner, project: &str) -> Vec<(String, String)> {
+    let out = r.run(&cmd(
+        "docker",
+        &["network", "ls", "--format", "{{.Name}}\t{{.Driver}}"],
+    ));
+    let out = match out {
+        Ok(o) if o.code == 0 => o,
+        _ => return Vec::new(),
+    };
+    let own = format!("{project}_default");
+    let mut list: Vec<(String, String)> = out
+        .stdout
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(n, d)| (n.trim().to_string(), d.trim().to_string()))
+        // Only bridge networks: on macvlan or ipvlan the app would get an address of its own on
+        // the physical network, and overlay reaches containers on other hosts.
+        .filter(|(n, d)| {
+            !matches!(n.as_str(), "bridge" | "host" | "none")
+                && d == "bridge"
+                && *n != own
+                && valid_network_name(n).is_ok()
+        })
+        .collect();
+    list.sort();
+    list
+}
+
+/// The network answer.
+struct NetworkAnswer {
+    name: Option<String>,
+    new: bool,
+    subnet: Option<String>,
+}
+
+/// Which Docker network the containers run on: their own (Compose makes it), one already
+/// there, or a new one `init` makes.
+fn ask_network(
+    r: &dyn Runner,
+    ui: &mut Ui,
+    ask: &mut dyn Ask,
+    prev: Option<&InitAnswers>,
+    project: &str,
+    proxy: Proxy,
+) -> Result<NetworkAnswer> {
+    let existing = joinable_networks(r, project);
+    let own = format!("Its own network (Compose makes {project}_default)");
+    let mut labels: Vec<String> = vec![own];
+    labels.extend(existing.iter().map(|(n, d)| {
+        format!("Join {n} ({d}): containers on it reach the app as featherpost:3000")
+    }));
+    labels.push("Create a new network".into());
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let pick = ask.choose(ui, "Docker network for the containers", &refs)?;
+    if pick == 0 {
+        return Ok(NetworkAnswer {
+            name: None,
+            new: false,
+            subnet: None,
+        });
+    }
+    if let Some((name, _)) = existing.get(pick - 1) {
+        warn_shared(ui, name, proxy);
+        return Ok(NetworkAnswer {
+            name: Some(name.clone()),
+            new: false,
+            subnet: None,
+        });
+    }
+    let old = prev
+        .filter(|p| p.network_new)
+        .and_then(|p| p.network.clone())
+        .unwrap_or_else(|| "featherpost".into());
+    let name = loop {
+        let n = ask.text(
+            ui,
+            "Name of the new network",
+            Some(&old),
+            valid_network_name,
+        )?;
+        if existing.iter().any(|(e, _)| *e == n) {
+            ui.warn(&format!(
+                "{n} already exists: pick it from the list to join it, or choose another name"
+            ));
+        } else {
+            break n;
+        }
+    };
+    let subnet = match ask.choose(
+        ui,
+        "Subnet of the new network",
+        &["Docker picks one", "Set a subnet (such as 172.30.0.0/24)"],
+    )? {
+        0 => None,
+        _ => {
+            let old = prev.and_then(|p| p.network_subnet.clone());
+            Some(ask.text(ui, "Subnet (CIDR)", old.as_deref(), valid_subnet_answer)?)
+        }
+    };
+    warn_shared(ui, &name, proxy);
+    Ok(NetworkAnswer {
+        name: Some(name),
+        new: true,
+        subnet,
+    })
+}
+
+/// What sharing a network means for the app.
+fn warn_shared(ui: &mut Ui, name: &str, proxy: Proxy) {
+    match proxy {
+        Proxy::Caddy => ui.info(&format!(
+            "Only Caddy joins {name}; the app stays on its own network"
+        )),
+        Proxy::None => ui.warn(&format!(
+            "every container on {name} reaches the app directly (featherpost:3000), past your \
+             proxy's rules, and the app believes the client address it sends (it comes from a \
+             private address): put only your proxy and containers you trust on {name}"
+        )),
+    }
+}
+
+fn valid_subnet_answer(s: &str) -> std::result::Result<(), String> {
+    if s.is_empty() {
+        return Err("enter a subnet like 172.30.0.0/24".into());
+    }
+    valid_subnet(s)
 }
 
 /// Without Caddy the app is published on `127.0.0.1:3000`; a proxy on another server needs

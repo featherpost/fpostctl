@@ -41,8 +41,10 @@ const CUSTOM_CADDY: &str = "# Your own Caddy config. fpostctl never overwrites t
 # Every *.caddy file in this folder is imported inside each site block of the\n\
 # Caddyfile (for example a header, a log or an IP allow-list).\n";
 
-/// Sample Caddy config for the proxy requirements.
-pub const SAMPLE_CADDY: &str = "blog.example.com, admin.example.com {\n\
+/// Sample Caddy config for the proxy requirements. Caddy redirects HTTP to HTTPS itself.
+pub const SAMPLE_CADDY: &str = "# single: the one host name; split: blog, admin and HTML pages hosts.\n\
+blog.example.com, admin.example.com, pages.example.com {\n\
+\theader Strict-Transport-Security \"max-age=31536000\"\n\
 \trequest_body {\n\
 \t\tmax_size 110MB\n\
 \t}\n\
@@ -50,9 +52,16 @@ pub const SAMPLE_CADDY: &str = "blog.example.com, admin.example.com {\n\
 }\n";
 
 /// Sample Nginx config for the proxy requirements.
-pub const SAMPLE_NGINX: &str = "server {\n\
-\tserver_name blog.example.com admin.example.com;\n\
+pub const SAMPLE_NGINX: &str = "# single: the one host name; split: blog, admin and HTML pages hosts.\n\
+server {\n\
+\tlisten 80;\n\
+\tserver_name blog.example.com admin.example.com pages.example.com;\n\
+\treturn 301 https://$host$request_uri;\n\
+}\n\
+server {\n\
+\tserver_name blog.example.com admin.example.com pages.example.com;\n\
 \t# listen 443 ssl; ssl_certificate ...; (your TLS setup)\n\
+\tadd_header Strict-Transport-Security \"max-age=31536000\" always;\n\
 \tclient_max_body_size 110m;\n\
 \tproxy_request_buffering off;\n\
 \tproxy_read_timeout 300s;\n\
@@ -69,9 +78,26 @@ const PUBLISH_MARK: &str = "# fpostctl publish";
 /// The app's own entry in the no-proxy Compose file; the published addresses follow it.
 const LOOPBACK_PORT: &str = "- \"127.0.0.1:3000:3000\"";
 
+/// Whether an address is one a proxy on a private network reaches: loopback, RFC 1918,
+/// shared (100.64.0.0/10, Tailscale and carrier NAT) or IPv6 unique local (fc00::/7).
+pub fn is_private_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback() || v4.is_private() || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
 /// `IP:PORT` for `publish`, normalised: IPv6 in brackets, never every address (`0.0.0.0`,
-/// `::`), never `127.0.0.1:3000`, which is always there.
+/// `::`), never `127.0.0.1:3000`, which is always there, and a private address only.
 pub fn valid_publish(s: &str) -> std::result::Result<String, String> {
+    valid_publish_with(s, false)
+}
+
+/// [`valid_publish`], which takes a public address too when `allow_public`.
+pub fn valid_publish_with(s: &str, allow_public: bool) -> std::result::Result<String, String> {
     const HOW: &str = "write IP:PORT, such as 10.0.0.5:3000";
     let s = s.trim();
     let (ip, port) = if let Some(rest) = s.strip_prefix('[') {
@@ -100,6 +126,14 @@ pub fn valid_publish(s: &str) -> std::result::Result<String, String> {
     if addr.is_loopback() && port == 3000 {
         return Err("127.0.0.1:3000 is always published".into());
     }
+    if !allow_public && !is_private_address(addr) {
+        return Err(format!(
+            "{ip} is not a private address: the app would answer in plain HTTP to everyone who \
+             reaches it. Give the private address your proxy reaches (10.x, 172.16-31.x, \
+             192.168.x, 100.64-127.x, fd00::/8), or pass --allow-public to `fpostctl config \
+             publish` if a firewall keeps that address closed"
+        ));
+    }
     Ok(match addr {
         IpAddr::V4(_) => format!("{addr}:{port}"),
         IpAddr::V6(_) => format!("[{addr}]:{port}"),
@@ -108,9 +142,18 @@ pub fn valid_publish(s: &str) -> std::result::Result<String, String> {
 
 /// A list of `IP:PORT`, separated by commas or spaces; empty for none. Duplicates go.
 pub fn valid_publish_list(s: &str) -> std::result::Result<Vec<String>, String> {
+    valid_publish_list_with(s, false)
+}
+
+/// [`valid_publish_list`], which takes public addresses too when `allow_public`.
+pub fn valid_publish_list_with(
+    s: &str,
+    allow_public: bool,
+) -> std::result::Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for item in s.split([',', ' ']).filter(|i| !i.trim().is_empty()) {
-        let p = valid_publish(item).map_err(|e| format!("{}: {e}", item.trim()))?;
+        let p =
+            valid_publish_with(item, allow_public).map_err(|e| format!("{}: {e}", item.trim()))?;
         if !out.contains(&p) {
             out.push(p);
         }
@@ -146,14 +189,134 @@ pub fn with_published(compose: &str, publish: &[String]) -> Result<String> {
     Ok(out)
 }
 
+/// The line that starts the block [`with_network`] writes at the end of the Compose file.
+const NETWORK_MARK: &str = "# fpostctl network";
+
+/// One entry of `TRUSTED_PROXIES`: an IP address or a CIDR range (`10.0.0.2`, `10.0.0.0/24`,
+/// `fd00:1::/64`).
+pub fn valid_trusted_proxy(s: &str) -> std::result::Result<(), String> {
+    let bad = || format!("{s} is not an IP address or a range like 10.0.0.0/24");
+    let (ip, bits) = match s.split_once('/') {
+        Some((ip, bits)) => (ip, Some(bits)),
+        None => (s, None),
+    };
+    let ip: IpAddr = ip.parse().map_err(|_| bad())?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    match bits.map(str::parse::<u8>) {
+        None => Ok(()),
+        Some(Ok(b)) if b <= max => Ok(()),
+        Some(_) => Err(bad()),
+    }
+}
+
+/// `TRUSTED_PROXIES` entries, separated by commas or spaces; at least one. Duplicates go.
+pub fn valid_trusted_list(s: &str) -> std::result::Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in s.split([',', ' ']).map(str::trim).filter(|i| !i.is_empty()) {
+        valid_trusted_proxy(item)?;
+        if !out.iter().any(|o| o == item) {
+            out.push(item.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Err("give the proxy's address, such as 10.0.0.2".into());
+    }
+    Ok(out)
+}
+
+/// A Docker network name: a letter or digit, then letters, digits, `_`, `.` and `-`.
+pub fn valid_network_name(s: &str) -> std::result::Result<(), String> {
+    let mut chars = s.chars();
+    let ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && s.len() <= 64;
+    if ok {
+        Ok(())
+    } else {
+        Err("use letters, digits, '_', '.' and '-', starting with a letter or digit".into())
+    }
+}
+
+/// An IPv4 or IPv6 subnet in CIDR form (`172.30.0.0/24`, `fd00:30::/64`), or empty.
+pub fn valid_subnet(s: &str) -> std::result::Result<(), String> {
+    if s.is_empty() {
+        return Ok(());
+    }
+    let bad = || "enter a subnet like 172.30.0.0/24, or leave it empty".to_string();
+    let (ip, bits) = s.split_once('/').ok_or_else(bad)?;
+    let ip: std::net::IpAddr = ip.parse().map_err(|_| bad())?;
+    let bits: u8 = bits.parse().map_err(|_| bad())?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    if bits == 0 || bits > max {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+/// The Compose network name fpostctl gives the external network inside the file.
+const NETWORK_KEY: &str = "fpostctl-shared";
+
+/// The Compose file with `service` also on the external Docker network `network`, besides
+/// the project's own network (`None`: only its own). With Caddy the service is `caddy`, so
+/// the app itself stays off the shared network; without, it is the app, for a proxy
+/// container on that network. An earlier change of ours is replaced.
+pub fn with_network(compose: &str, network: Option<&str>, service: &str) -> Result<String> {
+    // Our block at the end starts with the mark on a line of its own.
+    let head = match compose.find(&format!("\n{NETWORK_MARK}: ")) {
+        Some(at) => compose[..at].trim_end().to_string() + "\n",
+        None => compose.to_string(),
+    };
+    let clean: String = head
+        .split_inclusive('\n')
+        .filter(|l| !l.trim_end().contains(NETWORK_MARK))
+        .collect();
+    let Some(name) = network else {
+        return Ok(clean);
+    };
+    valid_network_name(name).map_err(|e| CtlError::Usage(format!("network {name}: {e}")))?;
+    if clean
+        .lines()
+        .any(|l| l.trim_start().starts_with("networks:"))
+    {
+        return Err(CtlError::Failed(format!(
+            "docker-compose.yml already has its own `networks:`, so the network {name} cannot be \
+             added: edit the file by hand"
+        )));
+    }
+    let key = format!("  {service}:");
+    let mut out = String::with_capacity(clean.len() + 200);
+    let mut found = false;
+    for line in clean.split_inclusive('\n') {
+        out.push_str(line);
+        if line.trim_end() == key {
+            found = true;
+            out.push_str(&format!(
+                "    networks: [default, {NETWORK_KEY}]  {NETWORK_MARK}\n"
+            ));
+        }
+    }
+    if !found {
+        return Err(CtlError::Failed(format!(
+            "docker-compose.yml has no `{service}` service, so it cannot join the network {name}"
+        )));
+    }
+    out.push_str(&format!(
+        "\n{NETWORK_MARK}: {service} also joins this Docker network (written by fpostctl from \
+         fpostctl.toml;\n# Compose does not create or remove it).\nnetworks:\n  {NETWORK_KEY}:\n    \
+         name: {name}\n    external: true\n"
+    ));
+    Ok(out)
+}
+
 /// The files a version needs for a proxy and a mode, fetched at `tag`. Without Caddy, the
-/// Compose file also publishes the app on `publish`.
+/// Compose file also publishes the app on `publish`; with `network`, the containers join it.
 pub fn plan(
     r: &dyn Runner,
     tag: &str,
     proxy: Proxy,
     mode: DeployMode,
     publish: &[String],
+    network: Option<&str>,
 ) -> Result<FilePlan> {
     let mut files = Vec::new();
     match proxy {
@@ -164,7 +327,11 @@ pub fn plan(
             };
             files.push(PlannedFile {
                 path: "docker-compose.yml".into(),
-                content: release::file_at(r, tag, "deploy/docker-compose.yml")?,
+                content: with_network(
+                    &release::file_at(r, tag, "deploy/docker-compose.yml")?,
+                    network,
+                    "caddy",
+                )?,
                 kind: FileKind::Replace,
             });
             files.push(PlannedFile {
@@ -180,9 +347,13 @@ pub fn plan(
         }
         Proxy::None => files.push(PlannedFile {
             path: "docker-compose.yml".into(),
-            content: with_published(
-                &release::file_at(r, tag, "deploy/docker-compose.no-proxy.yml")?,
-                publish,
+            content: with_network(
+                &with_published(
+                    &release::file_at(r, tag, "deploy/docker-compose.no-proxy.yml")?,
+                    publish,
+                )?,
+                network,
+                crate::docker::APP,
             )?,
             kind: FileKind::Replace,
         }),
@@ -253,19 +424,58 @@ pub fn diff(path: &str, old: &str, new: &str) -> String {
 
 /// What a reverse proxy must do: the leading comment of `docker-compose.no-proxy.yml`,
 /// then sample Caddy and Nginx configs.
-pub fn proxy_requirements(compose_no_proxy: &str) -> String {
+/// The local address every no-proxy deployment publishes the app on.
+const LOCAL_APP: &str = "127.0.0.1:3000";
+
+/// How a proxy container on the deployment's Docker network reaches the app.
+const NETWORK_APP: &str = "featherpost:3000";
+
+/// What the proxy must do, then a Caddy and an Nginx example. The examples use the address a
+/// proxy most likely reaches: on `network`, the app's name there (a proxy container on that
+/// network); else the first of `publish` (a proxy on another server); else `127.0.0.1:3000`.
+/// When there is more than one way, a line lists them.
+pub fn proxy_requirements(
+    compose_no_proxy: &str,
+    publish: &[String],
+    network: Option<&str>,
+) -> String {
+    let target = match (network, publish.first()) {
+        (Some(_), _) => NETWORK_APP,
+        (None, Some(p)) => p.as_str(),
+        (None, None) => LOCAL_APP,
+    };
     let mut out = String::new();
     for line in compose_no_proxy.lines() {
         let Some(rest) = line.strip_prefix('#') else {
             break;
         };
-        out.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+        let rest = rest.strip_prefix(' ').unwrap_or(rest);
+        let rest = if rest.contains("forward PUBLIC_HOST") {
+            rest.replace(LOCAL_APP, target)
+        } else {
+            rest.to_string()
+        };
+        out.push_str(&rest);
         out.push('\n');
     }
+    let mut ways = vec![format!("{LOCAL_APP} from this server")];
+    if let Some(n) = network {
+        ways.push(format!(
+            "{NETWORK_APP} from a container on the Docker network {n}"
+        ));
+    }
+    ways.extend(publish.iter().cloned());
+    if ways.len() > 1 {
+        out.push_str(&format!(
+            "\nThis deployment's app answers on {}. The examples use {target}: put the address \
+             your proxy reaches in its configuration.\n",
+            ways.join(", ")
+        ));
+    }
     out.push_str("\nCaddy example:\n\n");
-    out.push_str(SAMPLE_CADDY);
+    out.push_str(&SAMPLE_CADDY.replace(LOCAL_APP, target));
     out.push_str("\nNginx example:\n\n");
-    out.push_str(SAMPLE_NGINX);
+    out.push_str(&SAMPLE_NGINX.replace(LOCAL_APP, target));
     out
 }
 
@@ -362,7 +572,15 @@ mod tests {
 
     #[test]
     fn plan_caddy_split_has_three_files() {
-        let p = plan(&runner(), "v0.4.1", Proxy::Caddy, DeployMode::Split, &[]).unwrap();
+        let p = plan(
+            &runner(),
+            "v0.4.1",
+            Proxy::Caddy,
+            DeployMode::Split,
+            &[],
+            None,
+        )
+        .unwrap();
         let got: Vec<(String, FileKind)> = p
             .files
             .iter()
@@ -382,13 +600,29 @@ mod tests {
         assert_eq!(p.files[0].content, "compose");
         assert_eq!(p.files[1].content, "split");
         assert!(p.files[2].content.starts_with('#'));
-        let single = plan(&runner(), "v0.4.1", Proxy::Caddy, DeployMode::Single, &[]).unwrap();
+        let single = plan(
+            &runner(),
+            "v0.4.1",
+            Proxy::Caddy,
+            DeployMode::Single,
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(single.files[1].path, PathBuf::from("Caddyfile.single"));
     }
 
     #[test]
     fn plan_none_writes_no_proxy_as_docker_compose_yml() {
-        let p = plan(&runner(), "v0.4.1", Proxy::None, DeployMode::Split, &[]).unwrap();
+        let p = plan(
+            &runner(),
+            "v0.4.1",
+            Proxy::None,
+            DeployMode::Split,
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(p.files.len(), 1);
         assert_eq!(p.files[0].path, PathBuf::from("docker-compose.yml"));
         assert_eq!(p.files[0].content, "noproxy");
@@ -398,7 +632,15 @@ mod tests {
     #[test]
     fn apply_never_overwrites_custom_caddy() {
         let tmp = tempfile::tempdir().unwrap();
-        let p = plan(&runner(), "v0.4.1", Proxy::Caddy, DeployMode::Split, &[]).unwrap();
+        let p = plan(
+            &runner(),
+            "v0.4.1",
+            Proxy::Caddy,
+            DeployMode::Split,
+            &[],
+            None,
+        )
+        .unwrap();
         let first = apply(tmp.path(), &p).unwrap();
         assert_eq!(first.len(), 3);
         let custom = tmp.path().join("caddy.d/custom.caddy");
@@ -445,11 +687,147 @@ mod tests {
 
     #[test]
     fn proxy_requirements_mentions_110_mb() {
-        let t = proxy_requirements(NO_PROXY);
+        let t = proxy_requirements(NO_PROXY, &[], None);
         assert!(t.contains("110 MB"), "{t}");
         assert!(t.starts_with("Featherpost only"), "{t}");
         assert!(!t.contains("services:"));
         assert!(t.contains("reverse_proxy") && t.contains("proxy_pass"));
+    }
+
+    #[test]
+    fn proxy_requirements_use_the_published_address() {
+        let local = proxy_requirements(NO_PROXY, &[], None);
+        assert!(local.contains("reverse_proxy 127.0.0.1:3000"), "{local}");
+        assert!(
+            local.contains("proxy_pass http://127.0.0.1:3000;"),
+            "{local}"
+        );
+        assert!(!local.contains("This deployment's app answers"), "{local}");
+
+        let list = vec!["10.0.0.5:3000".to_string(), "[fd00::5]:3000".to_string()];
+        let t = proxy_requirements(NO_PROXY, &list, None);
+        assert!(t.contains("reverse_proxy 10.0.0.5:3000"), "{t}");
+        assert!(t.contains("proxy_pass http://10.0.0.5:3000;"), "{t}");
+        assert!(t.contains("ADMIN_HOST to 10.0.0.5:3000"), "{t}");
+        assert!(
+            t.contains(
+                "answers on 127.0.0.1:3000 from this server, 10.0.0.5:3000, [fd00::5]:3000. \
+                 The examples use 10.0.0.5:3000"
+            ),
+            "{t}"
+        );
+        // The file's own explanation of the default stays as it is.
+        assert!(
+            t.contains("The app is published on 127.0.0.1:3000 only"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn proxy_requirements_on_a_network_use_the_app_name() {
+        let t = proxy_requirements(NO_PROXY, &[], Some("proxy"));
+        assert!(t.contains("reverse_proxy featherpost:3000"), "{t}");
+        assert!(t.contains("proxy_pass http://featherpost:3000;"), "{t}");
+        assert!(
+            t.contains("featherpost:3000 from a container on the Docker network proxy"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn with_network_adds_replaces_and_removes_its_block() {
+        let one = with_network(NO_PROXY, Some("proxy"), "featherpost").unwrap();
+        assert!(
+            one.contains(
+                "  featherpost:\n    networks: [default, fpostctl-shared]  # fpostctl network\n"
+            ),
+            "{one}"
+        );
+        assert!(
+            one.ends_with("networks:\n  fpostctl-shared:\n    name: proxy\n    external: true\n"),
+            "{one}"
+        );
+        let two = with_network(&one, Some("rest-net"), "featherpost").unwrap();
+        assert_eq!(two.matches("fpostctl-shared]").count(), 1, "{two}");
+        assert!(two.contains("name: rest-net") && !two.contains("name: proxy"));
+        assert_eq!(with_network(&two, None, "featherpost").unwrap(), NO_PROXY);
+        assert_eq!(
+            with_network(NO_PROXY, None, "featherpost").unwrap(),
+            NO_PROXY
+        );
+        let theirs = format!("{NO_PROXY}networks:\n  web: {{}}\n");
+        assert!(with_network(&theirs, Some("proxy"), "featherpost").is_err());
+        assert!(with_network(NO_PROXY, Some("bad name"), "featherpost").is_err());
+        assert!(with_network(NO_PROXY, Some("proxy"), "caddy").is_err());
+    }
+
+    #[test]
+    fn with_caddy_only_caddy_joins_the_network() {
+        let compose = include_str!("../deploy/docker-compose.yml");
+        let out = with_network(compose, Some("proxy"), "caddy").unwrap();
+        assert!(
+            out.contains(
+                "  caddy:\n    networks: [default, fpostctl-shared]  # fpostctl network\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("  featherpost:\n    networks:"), "{out}");
+        assert_eq!(with_network(&out, None, "caddy").unwrap(), compose);
+    }
+
+    #[test]
+    fn publish_takes_private_addresses_only_unless_allowed() {
+        for ok in [
+            "10.0.0.5:3000",
+            "172.20.0.5:3000",
+            "192.168.1.5:3000",
+            "100.100.1.1:3000",
+            "[fd00::5]:3000",
+        ] {
+            assert!(valid_publish(ok).is_ok(), "{ok}");
+        }
+        for public in ["203.0.113.5:3000", "100.128.0.1:3000", "[2001:db8::5]:3000"] {
+            let err = valid_publish(public).unwrap_err();
+            assert!(
+                err.contains("not a private address") && err.contains("--allow-public"),
+                "{err}"
+            );
+            assert!(valid_publish_with(public, true).is_ok(), "{public}");
+        }
+    }
+
+    #[test]
+    fn trusted_proxies_are_checked() {
+        assert_eq!(
+            valid_trusted_list("10.0.0.2, 10.0.0.0/24 10.0.0.2").unwrap(),
+            ["10.0.0.2", "10.0.0.0/24"]
+        );
+        assert!(valid_trusted_list("fd00:1::/64").is_ok());
+        for bad in ["", "proxy.lan", "10.0.0.0/33", "10.0.0.300"] {
+            assert!(valid_trusted_list(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn network_names_and_subnets_are_checked() {
+        for good in ["proxy", "rest-net", "a.b_c-1", "1net"] {
+            assert!(valid_network_name(good).is_ok(), "{good}");
+        }
+        for bad in ["", "-net", "my net", "net/x", "ñet"] {
+            assert!(valid_network_name(bad).is_err(), "{bad}");
+        }
+        for good in ["", "172.30.0.0/24", "10.10.0.0/16", "fd00:30::/64"] {
+            assert!(valid_subnet(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "172.30.0.0",
+            "172.30.0.0/33",
+            "10.0.0.0/0",
+            "x/24",
+            "fd00::/129",
+        ] {
+            assert!(valid_subnet(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -523,6 +901,7 @@ mod tests {
             Proxy::None,
             DeployMode::Split,
             &["10.0.0.5:3000".into()],
+            None,
         )
         .unwrap();
         assert!(
@@ -537,6 +916,7 @@ mod tests {
             Proxy::Caddy,
             DeployMode::Split,
             &["10.0.0.5:3000".into()],
+            None,
         )
         .unwrap();
         assert_eq!(c.files[0].content, "compose");

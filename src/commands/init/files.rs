@@ -38,6 +38,9 @@ fn answer_values(a: &InitAnswers) -> Vec<(&'static str, String)> {
         v.push(("CADDYFILE", format!("./Caddyfile.{}", a.mode.as_str())));
     }
     v.push(("DATA_PATH", a.data_path.clone()));
+    if !a.trusted_proxies.is_empty() {
+        v.push(("TRUSTED_PROXIES", a.trusted_proxies.join(",")));
+    }
     v
 }
 
@@ -54,7 +57,14 @@ fn new_secret() -> Result<String> {
 pub(super) fn write_files(ctx: &mut Ctx, a: &InitAnswers, version: &str, tag: &str) -> Result<()> {
     let step = ctx.ui.step_start("Writing the deployment files");
     let example = EnvFile::parse(&release::file_at(ctx.r, tag, "deploy/.env.example")?);
-    let plan = templates::plan(ctx.r, tag, a.proxy, a.mode, &a.publish)?;
+    let plan = templates::plan(
+        ctx.r,
+        tag,
+        a.proxy,
+        a.mode,
+        &a.publish,
+        a.network.as_deref(),
+    )?;
     let path = ctx.dir.join(".env");
     let fresh = !path.exists();
     let mut env = if fresh {

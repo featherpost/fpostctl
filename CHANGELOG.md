@@ -8,6 +8,11 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+### Changed
+
+- The `.env` template names `THEME_STORE`: `THEME_STORE=off` removes the theme
+  store that Featherpost has since 0.4.0-rc.9.
+
 ## [0.1.0-rc.12] - 2026-12-23
 
 ### Added

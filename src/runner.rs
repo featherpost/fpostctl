@@ -60,6 +60,8 @@ pub trait Runner {
         url: &str,
         host_header: Option<&str>,
     ) -> std::result::Result<HttpResp, String>;
+    /// The bytes at an HTTPS URL, at most `max` of them; any answer but 200 is an error.
+    fn download(&self, url: &str, max: u64) -> std::result::Result<Vec<u8>, String>;
     /// Resolve a host name to addresses (empty when it does not resolve).
     fn resolve(&self, host: &str) -> Vec<IpAddr>;
     fn now(&self) -> jiff::Timestamp;
@@ -84,7 +86,11 @@ fn local_https(url: &str) -> bool {
     host == "localhost" || host.ends_with(".localhost")
 }
 
-fn agent(verify: bool) -> ureq::Agent {
+/// How long a page may take, and a file.
+const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn agent(verify: bool, https_only: bool, timeout: Duration) -> ureq::Agent {
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let tls = ureq::tls::TlsConfig::builder()
@@ -93,7 +99,8 @@ fn agent(verify: bool) -> ureq::Agent {
         .build();
     ureq::Agent::config_builder()
         .tls_config(tls)
-        .timeout_global(Some(Duration::from_secs(10)))
+        .https_only(https_only)
+        .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .user_agent(concat!("fpostctl/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -124,7 +131,7 @@ impl Runner for SystemRunner {
         host_header: Option<&str>,
     ) -> std::result::Result<HttpResp, String> {
         let started = Instant::now();
-        let mut req = agent(!local_https(url)).get(url);
+        let mut req = agent(!local_https(url), false, PAGE_TIMEOUT).get(url);
         if let Some(h) = host_header {
             req = req.header("Host", h);
         }
@@ -139,6 +146,21 @@ impl Runner for SystemRunner {
             body,
             millis: started.elapsed().as_millis() as u64,
         })
+    }
+
+    fn download(&self, url: &str, max: u64) -> std::result::Result<Vec<u8>, String> {
+        let mut resp = agent(true, true, DOWNLOAD_TIMEOUT)
+            .get(url)
+            .call()
+            .map_err(|e| e.to_string())?;
+        if resp.status().as_u16() != 200 {
+            return Err(format!("HTTP {}", resp.status().as_u16()));
+        }
+        resp.body_mut()
+            .with_config()
+            .limit(max)
+            .read_to_vec()
+            .map_err(|e| e.to_string())
     }
 
     fn resolve(&self, host: &str) -> Vec<IpAddr> {
@@ -298,6 +320,10 @@ pub mod fake {
             self.calls.borrow_mut().push(call);
             next(&mut self.http.borrow_mut(), url)
                 .unwrap_or_else(|| Err(format!("fake: no script for {url}")))
+        }
+
+        fn download(&self, url: &str, _max: u64) -> std::result::Result<Vec<u8>, String> {
+            self.http_get(url, None).map(|r| r.body.into_bytes())
         }
 
         fn resolve(&self, host: &str) -> Vec<IpAddr> {

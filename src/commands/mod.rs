@@ -20,6 +20,7 @@ pub mod rollback;
 pub mod service;
 pub mod status;
 pub mod update;
+pub mod upgrade;
 
 /// What every command needs: the deployment folder, the way to touch the outside world and the
 /// output channel.
@@ -322,6 +323,9 @@ pub(crate) mod testutil {
             self.fake.http_get(url, host_header)
         }
 
+        fn download(&self, url: &str, max: u64) -> std::result::Result<Vec<u8>, String> {
+            self.fake.download(url, max)
+        }
         fn resolve(&self, host: &str) -> Vec<std::net::IpAddr> {
             self.fake.resolve(host)
         }

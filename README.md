@@ -36,6 +36,25 @@ cargo install --locked --path .
 The server needs Docker with the Compose plugin. The Linux binaries are
 static, so they run on any distribution.
 
+### Upgrade fpostctl
+
+```bash
+sudo fpostctl upgrade
+```
+
+`upgrade` replaces the `fpostctl` file; `update` moves the server. It downloads
+the newest release for your machine, checks it against `SHA256SUMS`, runs it
+once, and only then puts it in place of the old file in one step. If anything
+fails, the old file stays. It needs `tar`, and `sudo` when the file lies in a
+folder of root's such as `/usr/local/bin`. It never runs on its own.
+
+`SHA256SUMS` comes from the same GitHub release, so the check finds a damaged
+download, not a release that was tampered with on GitHub.
+
+Versions up to 0.1.0-rc.13 have no `upgrade`: install the next one by hand, as
+above. A build from source is not replaced; `upgrade` prints the `cargo install`
+command instead.
+
 ## Quick start
 
 On the server:
@@ -110,6 +129,7 @@ These match `fpostctl --help`.
 | `config check` | Check `.env` and the Compose file. |
 | `config publish [IP:PORT ...]` | Without the bundled Caddy: show, or replace, the addresses the app is published on besides `127.0.0.1:3000`; `--none` keeps `127.0.0.1:3000` only. Starts a new app container. |
 | `update` | Move the server to a newer version. `--check` only looks (exit 10 when there is one); `--to <VERSION>` picks a version; `--channel stable\|rc` picks the release channel; `--image <REPOSITORY:TAG>` uses another image (refused while the Compose file does not read `FEATHERPOST_IMAGE`; an image built on this machine is used when it cannot be pulled). `versions` and `update --check` do not compare such an image with the releases; `update --to <VERSION>` goes back to an official one. |
+| `upgrade` | Replace `fpostctl` itself with a newer release; the server stays as it is. `--check` only looks (exit 10 when there is one); `--channel stable\|rc` picks the release channel (default: `rc` for a pre-release, else `stable`). |
 | `rollback` | Go back to the version before the last update. |
 | `versions` | List the versions that can be installed. |
 | `status` | Show the state of the server. |
@@ -130,8 +150,8 @@ Options that every command takes:
 | `--json` | Print machine-readable output. |
 | `-y`, `--yes` | Answer yes to every question. |
 
-Exit codes: `0` ok, `1` failed, `2` wrong usage, `10` `update --check` found
-an update.
+Exit codes: `0` ok, `1` failed, `2` wrong usage, `10` `update --check` or
+`upgrade --check` found a newer version.
 
 ## A reverse proxy on another server
 
@@ -262,7 +282,8 @@ fpostctl --host me@blog.example.com update
 ```
 
 `--host` runs `fpostctl` on the server over `ssh -t`, so the server needs
-`fpostctl` installed too. It warns when the two versions differ. Arguments are
+`fpostctl` installed too. It warns when the two versions differ; run
+`sudo fpostctl upgrade` on the older side. Arguments are
 quoted for a POSIX login shell on the server (sh, bash or zsh); fish and other
 shells are not supported.
 

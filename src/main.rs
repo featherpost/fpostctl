@@ -1,8 +1,8 @@
 //! `fpostctl`: parses arguments and maps results to exit codes; the work is in
 //! the library (`fp_ctl`).
 //!
-//! Exit codes: `0` ok, `1` failed, `2` usage, `10` `update --check` found an
-//! update. Errors print `error: …` on stderr.
+//! Exit codes: `0` ok, `1` failed, `2` usage, `10` `update --check` or
+//! `upgrade --check` found a newer version. Errors print `error: …` on stderr.
 
 use std::process::ExitCode;
 
@@ -10,7 +10,7 @@ use clap::{CommandFactory, Parser};
 use fp_ctl::cli::{Cli, Command, ConfigCmd};
 use fp_ctl::commands::update::UpdateOutcome;
 use fp_ctl::commands::{
-    Ctx, config, init, menu, remote, restore, rollback, service, status, update,
+    Ctx, config, init, menu, remote, restore, rollback, service, status, update, upgrade,
 };
 use fp_ctl::dir::Source;
 use fp_ctl::error::{CtlError, Result, exit_code};
@@ -24,6 +24,19 @@ fn run(cli: Cli) -> Result<u8> {
         let argv: Vec<String> = std::env::args().skip(1).collect();
         let code = remote::forward(&SystemRunner, &mut ui, host, &argv)?;
         return Ok(exit_byte(code));
+    }
+    // About this program, not about a deployment: no folder is needed.
+    if let Some(Command::Upgrade { check, channel }) = cli.command {
+        let install = upgrade::Install::current()?;
+        let outcome = upgrade::run(
+            &SystemRunner,
+            &mut ui,
+            cli.dry_run,
+            &install,
+            check,
+            channel,
+        )?;
+        return Ok(update_code(&outcome, check));
     }
     let (dir, source) = fp_ctl::dir::resolve_here(cli.dir);
     if ui.mode == Mode::Pretty && source != Source::Flag {
@@ -101,12 +114,14 @@ fn run(cli: Cli) -> Result<u8> {
             let outcome = update::run(&mut ctx, check, to, channel, image)?;
             return Ok(update_code(&outcome, check));
         }
+        Command::Upgrade { .. } => unreachable!("handled above"),
         Command::Rollback => rollback::run(&mut ctx)?,
     }
     Ok(0)
 }
 
-/// `update --check` that finds a newer version exits 10; every other outcome is success.
+/// `update --check` or `upgrade --check` that finds a newer version exits 10; every other
+/// outcome is success.
 fn update_code(outcome: &UpdateOutcome, check: bool) -> u8 {
     match outcome {
         UpdateOutcome::Available(_) if check => 10,

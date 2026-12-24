@@ -230,6 +230,7 @@ dependencies = [
  "indicatif",
  "jiff",
  "libc",
+ "ring",
  "rustls",
  "semver",
  "serde",

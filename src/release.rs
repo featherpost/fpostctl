@@ -7,7 +7,7 @@ use crate::error::{CtlError, Result};
 use crate::runner::Runner;
 use crate::types::Channel;
 
-/// A published server release.
+/// A published release.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub version: Version,
@@ -18,7 +18,7 @@ pub struct Release {
 
 const REPO: &str = "featherpost/featherpost";
 
-fn get(r: &dyn Runner, url: &str) -> Result<String> {
+pub(crate) fn get(r: &dyn Runner, url: &str) -> Result<String> {
     let resp = r
         .http_get(url, None)
         .map_err(|e| CtlError::Failed(format!("GitHub unreachable: {e}")))?;
@@ -42,9 +42,14 @@ fn http_error(status: u16, url: &str) -> String {
 /// Published server releases, newest first. Other tags (`fp-theme-kit-v...`, `fpostctl-v...`)
 /// and drafts are skipped.
 pub fn list(r: &dyn Runner) -> Result<Vec<Release>> {
+    list_of(r, REPO)
+}
+
+/// The same for any repository (`owner/name`) that tags its releases `vX.Y.Z`.
+pub fn list_of(r: &dyn Runner, repo: &str) -> Result<Vec<Release>> {
     let body = get(
         r,
-        &format!("https://api.github.com/repos/{REPO}/releases?per_page=50"),
+        &format!("https://api.github.com/repos/{repo}/releases?per_page=50"),
     )?;
     let items: Vec<serde_json::Value> = serde_json::from_str(&body)
         .map_err(|e| CtlError::Failed(format!("GitHub: unexpected answer: {e}")))?;

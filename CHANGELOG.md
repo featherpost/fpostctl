@@ -8,6 +8,13 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+### Added
+
+- `fpostctl upgrade` replaces `fpostctl` itself with a newer release, after checking its
+  SHA-256 and running it once; the server is not touched. `--check` only looks (exit 10
+  when there is one), `--channel stable|rc` picks the channel. A build from source gets
+  the `cargo install` command instead.
+
 ## [0.1.0-rc.13] - 2026-12-24
 
 ### Changed

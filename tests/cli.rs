@@ -66,6 +66,17 @@ fn rollback_and_update_without_a_deployment_are_usage() {
 }
 
 #[test]
+fn upgrade_parses() {
+    match parse(&["upgrade", "--check", "--channel", "rc"]).command {
+        Some(Command::Upgrade { check, channel }) => {
+            assert!(check);
+            assert_eq!(channel, Some(Channel::Rc));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
 fn update_check_and_to_parse() {
     let cli = parse(&["update", "--to", "0.4.1", "--dry-run"]);
     assert!(cli.dry_run);

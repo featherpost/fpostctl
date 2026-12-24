@@ -46,7 +46,7 @@ pub enum Command {
     /// Check the configuration.
     #[command(subcommand)]
     Config(ConfigCmd),
-    /// Move the server to a newer version.
+    /// Move the server to a newer version (`upgrade` is for fpostctl itself).
     Update {
         /// Only look for an update (exit 10 when there is one).
         #[arg(long)]
@@ -60,6 +60,15 @@ pub enum Command {
         /// Use this image instead of the official one.
         #[arg(long, value_name = "IMAGE")]
         image: Option<String>,
+    },
+    /// Replace this fpostctl with a newer release (the server stays as it is).
+    Upgrade {
+        /// Only look for a newer fpostctl (exit 10 when there is one).
+        #[arg(long)]
+        check: bool,
+        /// The release channel to follow. Default: rc for a pre-release, else stable.
+        #[arg(long, value_enum)]
+        channel: Option<Channel>,
     },
     /// Go back to the version before the last update.
     Rollback,

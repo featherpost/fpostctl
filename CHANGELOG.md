@@ -8,6 +8,8 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+## [0.1.0-rc.14] - 2026-12-24
+
 ### Added
 
 - `fpostctl upgrade` replaces `fpostctl` itself with a newer release, after checking its
@@ -282,7 +284,8 @@ First release candidate.
 - `--host` quotes arguments for a POSIX login shell on the server (sh, bash or
   zsh).
 
-[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.13...main
+[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.14...main
+[0.1.0-rc.14]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.13...v0.1.0-rc.14
 [0.1.0-rc.13]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.12...v0.1.0-rc.13
 [0.1.0-rc.12]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.11...v0.1.0-rc.12
 [0.1.0-rc.11]: https://github.com/featherpost/fpostctl/releases/tag/v0.1.0-rc.11

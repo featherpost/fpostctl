@@ -41,3 +41,11 @@
 	import common
 	reverse_proxy featherpost:3000
 }
+
+# The portfolio's own domain. Without PORTFOLIO_HOST in .env, Compose passes a
+# name that no request has and that asks for no certificate.
+{$PORTFOLIO_HOST:http://portfolio.invalid} {
+	import /etc/caddy/custom/*.caddy
+	import common
+	reverse_proxy featherpost:3000
+}

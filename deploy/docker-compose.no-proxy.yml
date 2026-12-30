@@ -9,6 +9,8 @@
 #     (only with DEPLOY_MODE=single or split: DEPLOY_MODE=local ignores the header);
 #   - forward PAGES_HOST (split) or /p/ (single) to the app like the other routes: the app
 #     serves HTML posts itself, with their isolation headers (no static serving for pages);
+#   - forward the portfolio's own domain too, if you set PORTFOLIO_HOST,
+#     with its certificate and the original Host header;
 #   - forward /media/ to the app like the rest: it serves stored images with their headers
 #     (no static file serving from $DATA_PATH);
 #   - accept request bodies up to 110 MB and stream them, with time to send them: an HTML

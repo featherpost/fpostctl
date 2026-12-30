@@ -63,6 +63,7 @@ services:
       PUBLIC_HOST: ${PUBLIC_HOST:-}
       ADMIN_HOST: ${ADMIN_HOST:-}
       PAGES_HOST: ${PAGES_HOST:-}
+      PORTFOLIO_HOST: ${PORTFOLIO_HOST:-http://portfolio.invalid}
     ports:
       - "80:80"
       - "443:443"

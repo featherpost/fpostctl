@@ -8,12 +8,14 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+## [0.1.0-rc.15] - 2026-12-30
+
 ### Added
 
 - `fpostctl config portfolio [DOMAIN|--none]` shows, sets or takes away the portfolio's own
   domain (`PORTFOLIO_HOST`), and prints the DNS record and, without the bundled Caddy, the
   proxy site to add. In single mode the domain is optional: the page is the blog's
-  `/portfolio` without it. `config check` reports a name the server would not start with.
+  `/portfolio` without it. It needs Featherpost 0.4.0-rc.13 or later. `config check` reports a name the server would not start with.
 
 ## [0.1.0-rc.14] - 2026-12-24
 
@@ -291,7 +293,8 @@ First release candidate.
 - `--host` quotes arguments for a POSIX login shell on the server (sh, bash or
   zsh).
 
-[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.14...main
+[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.15...main
+[0.1.0-rc.15]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.14...v0.1.0-rc.15
 [0.1.0-rc.14]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.13...v0.1.0-rc.14
 [0.1.0-rc.13]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.12...v0.1.0-rc.13
 [0.1.0-rc.12]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.11...v0.1.0-rc.12

@@ -497,16 +497,29 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
     let file = state::require(&ctx.dir)?;
     let mut env = read_env(&ctx.dir)?;
     let now = env.get(PORTFOLIO_HOST).filter(|h| !h.is_empty());
+    // Where the page is without a domain: on the blog in single mode, else nowhere.
+    let on_blog = match file.mode {
+        DeployMode::Single => env
+            .get("PUBLIC_HOST")
+            .filter(|h| !h.is_empty())
+            .map(|h| format!("{h}/portfolio")),
+        DeployMode::Split => None,
+    };
     if domain.is_none() && !none {
         if ctx.ui.mode == Mode::Json {
             ctx.ui.json(&json!({ "portfolio_host": now }));
         } else {
             match &now {
                 Some(h) => ctx.ui.info(h),
-                None => ctx.ui.info(
-                    "The portfolio has no domain, so it cannot be published. Set one with \
-                     `fpostctl config portfolio me.example.com`",
-                ),
+                None => ctx.ui.info(&match &on_blog {
+                    Some(address) => format!(
+                        "The portfolio has no domain of its own: it is at {address}. To give it \
+                         one: `fpostctl config portfolio me.example.com`"
+                    ),
+                    None => "The portfolio has no domain, so it cannot be published. Set one \
+                             with `fpostctl config portfolio me.example.com`"
+                        .into(),
+                }),
             }
         }
         return Ok(());
@@ -583,7 +596,12 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
     }
     if let (None, Some(h)) = (&new, &now)
         && !ctx.ui.confirm(
-            &format!("Take {h} away? Nobody can open the portfolio then; its content stays"),
+            &match &on_blog {
+                Some(address) => format!("Take {h} away? The portfolio is at {address} then"),
+                None => {
+                    format!("Take {h} away? Nobody can open the portfolio then; its content stays")
+                }
+            },
             false,
         )?
     {
@@ -604,7 +622,10 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
     show_steps(ctx);
     ctx.ui.outro_ok(&match &new {
         Some(h) => format!("The portfolio's domain is {h}. Publish the page in the admin"),
-        None => "The portfolio has no domain now".into(),
+        None => match &on_blog {
+            Some(address) => format!("The portfolio is at {address} now"),
+            None => "The portfolio has no domain now".into(),
+        },
     });
     Ok(())
 }
@@ -1412,6 +1433,37 @@ mod tests {
             env_of(&dir)
         );
         assert_eq!(recreated(&r).len(), 4);
+    }
+
+    /// In single mode the domain is optional: without it the page is on the blog.
+    #[test]
+    fn portfolio_in_single_mode_is_on_the_blog_without_a_domain() {
+        let (_t, dir) = deployment(5);
+        with_caddy(&dir);
+        let single = include_str!("../../deploy/Caddyfile.single");
+        std::fs::write(dir.join("Caddyfile.single"), single).unwrap();
+        let mut file = CtlFile::load(&dir).unwrap().unwrap();
+        file.mode = DeployMode::Single;
+        file.save(&dir).unwrap();
+        let blog = crate::envfile::EnvFile::parse(&env_of(&dir))
+            .get("PUBLIC_HOST")
+            .unwrap();
+        let at = format!("at {blog}/portfolio");
+        let r = FakeRunner::new();
+        r.on(&format!("{P} "), out(0, HEALTHY, ""));
+        let (res, cap) = portfolio_run(&dir, &r, None, PLAIN);
+        res.unwrap();
+        let o = cap.out();
+        assert!(o.contains(&at) && !o.contains("cannot be published"), "{o}");
+
+        portfolio_run(&dir, &r, Some("me.example"), PLAIN)
+            .0
+            .unwrap();
+        assert!(env_of(&dir).contains("PORTFOLIO_HOST=me.example\n"));
+        let (res, cap) = portfolio_run(&dir, &r, Some("none"), (Mode::Plain, true, false));
+        res.unwrap();
+        let o = format!("{}{}", cap.out(), cap.err());
+        assert!(o.contains(&at) && !o.contains("Nobody can open"), "{o}");
     }
 
     #[test]

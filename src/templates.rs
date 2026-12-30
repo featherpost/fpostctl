@@ -537,6 +537,16 @@ pub fn diff(path: &str, old: &str, new: &str) -> String {
 /// The local address every no-proxy deployment publishes the app on.
 const LOCAL_APP: &str = "127.0.0.1:3000";
 
+/// The address of the app a proxy most likely reaches: on `network` the app's name there,
+/// else the first of `publish`, else `127.0.0.1:3000`.
+pub fn proxy_target(publish: &[String], network: Option<&str>, project: &str) -> String {
+    match (network, publish.first()) {
+        (Some(_), _) => network_app(project),
+        (None, Some(p)) => p.clone(),
+        (None, None) => LOCAL_APP.to_string(),
+    }
+}
+
 /// What the proxy must do, then a Caddy and an Nginx example. The examples use the address a
 /// proxy most likely reaches: on `network`, the app's name there (a proxy container on that
 /// network); else the first of `publish` (a proxy on another server); else `127.0.0.1:3000`.
@@ -548,11 +558,8 @@ pub fn proxy_requirements(
     project: &str,
 ) -> String {
     let on_network = network_app(project);
-    let target = match (network, publish.first()) {
-        (Some(_), _) => on_network.as_str(),
-        (None, Some(p)) => p.as_str(),
-        (None, None) => LOCAL_APP,
-    };
+    let target = proxy_target(publish, network, project);
+    let target = target.as_str();
     let mut out = String::new();
     for line in compose_no_proxy.lines() {
         let Some(rest) = line.strip_prefix('#') else {
@@ -647,13 +654,13 @@ mod tests {
 
     fn site_blocks(c: &str) -> usize {
         c.lines()
-            .filter(|l| l.starts_with("{$") && l.trim_end().ends_with("_HOST} {"))
+            .filter(|l| l.starts_with("{$") && l.trim_end().ends_with("} {"))
             .count()
     }
 
     #[test]
     fn repo_caddyfiles_import_custom_folder() {
-        for (name, text, blocks) in [("split", SPLIT, 3), ("single", SINGLE, 1)] {
+        for (name, text, blocks) in [("split", SPLIT, 4), ("single", SINGLE, 2)] {
             assert_eq!(site_blocks(text), blocks, "{name} blocks");
             assert_eq!(
                 text.matches(CUSTOM_IMPORT).count(),
@@ -666,7 +673,7 @@ mod tests {
         for text in [SPLIT, SINGLE] {
             let lines: Vec<&str> = text.lines().collect();
             for (i, l) in lines.iter().enumerate() {
-                if l.starts_with("{$") && l.ends_with("_HOST} {") {
+                if l.starts_with("{$") && l.ends_with("} {") {
                     assert_eq!(lines[i + 1], format!("\t{CUSTOM_IMPORT}"));
                 }
             }

@@ -4,15 +4,14 @@ use serde_json::json;
 
 use super::{Ctx, hosts, read_env};
 use crate::docker::{APP, Compose, Health};
-use crate::envfile::write_private;
-use crate::envfile::{Finding, Level};
+use crate::envfile::{Finding, Level, PORTFOLIO_HOST, write_private};
 use crate::error::{CtlError, Result};
 use crate::health::check_hosts;
 use crate::release;
 use crate::state::{self, CtlFile};
 use crate::templates::{
-    diff, has_custom_import, proxy_requirements, valid_publish_list_with, valid_trusted_list,
-    with_published,
+    compose_project, diff, has_custom_import, proxy_requirements, proxy_target,
+    valid_publish_list_with, valid_trusted_list, with_published,
 };
 use crate::types::{DeployMode, Proxy};
 use crate::ui::Mode;
@@ -443,6 +442,170 @@ pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
         .unwrap_or_default();
     ctx.ui
         .outro_ok(&format!("The app is published on {shown}{proxies}"));
+    Ok(())
+}
+
+/// The files of the deployment that must read `PORTFOLIO_HOST` and do not: they are from a
+/// server without the portfolio's domain.
+fn without_portfolio(dir: &std::path::Path, file: &CtlFile) -> Result<Vec<&'static str>> {
+    let mut files = vec!["docker-compose.yml"];
+    if file.proxy == Proxy::Caddy {
+        files.push(match file.mode {
+            DeployMode::Split => "Caddyfile.split",
+            DeployMode::Single => "Caddyfile.single",
+        });
+    }
+    let mut out = Vec::new();
+    for name in files {
+        let text = std::fs::read_to_string(dir.join(name))
+            .map_err(|e| CtlError::Failed(format!("cannot read {name}: {e}")))?;
+        if !text.contains(PORTFOLIO_HOST) {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
+/// What is left to do outside this server for the portfolio's domain `host`.
+struct NextSteps {
+    dns: String,
+    /// The site block for a Caddy of their own; `None` with the bundled one.
+    caddy: Option<String>,
+}
+
+fn next_steps(ctx: &Ctx, file: &CtlFile, host: &str) -> NextSteps {
+    if file.proxy == Proxy::Caddy {
+        return NextSteps {
+            dns: format!(
+                "DNS: point {host} to this server, like the blog's name. Caddy gets the \
+                 certificate once the record is there"
+            ),
+            caddy: None,
+        };
+    }
+    let project = compose_project(&ctx.dir);
+    let target = proxy_target(&file.publish, file.network.as_deref(), &project);
+    NextSteps {
+        dns: format!("DNS: point {host} to the server your reverse proxy runs on"),
+        caddy: Some(format!("{host} {{\n\treverse_proxy {target}\n}}\n")),
+    }
+}
+
+/// `config portfolio`: show the portfolio's own domain, set it or take it away, and start
+/// new containers that know it.
+pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> {
+    let file = state::require(&ctx.dir)?;
+    let mut env = read_env(&ctx.dir)?;
+    let now = env.get(PORTFOLIO_HOST).filter(|h| !h.is_empty());
+    if domain.is_none() && !none {
+        if ctx.ui.mode == Mode::Json {
+            ctx.ui.json(&json!({ "portfolio_host": now }));
+        } else {
+            match &now {
+                Some(h) => ctx.ui.info(h),
+                None => ctx.ui.info(
+                    "The portfolio has no domain, so it cannot be published. Set one with \
+                     `fpostctl config portfolio me.example.com`",
+                ),
+            }
+        }
+        return Ok(());
+    }
+    let new = domain
+        .map(|d| env.portfolio_host(d, file.mode).map_err(CtlError::Usage))
+        .transpose()?;
+    if new.is_some() {
+        let old = without_portfolio(&ctx.dir, &file)?;
+        if !old.is_empty() {
+            return Err(CtlError::Failed(format!(
+                "{} does not read {PORTFOLIO_HOST}: this server is from before the portfolio \
+                 had a domain. Run `fpostctl update` first; nothing was changed",
+                old.join(" and ")
+            )));
+        }
+    }
+    let steps = new.as_deref().map(|h| next_steps(ctx, &file, h));
+    let result = |changed: bool| {
+        json!({
+            "portfolio_host": new,
+            "changed": changed,
+            "dns": steps.as_ref().map(|s| &s.dns),
+            "caddy": steps.as_ref().and_then(|s| s.caddy.as_ref()),
+        })
+    };
+    let show_steps = |ctx: &mut Ctx| {
+        let Some(steps) = steps.as_ref().filter(|_| ctx.ui.mode != Mode::Json) else {
+            return;
+        };
+        ctx.ui.info(&steps.dns);
+        if let Some(block) = &steps.caddy {
+            ctx.ui.info(
+                "Reverse proxy: send the name to the app with its own Host header. For Caddy \
+                 (put the address your proxy reaches the app at):",
+            );
+            ctx.ui.raw(block);
+        }
+    };
+    if new == now {
+        if ctx.ui.mode == Mode::Json {
+            ctx.ui.json(&result(false));
+        }
+        show_steps(ctx);
+        ctx.ui.outro_ok(&match &new {
+            Some(h) => format!("The portfolio's domain is already {h}: nothing to change"),
+            None => "The portfolio has no domain: nothing to change".into(),
+        });
+        return Ok(());
+    }
+    let before = env.to_string();
+    env.set(PORTFOLIO_HOST, new.as_deref().unwrap_or_default());
+    let after = env.to_string();
+    let caddy = file.proxy == Proxy::Caddy;
+    if ctx.dry_run {
+        ctx.ui.info("dry run: nothing is changed. Would write:");
+        let d = diff(".env", &before, &after);
+        ctx.ui.raw(&d);
+        if ctx.ui.mode == Mode::Json {
+            ctx.ui.json(&json!({
+                "dry_run": true,
+                "portfolio_host": new,
+                "diffs": [d],
+            }));
+        }
+        let more = if caddy {
+            " and a new caddy container"
+        } else {
+            ""
+        };
+        ctx.ui
+            .info(&format!("and start a new {APP} container{more}"));
+        return Ok(());
+    }
+    if let (None, Some(h)) = (&new, &now)
+        && !ctx.ui.confirm(
+            &format!("Take {h} away? Nobody can open the portfolio then; its content stays"),
+            false,
+        )?
+    {
+        ctx.ui.outro_ok("Nothing was changed");
+        return Ok(());
+    }
+    write_private(&ctx.dir.join(".env"), &after)?;
+    let c = Compose::new(ctx.r, &ctx.dir);
+    c.recreate(APP)?;
+    c.wait_healthy(APP, ctx.ui)?;
+    if caddy {
+        // Its configuration reads the name from its environment.
+        c.recreate("caddy")?;
+    }
+    if ctx.ui.mode == Mode::Json {
+        ctx.ui.json(&result(true));
+    }
+    show_steps(ctx);
+    ctx.ui.outro_ok(&match &new {
+        Some(h) => format!("The portfolio's domain is {h}. Publish the page in the admin"),
+        None => "The portfolio has no domain now".into(),
+    });
     Ok(())
 }
 
@@ -1160,5 +1323,177 @@ mod tests {
             CtlFile::load(&dir).unwrap().unwrap().publish,
             ["203.0.113.5:3000"]
         );
+    }
+
+    const CADDY_COMPOSE: &str = include_str!("../../deploy/docker-compose.yml");
+    const SPLIT: &str = include_str!("../../deploy/Caddyfile.split");
+    const HEALTHY: &str =
+        "{\"Service\":\"featherpost\",\"State\":\"running\",\"Health\":\"healthy\"}\n";
+
+    fn portfolio_run(
+        dir: &std::path::Path,
+        r: &FakeRunner,
+        domain: Option<&str>,
+        (mode, yes, dry_run): (Mode, bool, bool),
+    ) -> (Result<()>, crate::ui::Captured) {
+        let (mut ui, cap) = Ui::capture(mode, yes);
+        let mut ctx = Ctx {
+            dir: dir.to_path_buf(),
+            r,
+            ui: &mut ui,
+            dry_run,
+        };
+        let res = portfolio(
+            &mut ctx,
+            domain.filter(|d| *d != "none"),
+            domain == Some("none"),
+        );
+        (res, cap)
+    }
+
+    const PLAIN: (Mode, bool, bool) = (Mode::Plain, false, false);
+
+    fn env_of(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join(".env")).unwrap()
+    }
+
+    /// The test deployment with the bundled Caddy and today's files.
+    fn with_caddy(dir: &std::path::Path) {
+        good(dir);
+        std::fs::write(dir.join("docker-compose.yml"), CADDY_COMPOSE).unwrap();
+        std::fs::write(dir.join("Caddyfile.split"), SPLIT).unwrap();
+    }
+
+    fn recreated(r: &FakeRunner) -> Vec<String> {
+        r.calls()
+            .iter()
+            .filter_map(|c| {
+                c.split_once("--force-recreate ")
+                    .map(|(_, s)| s.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn portfolio_sets_shows_and_removes_the_domain() {
+        let (_t, dir) = deployment(5);
+        with_caddy(&dir);
+        let r = FakeRunner::new();
+        r.on(&format!("{P} "), out(0, HEALTHY, ""));
+        let (res, cap) = portfolio_run(&dir, &r, None, PLAIN);
+        res.unwrap();
+        assert!(cap.out().contains("has no domain"), "{}", cap.out());
+
+        let (res, cap) = portfolio_run(&dir, &r, Some("Me.Example"), PLAIN);
+        res.unwrap();
+        assert!(env_of(&dir).contains("PORTFOLIO_HOST=me.example\n"));
+        assert_eq!(recreated(&r), ["featherpost", "caddy"]);
+        assert!(cap.out().contains("point me.example to this server"));
+        assert!(!cap.out().contains("reverse_proxy"), "{}", cap.out());
+
+        // Again: nothing restarts.
+        let (res, _) = portfolio_run(&dir, &r, Some("me.example"), PLAIN);
+        res.unwrap();
+        assert_eq!(recreated(&r).len(), 2);
+        let (res, cap) = portfolio_run(&dir, &r, None, (Mode::Json, false, false));
+        res.unwrap();
+        let v: serde_json::Value = serde_json::from_str(cap.out().trim()).unwrap();
+        assert_eq!(v["portfolio_host"], "me.example");
+
+        // Taking it away asks first.
+        let (res, _) = portfolio_run(&dir, &r, Some("none"), PLAIN);
+        assert!(matches!(res, Err(CtlError::Usage(_))), "{res:?}");
+        assert!(env_of(&dir).contains("PORTFOLIO_HOST=me.example\n"));
+        let (res, _) = portfolio_run(&dir, &r, Some("none"), (Mode::Plain, true, false));
+        res.unwrap();
+        assert!(
+            env_of(&dir).contains("PORTFOLIO_HOST=\n"),
+            "{}",
+            env_of(&dir)
+        );
+        assert_eq!(recreated(&r).len(), 4);
+    }
+
+    #[test]
+    fn portfolio_with_an_own_proxy_prints_its_site() {
+        let (_t, dir) = deployment(5);
+        good(&dir);
+        no_proxy(&dir);
+        let mut file = CtlFile::load(&dir).unwrap().unwrap();
+        file.publish = vec!["10.0.0.5:3000".into()];
+        file.save(&dir).unwrap();
+        let r = FakeRunner::new();
+        r.on(&format!("{P} "), out(0, HEALTHY, ""));
+        let (res, cap) = portfolio_run(&dir, &r, Some("me.example"), PLAIN);
+        res.unwrap();
+        assert_eq!(recreated(&r), ["featherpost"]);
+        let o = cap.out();
+        assert!(o.contains("the server your reverse proxy runs on"), "{o}");
+        assert!(
+            o.contains("me.example {\n\treverse_proxy 10.0.0.5:3000\n}"),
+            "{o}"
+        );
+    }
+
+    #[test]
+    fn portfolio_refuses_bad_names_old_servers_and_dry_runs_write_nothing() {
+        let (_t, dir) = deployment(5);
+        with_caddy(&dir);
+        let r = FakeRunner::new();
+        let before = env_of(&dir);
+        for bad in [
+            "me",
+            "https://me.example",
+            "me.example/x",
+            "10.0.0.5",
+            "me.example:80",
+        ] {
+            let (res, _) = portfolio_run(&dir, &r, Some(bad), PLAIN);
+            assert!(matches!(res, Err(CtlError::Usage(_))), "{bad}: {res:?}");
+        }
+        let (res, _) = portfolio_run(&dir, &r, Some("Admin.example"), PLAIN);
+        assert!(
+            matches!(res, Err(CtlError::Usage(ref m)) if m.contains("ADMIN_HOST")),
+            "{res:?}"
+        );
+        let (res, cap) = portfolio_run(&dir, &r, Some("me.example"), (Mode::Plain, false, true));
+        res.unwrap();
+        assert!(
+            cap.out().contains("+PORTFOLIO_HOST=me.example"),
+            "{}",
+            cap.out()
+        );
+        std::fs::write(dir.join("Caddyfile.split"), "blog.example {}\n").unwrap();
+        let (res, _) = portfolio_run(&dir, &r, Some("me.example"), PLAIN);
+        let err = res.unwrap_err().to_string();
+        assert!(
+            err.contains("Caddyfile.split") && err.contains("fpostctl update"),
+            "{err}"
+        );
+        assert_eq!(env_of(&dir), before);
+        assert!(r.calls().is_empty(), "{:?}", r.calls());
+    }
+
+    /// A bad name stops the app, so it is an error; a good one is not asked for `/healthz`:
+    /// a missing DNS record must never fail an update.
+    #[test]
+    fn check_reads_the_portfolio_domain_and_does_not_ask_it() {
+        let (_t, dir) = deployment(5);
+        with_caddy(&dir);
+        let r = FakeRunner::new();
+        script_ok(&r);
+        let base = env_of(&dir);
+        let set = |h: &str| {
+            std::fs::write(dir.join(".env"), format!("{base}PORTFOLIO_HOST={h}\n")).unwrap()
+        };
+        set("me.example");
+        let (res, cap) = ctx_run(dir.clone(), &r, Mode::Plain);
+        res.unwrap_or_else(|e| panic!("{e}\n{}", cap.out()));
+        for bad in ["blog.example", "me.example/cv"] {
+            set(bad);
+            let (res, cap) = ctx_run(dir.clone(), &r, Mode::Plain);
+            assert!(res.is_err(), "{bad}");
+            assert!(cap.out().contains("PORTFOLIO_HOST"), "{}", cap.out());
+        }
     }
 }

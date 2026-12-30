@@ -309,6 +309,46 @@ impl EnvFile {
         out
     }
 
+    /// `name` as the portfolio's domain, in lower case, by the server's own rules: a domain
+    /// name, and none of the hosts of `mode`.
+    pub fn portfolio_host(
+        &self,
+        name: &str,
+        mode: DeployMode,
+    ) -> std::result::Result<String, String> {
+        let host = name.trim().to_ascii_lowercase();
+        let label = |l: &str| {
+            (1..=63).contains(&l.len())
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        let last = host.rsplit('.').next().unwrap_or_default();
+        if host.len() > 253
+            || !host.contains('.')
+            || !host.split('.').all(label)
+            || last.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(format!(
+                "`{name}` is not a domain such as me.example.com (no https://, port or path; \
+                 other letters than a-z as xn--...)"
+            ));
+        }
+        let keys: &[&str] = match mode {
+            DeployMode::Split => &["PUBLIC_HOST", "ADMIN_HOST", "PAGES_HOST"],
+            DeployMode::Single => &["PUBLIC_HOST"],
+        };
+        match keys
+            .iter()
+            .find(|k| self.get(k).is_some_and(|h| h.eq_ignore_ascii_case(&host)))
+        {
+            Some(key) => Err(format!(
+                "`{host}` is already {key}: the portfolio needs its own"
+            )),
+            None => Ok(host),
+        }
+    }
+
     /// Check the values against the deployment `mode` and `proxy`.
     pub fn check(&self, mode: DeployMode, proxy: Proxy) -> Vec<Finding> {
         let mut out = Vec::new();
@@ -365,6 +405,16 @@ impl EnvFile {
                 add(Level::Error, key, format!("must differ from {other}"));
             }
             seen.push((h, key));
+        }
+
+        if let Some(h) = val(PORTFOLIO_HOST)
+            && let Err(why) = self.portfolio_host(&h, mode)
+        {
+            add(
+                Level::Error,
+                PORTFOLIO_HOST,
+                format!("{why}: the app does not start with it"),
+            );
         }
 
         match (val("SESSION_SECRET"), val("SESSION_SECRET_FILE")) {
@@ -432,6 +482,9 @@ impl EnvFile {
         out
     }
 }
+
+/// The key of the portfolio's own domain.
+pub const PORTFOLIO_HOST: &str = "PORTFOLIO_HOST";
 
 impl fmt::Display for EnvFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

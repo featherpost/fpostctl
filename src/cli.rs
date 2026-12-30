@@ -149,4 +149,13 @@ pub enum ConfigCmd {
         #[arg(long)]
         allow_public: bool,
     },
+    /// Show or set the portfolio's own domain, the only place readers can open it.
+    Portfolio {
+        /// The domain, such as me.example.com. Without it, show the one that is set.
+        #[arg(value_name = "DOMAIN")]
+        domain: Option<String>,
+        /// Take the domain away: nobody can open the portfolio then. Nothing stored changes.
+        #[arg(long, conflicts_with = "domain")]
+        none: bool,
+    },
 }

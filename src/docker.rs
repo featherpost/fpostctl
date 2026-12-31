@@ -146,14 +146,21 @@ impl<'a> Compose<'a> {
             .map(drop)
     }
 
-    /// Why the running Caddy cannot read its configuration as the files are now, or `None`.
-    /// Caddy keeps what it read at its start, so a wrong line shows only in the next
-    /// container. A Caddy that does not run cannot be asked: `None`.
+    /// Why a new Caddy container could not start with the files as they are, or `None`. The
+    /// running one cannot tell: it keeps what it read at its start, and a Caddyfile that was
+    /// replaced since is not the one it has.
     pub fn caddy_refuses(&self) -> Result<Option<String>> {
-        let out = self.exec(
+        let out = self.r.run(&self.cmd(&[
+            "run",
+            "--rm",
+            "--no-deps",
+            "-T",
             "caddy",
-            &["caddy", "validate", "--config", "/etc/caddy/Caddyfile"],
-        )?;
+            "caddy",
+            "validate",
+            "--config",
+            "/etc/caddy/Caddyfile",
+        ]))?;
         if out.code == 0 {
             return Ok(None);
         }
@@ -161,13 +168,6 @@ impl<'a> Compose<'a> {
             "" => out.stdout.trim(),
             err => err,
         };
-        // Docker's words for a container that cannot be asked.
-        if ["is not running", "is restarting"]
-            .iter()
-            .any(|s| said.contains(s))
-        {
-            return Ok(None);
-        }
         Ok(Some(caddy_error(said).unwrap_or_else(|| said.to_string())))
     }
 

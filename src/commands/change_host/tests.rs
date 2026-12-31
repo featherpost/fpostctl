@@ -738,19 +738,26 @@ fn a_caddyfile_that_caddy_cannot_read_stops_the_change_before_it_starts() {
     assert!(started(&r).is_empty());
 }
 
-/// Nothing to ask then, and the change may be what gets Caddy going again.
+/// The running container may still hold a file that was replaced since, or none at all, so a
+/// new one is asked: it sees the files as they are.
 #[test]
-fn a_caddy_that_does_not_run_cannot_be_asked_and_does_not_stop_the_change() {
-    for said in [
-        "service \"caddy\" is not running\n",
-        "Error response from daemon: Container 1f is restarting, wait until the container is running\n",
-    ] {
-        let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
-        let r = rig(&dir);
-        r.on("caddy validate", out(1, "", said));
-        let (res, cap) = go(&dir, &r, &rename());
-        assert!(res.is_ok(), "{res:?} {}", cap.out());
-    }
+fn a_new_container_reads_the_caddyfile_not_the_running_one() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let r = rig(&dir);
+    r.on(
+        "exec -T caddy",
+        out(1, "", "Error: reading config from file: no such file\n"),
+    );
+    let (res, cap) = go(&dir, &r, &rename());
+    assert!(res.is_ok(), "{res:?} {}", cap.out());
+    let asked = r.events().iter().position(|e| {
+        e.contains("run --rm --no-deps -T caddy caddy validate --config /etc/caddy/Caddyfile")
+    });
+    let first_start = r
+        .events()
+        .iter()
+        .position(|e| e.contains("--force-recreate"));
+    assert!(asked.is_some() && asked < first_start, "{:?}", r.events());
 }
 
 /// No host can be asked, so only Caddy's container can tell.

@@ -1118,7 +1118,7 @@ mod tests {
         std::fs::write(dir.join("Caddyfile.split"), "blog.example {}\n").unwrap();
         let r = FakeRunner::new();
         r.on(
-            &format!("{P} {} exec -T caddy", dir.display()),
+            &format!("{P} {} run --rm --no-deps -T caddy", dir.display()),
             out(1, "", "Error: bad directive"),
         );
         r.on(&format!("{P} "), out(0, CADDY_PS, ""));

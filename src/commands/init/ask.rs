@@ -170,10 +170,14 @@ pub(super) fn ask_quick(
     agree(env, "DEPLOY_MODE", mode.as_str())?;
     let data_path = data_in(&ctx.dir)?;
     // Nobody is asked for this folder here: say now what is wrong with it, before the questions.
-    let used = env
-        .and_then(|e| e.get("DATA_PATH"))
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| data_path.clone());
+    let used = match env {
+        Some(env) if env.get("DATA_PATH").is_some_and(|p| !p.is_empty()) => {
+            std::path::absolute(crate::commands::data_path(env, &ctx.dir))?
+                .display()
+                .to_string()
+        }
+        _ => data_path.clone(),
+    };
     valid_data_path(&used).map_err(|why| {
         CtlError::Usage(t!(
             en: "the data cannot be in {used}: {why}. Nothing was changed. Name another deployment folder with --dir",

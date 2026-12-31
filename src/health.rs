@@ -72,7 +72,18 @@ pub(crate) fn check_hosts_again(
 fn answers_here(r: &dyn Runner, host: &str, here: &OnceCell<Vec<IpAddr>>) -> Option<HttpResp> {
     let resp = r.http_get_here(&format!("https://{host}/healthz")).ok()?;
     let right = (200..300).contains(&resp.status);
-    let points_here = || dns::state(r, host, here.get_or_init(|| dns::here(r))) == HostDns::Here;
+    let points_here = || {
+        let ours = here.get().cloned().unwrap_or_else(|| {
+            let ours = dns::here(r);
+            // Without a public address the service may have failed: look again next time.
+            if dns::public_ipv4(&ours).is_some() {
+                let _ = here.set(ours.clone());
+            }
+            ours
+        });
+        dns::forget_cached(r);
+        dns::state(r, host, &ours) == HostDns::Here
+    };
     (right && points_here()).then_some(resp)
 }
 
@@ -208,5 +219,27 @@ mod tests {
         // An answer is an answer.
         let got = asked_here(resp(502, 8), "203.0.113.7");
         assert_eq!((got.ok, got.here_only), (false, false));
+    }
+
+    #[test]
+    fn a_failed_look_for_the_public_address_is_tried_again() {
+        let r = FakeRunner::new();
+        r.on_http("https://blog.example/healthz", Err("timeout".into()));
+        r.on_http("here https://blog.example/healthz", resp(200, 3));
+        r.on_http("https://api.ipify.org", Err("timeout".into()));
+        r.on_http(
+            "https://api.ipify.org",
+            Ok(HttpResp {
+                status: 200,
+                body: "203.0.113.7".into(),
+                millis: 1,
+            }),
+        );
+        r.on_resolve("blog.example", vec!["203.0.113.7".parse().unwrap()]);
+        let (hosts, here) = (["blog.example".to_string()], OnceCell::new());
+        let ok = || check_hosts_again(&r, &hosts, Proxy::Caddy, &here)[0].ok;
+        assert_eq!([ok(), ok(), ok()], [false, true, true]);
+        let asked = r.calls().iter().filter(|c| c.contains("ipify")).count();
+        assert_eq!(asked, 2);
     }
 }

@@ -191,11 +191,26 @@ fn without_network(r: &dyn Runner, dir: &Path) -> Result<Option<Temporary>> {
         caddy.remove(key);
     }
     caddy.insert("network_mode".into(), "none".into());
+    // The names of the secrets and configs that Caddy itself uses.
+    let used = ["secrets", "configs"].map(|kind| {
+        let list = caddy.get(kind).and_then(|v| v.as_array());
+        let names = list
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v["source"].as_str());
+        (kind, names.map(String::from).collect::<Vec<_>>())
+    });
     if let Some(services) = config["services"].as_object_mut() {
         services.retain(|name, _| name == "caddy");
     }
     if let Some(all) = config.as_object_mut() {
-        all.retain(|key, _| matches!(key.as_str(), "name" | "services" | "volumes"));
+        for (kind, names) in &used {
+            if let Some(defined) = all.get_mut(*kind).and_then(|v| v.as_object_mut()) {
+                defined.retain(|name, _| names.contains(name));
+            }
+        }
+        let kept = ["name", "services", "volumes", "secrets", "configs"];
+        all.retain(|key, _| kept.contains(&key.as_str()));
     }
     let file = Temporary(std::path::absolute(dir)?.join(NO_NETWORK));
     files::replace(&file.0, config.to_string().as_bytes(), Some(0o600))?;
@@ -349,7 +364,9 @@ mod tests {
         let r = FakeRunner::new();
         let config = r#"{"name":"blog","networks":{"default":{}},"services":{
             "featherpost":{"environment":{"SESSION_SECRET":"hush"}},
-            "caddy":{"image":"caddy","ports":[],"networks":{"default":{}}}}}"#;
+            "caddy":{"image":"caddy","ports":[],"networks":{"default":{}},
+                "secrets":[{"source":"token"}]}},
+            "secrets":{"token":{"file":"/t"},"other":{"file":"/o"}}}"#;
         r.on(
             "docker compose",
             Out {
@@ -363,7 +380,10 @@ mod tests {
         let written: serde_json::Value = serde_json::from_str(&text).unwrap();
         let want = serde_json::json!({
             "name": "blog",
-            "services": { "caddy": { "image": "caddy", "network_mode": "none" } },
+            "services": { "caddy": {
+                "image": "caddy", "network_mode": "none", "secrets": [{ "source": "token" }],
+            } },
+            "secrets": { "token": { "file": "/t" } },
         });
         assert_eq!(written, want);
         // Stopped before it could clean up.

@@ -1844,6 +1844,17 @@ fn quick_refuses_a_folder_the_data_cannot_be_in_before_its_questions() {
 }
 
 #[test]
+fn quick_takes_a_relative_data_folder_of_an_existing_env() {
+    let (_t, dir) = tempdir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(".env"), "DATA_PATH=./data\n").unwrap();
+    let r = machine(&dir, &["v0.4.2"]);
+    let mut s = script(&["Quick", "blog.example", "me@blog.example"]);
+    let (res, cap) = go(&dir, &r, false, &mut s);
+    assert!(res.is_ok(), "{res:?} {}", cap.out());
+}
+
+#[test]
 fn quick_offers_the_values_of_an_existing_env_and_of_earlier_answers() {
     let (_t, dir) = tempdir();
     stopped_at(&dir, 1);

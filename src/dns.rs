@@ -142,7 +142,7 @@ fn in_any(ip: &IpAddr, ranges: &[&str]) -> bool {
 }
 
 /// The first IPv4 address that the internet can reach.
-fn public_ipv4(ips: &[IpAddr]) -> Option<IpAddr> {
+pub(crate) fn public_ipv4(ips: &[IpAddr]) -> Option<IpAddr> {
     ips.iter()
         .find(|ip| ip.is_ipv4() && !in_any(ip, &NOT_PUBLIC))
         .copied()
@@ -338,7 +338,7 @@ fn watch(r: &dyn Runner, ui: &mut Ui, hosts: &[String], here: &[IpAddr]) -> Vec<
 
 /// Makes this machine forget that a name did not resolve. Not every machine has `resolvectl`,
 /// and waiting works without it, only slower.
-fn forget_cached(r: &dyn Runner) {
+pub(crate) fn forget_cached(r: &dyn Runner) {
     let _ = r.run(&cmd("resolvectl", &["flush-caches"]));
 }
 

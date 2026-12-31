@@ -183,11 +183,20 @@ fn missing(ctx: &Ctx, file: &CtlFile, name: &str) -> String {
         vi: "không có tệp này: hãy tải bản gốc, {url}, rồi lưu vào thư mục cài đặt với tên {name}. Bản gốc không có những chỗ bạn đã tự sửa"
     );
     // What fpostctl itself adds to the original.
-    if name == "docker-compose.yml" && (file.network.is_some() || !file.publish.is_empty()) {
-        said += &t!(
-            en: ", nor the shared Docker network and the extra addresses that you chose for this blog",
-            vi: ", cũng không có Docker network dùng chung và các địa chỉ mở thêm mà bạn đã chọn cho blog này"
-        );
+    if name == "docker-compose.yml" {
+        if let Some(network) = &file.network {
+            said += &t!(
+                en: ". Nor is it on the shared Docker network {network}",
+                vi: ". Bản gốc cũng không vào Docker network dùng chung {network}"
+            );
+        }
+        if !file.publish.is_empty() {
+            let list = file.publish.join(", ");
+            said += &t!(
+                en: ". Nor does it open the blog on {list}",
+                vi: ". Bản gốc cũng không mở blog ở {list}"
+            );
+        }
     }
     said
 }

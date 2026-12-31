@@ -10,8 +10,8 @@ use super::init::ask::{ask_host, normalise_host, valid_host};
 use super::init::{FIRST_ANSWER_WAIT, finish_step};
 use super::rollback::custom_image;
 use super::{
-    Ask, Ctx, Terminal, hosts, read_env, refuse_unreadable_caddyfile, update, wait_for_hosts,
-    wait_for_hosts_within,
+    Answered, Ask, Ctx, Terminal, hosts, read_env, refuse_unreadable_caddyfile, update,
+    wait_for_hosts, wait_for_hosts_within,
 };
 use crate::address::{
     self, Addresses, OldAddress, redirects_by_hand, with_current_redirects, with_redirects,
@@ -982,6 +982,16 @@ fn reach(ctx: &mut Ctx, names: &[String], skipped: &[String], proxy: Proxy, firs
     let silent = wait(&sure);
     if silent.is_none() && wait(&unsure).is_some() {
         let checks = check_hosts(ctx.r, &unsure, proxy);
+        let answered = Answered {
+            here_only: checks
+                .iter()
+                .filter(|h| h.here_only)
+                .map(|h| h.host.clone())
+                .collect(),
+            ..Default::default()
+        };
+        answered.tell(ctx.ui);
+        here_only.extend(answered.here_only);
         let silent = checks.into_iter().filter(|h| !h.ok).map(|h| h.host);
         unchecked.silent = silent.collect();
     }

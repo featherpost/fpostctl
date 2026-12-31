@@ -2,6 +2,7 @@
 
 use crate::VERSION;
 use crate::error::{CtlError, Result};
+use crate::i18n::{self, LANG_ENV};
 use crate::runner::{Cmd, Runner, cmd};
 use crate::ui::Ui;
 
@@ -35,7 +36,8 @@ fn parse_version(stdout: &str) -> Option<&str> {
     stdout.split_whitespace().nth(1)
 }
 
-/// Run `fpostctl <argv>` on `host` over `ssh -t`; the value is the remote exit code.
+/// Run `fpostctl <argv>` on `host` over `ssh -t`, in this run's language; the value is the
+/// remote exit code.
 pub fn forward(r: &dyn Runner, ui: &mut Ui, host: &str, argv: &[String]) -> Result<i32> {
     if host.is_empty() || host.starts_with('-') {
         return Err(CtlError::Usage(format!("not an SSH target: {host:?}")));
@@ -64,7 +66,14 @@ pub fn forward(r: &dyn Runner, ui: &mut Ui, host: &str, argv: &[String]) -> Resu
             }));
         }
     }
-    let mut args: Vec<String> = vec!["-t".into(), host.into(), "fpostctl".into()];
+    let lang = format!("{LANG_ENV}={}", i18n::lang().as_str());
+    let mut args: Vec<String> = vec![
+        "-t".into(),
+        host.into(),
+        "env".into(),
+        lang,
+        "fpostctl".into(),
+    ];
     args.extend(remote_args(argv));
     Ok(r.run_attached(&Cmd {
         program: "ssh".into(),
@@ -98,7 +107,7 @@ mod tests {
             "ssh me@h fpostctl --version",
             out(0, &format!("fpostctl {VERSION}\n"), ""),
         );
-        r.on("ssh -t me@h fpostctl", out(3, "", ""));
+        r.on("ssh -t me@h env FPOSTCTL_LANG=en fpostctl", out(3, "", ""));
         let (mut ui, cap) = Ui::capture(Mode::Plain, false);
         let argv = s(&["--host", "me@h", "logs", "--since=1h", "--dir", "/a b"]);
         assert_eq!(forward(&r, &mut ui, "me@h", &argv).unwrap(), 3);
@@ -106,7 +115,7 @@ mod tests {
             r.calls(),
             [
                 "ssh me@h fpostctl --version",
-                "ssh -t me@h fpostctl 'logs' '--since=1h' '--dir' '/a b'"
+                "ssh -t me@h env FPOSTCTL_LANG=en fpostctl 'logs' '--since=1h' '--dir' '/a b'"
             ]
         );
         assert_eq!(cap.out(), "");
@@ -120,7 +129,7 @@ mod tests {
     fn forward_warns_on_version_mismatch() {
         let r = FakeRunner::new();
         r.on("ssh h fpostctl --version", out(0, "fpostctl 9.9.9\n", ""));
-        r.on("ssh -t h fpostctl", out(0, "", ""));
+        r.on("ssh -t h env FPOSTCTL_LANG=en fpostctl", out(0, "", ""));
         let (mut ui, cap) = Ui::capture(Mode::Plain, false);
         assert_eq!(forward(&r, &mut ui, "h", &s(&["status"])).unwrap(), 0);
         let text = cap.out();

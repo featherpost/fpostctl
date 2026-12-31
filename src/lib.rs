@@ -1,5 +1,9 @@
 //! `fpostctl`: deploy and operate a Featherpost server with Docker Compose.
 
+// First, so that `t!` is in scope in every module below.
+#[macro_use]
+pub mod i18n;
+
 pub mod cli;
 pub mod commands;
 pub mod dir;

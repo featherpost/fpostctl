@@ -216,6 +216,7 @@ mod tests {
             keep_snapshots: 5,
             publish: Vec::new(),
             network: None,
+            lang: None,
             init_step: None,
             answers: None,
             state: None,

@@ -136,6 +136,7 @@ pub(crate) fn flow(
         keep_snapshots: existing.as_ref().map_or(5, |f| f.keep_snapshots),
         publish: answers.publish.clone(),
         network: answers.network.clone(),
+        lang: existing.as_ref().and_then(|f| f.lang),
         init_step: Some(done.max(1)),
         answers: Some(answers.clone()),
         state: None,

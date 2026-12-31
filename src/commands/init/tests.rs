@@ -212,6 +212,7 @@ fn stopped_at(dir: &Path, step: u8) {
         keep_snapshots: 5,
         publish: Vec::new(),
         network: None,
+        lang: None,
         init_step: Some(step),
         answers: Some(answers(dir)),
         state: None,

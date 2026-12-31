@@ -14,6 +14,7 @@ use fp_ctl::commands::{
 };
 use fp_ctl::dir::Source;
 use fp_ctl::error::{CtlError, Result, exit_code};
+use fp_ctl::i18n;
 use fp_ctl::runner::SystemRunner;
 use fp_ctl::ui::{Mode, Ui};
 
@@ -138,6 +139,11 @@ fn exit_byte(code: i32) -> u8 {
 }
 
 fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    i18n::set(i18n::for_argv(&argv));
     let cli = Cli::parse();
     match run(cli) {
         Ok(code) => ExitCode::from(code),

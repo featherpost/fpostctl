@@ -5,6 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CtlError, Result};
+use crate::i18n::Lang;
 use crate::types::{Channel, DeployMode, Proxy};
 
 /// The file name inside the deployment folder.
@@ -70,6 +71,9 @@ pub struct CtlFile {
     /// `docker-compose.yml` by `init` and `update`; `None` for the project's own network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+    /// The language of fpostctl's messages; `None` to follow the locale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<Lang>,
     pub init_step: Option<u8>,
     pub answers: Option<InitAnswers>,
     pub state: Option<RunState>,
@@ -133,6 +137,7 @@ mod tests {
             keep_snapshots: 5,
             publish: Vec::new(),
             network: None,
+            lang: None,
             init_step: Some(3),
             answers: Some(InitAnswers {
                 mode: DeployMode::Split,
@@ -188,6 +193,25 @@ mod tests {
         );
         sample().save(dir.path()).unwrap();
         assert!(require(dir.path()).unwrap().state.is_some());
+    }
+
+    #[test]
+    fn a_file_without_a_language_loads_as_none() {
+        let text = "proxy = \"caddy\"\nmode = \"split\"\nchannel = \"stable\"\n";
+        let file: CtlFile = toml::from_str(text).unwrap();
+        assert_eq!(file.lang, None);
+        assert!(!toml::to_string(&file).unwrap().contains("lang"));
+    }
+
+    #[test]
+    fn the_language_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = sample();
+        file.lang = Some(Lang::Vi);
+        file.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(text.contains("\nlang = \"vi\"\n"), "{text}");
+        assert_eq!(CtlFile::load(dir.path()).unwrap(), Some(file));
     }
 
     #[test]

@@ -154,6 +154,7 @@ pub(crate) mod testutil {
             keep_snapshots: keep,
             publish: Vec::new(),
             network: None,
+            lang: None,
             init_step: None,
             answers: None,
             state: Some(RunState {

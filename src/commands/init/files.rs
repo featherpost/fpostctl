@@ -64,6 +64,14 @@ fn replaces(key: &str, old: &str, answer: &str) -> bool {
     }
 }
 
+/// Writes `value`, unless the line already holds it: a rewritten line loses its comment,
+/// indentation and quotes.
+fn set_if_changed(env: &mut EnvFile, key: &str, value: &str) {
+    if env.get(key).as_deref() != Some(value) {
+        env.set(key, value);
+    }
+}
+
 /// Step 4: `.env` and the template files. A `.env` already there keeps its values, except
 /// those the answers replace (see [`replaces`], and `TRUSTED_PROXIES`) and the version;
 /// missing keys are added.
@@ -100,7 +108,7 @@ pub(super) fn write_files(ctx: &mut Ctx, a: &InitAnswers, version: &str, tag: &s
                     ));
                 }
             }
-            _ => env.set(key, &value),
+            _ => set_if_changed(&mut env, key, &value),
         }
     }
     // TRUSTED_PROXIES follows the answers, also over an existing .env: a value left from
@@ -132,7 +140,7 @@ pub(super) fn write_files(ctx: &mut Ctx, a: &InitAnswers, version: &str, tag: &s
     if !has("SESSION_SECRET") && !has("SESSION_SECRET_FILE") {
         env.set("SESSION_SECRET", &new_secret()?);
     }
-    env.set("FEATHERPOST_VERSION", version);
+    set_if_changed(&mut env, "FEATHERPOST_VERSION", version);
     write_private(&path, &env.to_string())?;
     templates::apply(&ctx.dir, &plan)?;
     ctx.ui.step_ok(

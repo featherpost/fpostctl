@@ -2201,3 +2201,25 @@ fn a_wrong_host_name_is_explained() {
         "{said}"
     );
 }
+
+#[test]
+fn lines_of_env_that_already_hold_the_answer_stay_as_they_are() {
+    let (_t, dir) = tempdir();
+    let kept = [
+        "PUBLIC_HOST=blog.example # main",
+        "  ACME_EMAIL=\"me@blog.example\"  # for the certificate",
+        "FEATHERPOST_VERSION='0.4.2' # current",
+    ];
+    std::fs::write(
+        dir.join(".env"),
+        format!("DEPLOY_MODE=single\n{}\n", kept.join("\n")),
+    )
+    .unwrap();
+    let r = machine(&dir, &["v0.4.2"]);
+    let (res, _cap) = go(&dir, &r, false, &mut script(&["Quick", "", ""]));
+    res.unwrap();
+    let env = std::fs::read_to_string(dir.join(".env")).unwrap();
+    for line in kept {
+        assert!(env.lines().any(|l| l == line), "{line}: {env}");
+    }
+}

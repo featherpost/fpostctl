@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use std::time::Duration;
 
+use crate::docker::Compose;
 use crate::envfile::EnvFile;
-use crate::error::Result;
+use crate::error::{CtlError, Result};
 use crate::files::cannot_read;
 use crate::health::check_hosts;
 use crate::runner::Runner;
@@ -90,6 +91,18 @@ impl Ask for Terminal {
         validate: Validate,
     ) -> Result<String> {
         ui.input_optional(prompt, default, validate)
+    }
+}
+
+/// Before Caddy gets a new container: an error when it could not start with the files as they
+/// are. Putting the old files back would not help then, since the wrong line was there before.
+pub(crate) fn refuse_unreadable_caddyfile(ctx: &Ctx) -> Result<()> {
+    match Compose::new(ctx.r, &ctx.dir).caddy_refuses()? {
+        None => Ok(()),
+        Some(why) => Err(CtlError::Failed(t!(
+            en: "Caddy cannot read its configuration: {why}\nNothing was changed. The blog still runs with what Caddy read before. Correct that line (your own lines are in the folder caddy.d), then run the command again",
+            vi: "Caddy không đọc được cấu hình: {why}\nChưa có gì thay đổi. Blog vẫn chạy với cấu hình Caddy đã đọc trước đó. Hãy sửa dòng đó (các dòng bạn tự thêm nằm trong thư mục caddy.d), rồi chạy lại lệnh"
+        ))),
     }
 }
 

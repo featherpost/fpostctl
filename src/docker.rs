@@ -146,6 +146,31 @@ impl<'a> Compose<'a> {
             .map(drop)
     }
 
+    /// Why the running Caddy cannot read its configuration as the files are now, or `None`.
+    /// Caddy keeps what it read at its start, so a wrong line shows only in the next
+    /// container. A Caddy that does not run cannot be asked: `None`.
+    pub fn caddy_refuses(&self) -> Result<Option<String>> {
+        let out = self.exec(
+            "caddy",
+            &["caddy", "validate", "--config", "/etc/caddy/Caddyfile"],
+        )?;
+        if out.code == 0 {
+            return Ok(None);
+        }
+        let said = match out.stderr.trim() {
+            "" => out.stdout.trim(),
+            err => err,
+        };
+        // Docker's words for a container that cannot be asked.
+        if ["is not running", "is restarting"]
+            .iter()
+            .any(|s| said.contains(s))
+        {
+            return Ok(None);
+        }
+        Ok(Some(caddy_error(said).unwrap_or_else(|| said.to_string())))
+    }
+
     /// `--all` so a container that exited shows as such instead of as missing.
     pub fn health(&self, service: &str) -> Result<Health> {
         let out = self.run_ok(&["ps", "--all", "--format", "json", service])?;
@@ -285,6 +310,26 @@ impl<'a> Compose<'a> {
         rest.extend_from_slice(args);
         Ok(self.r.run(&self.cmd(&rest))?)
     }
+}
+
+/// The last error in what Caddy printed: the message of its JSON log line, or the text after
+/// `Error:`. `None` when there is neither.
+fn caddy_error(said: &str) -> Option<String> {
+    said.lines().rev().find_map(|line| {
+        let line = line.trim();
+        if let Some(text) = line.strip_prefix("Error:") {
+            return Some(text.trim().to_string());
+        }
+        let log: serde_json::Value = serde_json::from_str(line).ok()?;
+        if log["level"] != "error" {
+            return None;
+        }
+        let msg = log["msg"].as_str()?;
+        Some(match log["error"].as_str() {
+            Some(error) => format!("{msg}: {error}"),
+            None => msg.to_string(),
+        })
+    })
 }
 
 /// Reads `docker compose ps --format json`: one object per line, or one array (older Compose).

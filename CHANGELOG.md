@@ -32,6 +32,8 @@ changes ship in 0.1.0-rc.6.
   address (`single`) and three (`split`). It asks, or takes `--mode`, `--public-host`,
   `--admin-host` and `--pages-host`; shows what changes and what is left to do; waits until
   the new names point to the server; and puts everything back when the blog does not answer.
+  It stops before it changes anything when Caddy could not start with the files as they are,
+  such as after a typo in `caddy.d`; `config portfolio` does the same.
   The bundled Caddy redirects the old addresses (302) until `--forget-redirects`. While a
   change is unfinished, `update`, `rollback`, `restore`, `config portfolio` and
   `config publish` refuse until `change-host` has put the old addresses back, and `status`

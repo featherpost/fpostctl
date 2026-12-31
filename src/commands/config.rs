@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use super::{Ctx, hosts, read_env};
+use super::{Ctx, hosts, read_env, refuse_unreadable_caddyfile};
 use crate::address::{self, Addresses, with_redirects};
 use crate::docker::{APP, Compose, Health};
 use crate::envfile::{Finding, Level, PORTFOLIO_HOST, write_private};
@@ -178,18 +178,8 @@ fn findings_in(ctx: &Ctx, file: &CtlFile, env: &crate::envfile::EnvFile) -> Resu
             Ok(Health::Healthy | Health::Starting | Health::Unhealthy)
         );
         if running {
-            let exec = c.exec(
-                "caddy",
-                &["caddy", "validate", "--config", "/etc/caddy/Caddyfile"],
-            )?;
-            if exec.code != 0 {
-                let said = exec.stderr.trim();
-                let said = if said.is_empty() {
-                    exec.stdout.trim()
-                } else {
-                    said
-                };
-                out.push(finding(Level::Error, "caddy", said));
+            if let Some(why) = c.caddy_refuses()? {
+                out.push(finding(Level::Error, "caddy", why));
             }
         } else {
             out.push(finding(
@@ -887,6 +877,9 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
             .outro_ok(&t!(en: "Nothing was changed", vi: "Chưa có gì thay đổi"));
         return Ok(());
     }
+    if caddy {
+        refuse_unreadable_caddyfile(ctx)?;
+    }
     let state_before = std::fs::read(ctx.dir.join(FILE_NAME))?;
     // `.env` last: when this stops half way, the same command does the rest.
     if let Some(c) = &caddyfile {
@@ -1141,7 +1134,7 @@ mod tests {
         let o = cap.out();
         for want in [
             "docker-compose.yml",
-            "Error: bad directive",
+            "caddy: bad directive",
             "blog.example",
             "connection refused",
             "DEPLOY_MODE",
@@ -1946,6 +1939,32 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&used).unwrap(), SPLIT);
         let other = std::fs::read_to_string(dir.join("Caddyfile.split")).unwrap();
         assert_eq!(other, "# not in use\n");
+    }
+
+    #[test]
+    fn a_caddyfile_that_caddy_cannot_read_stops_the_portfolio_before_it_starts() {
+        let (_t, dir) = deployment(5);
+        let used = with_own_caddyfile(&dir);
+        let files = || [&used, &dir.join(".env")].map(|p| std::fs::read(p).unwrap());
+        let before = files();
+        let r = crate::commands::testutil::Rig::new(&dir);
+        r.fake.on(&format!("{P} "), out(0, HEALTHY, ""));
+        r.on(
+            "caddy validate",
+            out(
+                1,
+                "",
+                "Error: custom.caddy:5: unrecognized directive: heder\n",
+            ),
+        );
+        let (res, _) = portfolio_run(&dir, &r, Some("me.example"), PLAIN);
+        let m = res.unwrap_err().to_string();
+        assert!(
+            m.contains("directive: heder") && m.contains("Nothing was changed"),
+            "{m}"
+        );
+        assert_eq!(files(), before);
+        assert!(!r.events().iter().any(|e| e.contains("--force-recreate")));
     }
 
     #[test]

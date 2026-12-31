@@ -714,6 +714,45 @@ fn a_folder_docker_made_does_not_block_a_change() {
     assert!(new.is_file());
 }
 
+/// What the real Caddy prints for a wrong line in a file of `caddy.d/`.
+const CADDY_SAYS: &str = "{\"level\":\"info\",\"ts\":1.5,\"msg\":\"using config from file\"}\n\
+     {\"level\":\"error\",\"ts\":1.5,\"msg\":\"adapting config using caddyfile: \
+     /etc/caddy/custom/custom.caddy:5: unrecognized directive: heder\"}\n";
+
+/// Caddy still runs with what it read before the typo; a new container would not start.
+#[test]
+fn a_caddyfile_that_caddy_cannot_read_stops_the_change_before_it_starts() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let before = files(&dir);
+    let r = rig(&dir);
+    r.on("caddy validate", out(1, "", CADDY_SAYS));
+    let (res, _) = go(&dir, &r, &rename());
+    let m = failed(res);
+    assert!(
+        m.contains("custom.caddy:5: unrecognized directive: heder"),
+        "{m}"
+    );
+    assert!(m.contains("Nothing was changed"), "{m}");
+    assert!(!m.contains("level"), "Caddy's own log format: {m}");
+    assert_eq!(files(&dir), before);
+    assert!(started(&r).is_empty());
+}
+
+/// Nothing to ask then, and the change may be what gets Caddy going again.
+#[test]
+fn a_caddy_that_does_not_run_cannot_be_asked_and_does_not_stop_the_change() {
+    for said in [
+        "service \"caddy\" is not running\n",
+        "Error response from daemon: Container 1f is restarting, wait until the container is running\n",
+    ] {
+        let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+        let r = rig(&dir);
+        r.on("caddy validate", out(1, "", said));
+        let (res, cap) = go(&dir, &r, &rename());
+        assert!(res.is_ok(), "{res:?} {}", cap.out());
+    }
+}
+
 /// No host can be asked, so only Caddy's container can tell.
 #[test]
 fn a_caddy_that_does_not_start_puts_everything_back() {

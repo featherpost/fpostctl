@@ -9,7 +9,10 @@ use serde_json::json;
 use super::init::ask::{ask_host, normalise_host, valid_host};
 use super::init::{FIRST_ANSWER_WAIT, finish_step};
 use super::rollback::custom_image;
-use super::{Ask, Ctx, Terminal, hosts, read_env, update, wait_for_hosts, wait_for_hosts_within};
+use super::{
+    Ask, Ctx, Terminal, hosts, read_env, refuse_unreadable_caddyfile, update, wait_for_hosts,
+    wait_for_hosts_within,
+};
 use crate::address::{
     self, Addresses, OldAddress, redirects_by_hand, with_current_redirects, with_redirects,
 };
@@ -202,6 +205,9 @@ fn flow(
             vi: "{e}\nChưa có gì thay đổi"
         ))
     })?;
+    if file.proxy == Proxy::Caddy {
+        refuse_unreadable_caddyfile(ctx)?;
+    }
     let new = plan.new_names();
     // The names to go on with although nobody knows where they point.
     let skipped = if file.proxy == Proxy::None || new.is_empty() {

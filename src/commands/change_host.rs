@@ -17,6 +17,7 @@ use crate::dns::{self, DnsOutcome, NoPrompt};
 use crate::docker::{APP, Compose};
 use crate::envfile::{EnvFile, PORTFOLIO_HOST, write_private};
 use crate::error::{CtlError, Result};
+use crate::files;
 use crate::release;
 use crate::snapshot::caddyfile_in;
 use crate::state::{self, CHANGE_DIR, CtlFile};
@@ -108,12 +109,7 @@ fn flow(
     mut ask: Option<&mut dyn Ask>,
     confirm: &mut Confirm,
 ) -> Result<()> {
-    let mut file = state::require(&ctx.dir)?;
-    if let Some(st) = &file.state
-        && let Some(pending) = &st.pending_version
-    {
-        return Err(CtlError::Usage(update::unfinished(pending, st)));
-    }
+    // First: the change that did not finish may have left any of the files damaged.
     if undo::is_there(&ctx.dir) {
         ctx.ui.warn(&t!(
             en: "an earlier change of the blog's address did not finish",
@@ -127,7 +123,12 @@ fn flow(
             return Ok(());
         }
         continue_putting_back(ctx)?;
-        file = state::require(&ctx.dir)?;
+    }
+    let file = state::require(&ctx.dir)?;
+    if let Some(st) = &file.state
+        && let Some(pending) = &st.pending_version
+    {
+        return Err(CtlError::Usage(update::unfinished(pending, st)));
     }
 
     let env = read_env(&ctx.dir)?;
@@ -262,11 +263,22 @@ fn nothing_changed(ctx: &mut Ctx, file: &CtlFile, env: &EnvFile) {
         .outro(&t!(en: "Nothing was changed", vi: "Chưa có gì thay đổi"));
 }
 
-/// A suggestion for the name of the admin or the pages: beside the blog's name when that has
-/// three labels or more, else below it.
+/// Second labels under which countries register names, as in `example.com.vn`.
+const REGISTRY_LABELS: &[&str] = &[
+    "ac", "ai", "biz", "co", "com", "edu", "gen", "go", "gob", "gov", "id", "info", "int", "io",
+    "ltd", "me", "mil", "name", "ne", "net", "nom", "or", "org", "plc", "pro", "sch", "web",
+];
+
+/// A suggestion for the name of the admin or the pages: beside the blog's name when that is a
+/// name below its owner's domain, else below it.
 fn suggested(name: &str, public: &str) -> String {
+    let labels: Vec<&str> = public.split('.').collect();
+    let below_a_domain = match labels[..] {
+        [_, second, last] => last.len() != 2 || !REGISTRY_LABELS.contains(&second),
+        _ => labels.len() > 3,
+    };
     let parent = match public.split_once('.') {
-        Some((_, rest)) if rest.contains('.') => rest,
+        Some((_, rest)) if below_a_domain => rest,
         _ => public,
     };
     format!("{name}.{parent}")
@@ -682,24 +694,11 @@ impl Plan {
 
     fn write(&self, dir: &Path) -> Result<()> {
         if let Some((path, text)) = &self.caddyfile {
-            replace(&dir.join(path), text)?;
+            files::replace(&dir.join(path), text.as_bytes(), None)?;
         }
         self.file.save(dir)?;
         write_private(&dir.join(".env"), &self.env)
     }
-}
-
-/// Writes a file in one step; one that is there keeps its mode.
-fn replace(path: &Path, text: &str) -> Result<()> {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".fpostctl-tmp");
-    let tmp = path.with_file_name(name);
-    std::fs::write(&tmp, text)?;
-    if let Ok(old) = path.metadata() {
-        std::fs::set_permissions(&tmp, old.permissions())?;
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
 }
 
 /// Where the blog, the admin and the HTML pages are.
@@ -848,6 +847,8 @@ fn switch(ctx: &mut Ctx, plan: &Plan) -> Result<Vec<String>> {
     Compose::new(ctx.r, &ctx.dir).wait_healthy(APP, ctx.ui)?;
     if caddy {
         restart(ctx, CADDY)?;
+        // It may be that no host can be asked below.
+        Compose::new(ctx.r, &ctx.dir).wait_running(CADDY, ctx.ui)?;
     }
     let names: Vec<String> = plan.after.live().iter().map(|h| h.to_string()).collect();
     // Caddy gets a certificate for a new name first.
@@ -1011,14 +1012,24 @@ fn put_back(ctx: &mut Ctx) -> Result<Option<String>> {
     let file = state::require(&ctx.dir)?;
     let env = read_env(&ctx.dir)?;
     restart(ctx, APP)?;
-    let healthy = Compose::new(ctx.r, &ctx.dir).wait_healthy(APP, ctx.ui);
+    let mut problems = Vec::new();
+    if let Err(e) = Compose::new(ctx.r, &ctx.dir).wait_healthy(APP, ctx.ui) {
+        problems.push(first_line(&e));
+    }
     if file.proxy == Proxy::Caddy {
         restart(ctx, CADDY)?;
+        undo::remove_new_files(&ctx.dir)?;
+        let caddy = Compose::new(ctx.r, &ctx.dir).wait_running(CADDY, ctx.ui);
+        if caddy.is_err() {
+            problems.push(t!(
+                en: "Caddy is not running (see `fpostctl logs --caddy`)",
+                vi: "Caddy không chạy (xem `fpostctl logs --caddy`)"
+            ));
+        }
     }
-    let problem = match healthy {
-        Err(e) => Some(first_line(&e)),
-        Ok(()) => reach(ctx, &hosts(&env, file.mode), file.proxy, false).silent,
-    };
+    if problems.is_empty() {
+        problems.extend(reach(ctx, &hosts(&env, file.mode), file.proxy, false).silent);
+    }
     undo::finish(&ctx.dir, ctx.ui)?;
-    Ok(problem)
+    Ok((!problems.is_empty()).then(|| problems.join("; ")))
 }

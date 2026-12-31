@@ -249,9 +249,10 @@ fpostctl change-host --mode split --admin-host admin.example.com --pages-host pa
 `change-host` shows what changes and what is left for you to do, and asks before
 it starts (`--dry-run` stops there). With the bundled Caddy it then waits until
 the new names point to this server; `--yes` does not skip that. It writes
-`.env`, `fpostctl.toml` and the Caddyfile, starts new containers and asks every
-host that points to this server for `/healthz`. If one does not answer, the old
-files and addresses come back. A host that does not point here (or is behind
+`.env`, `fpostctl.toml` and the Caddyfile, starts new containers, looks whether
+Caddy keeps running and asks every host that points to this server for
+`/healthz`. If Caddy stops or a host does not answer, the old files and
+addresses come back. A host that does not point here (or is behind
 Cloudflare's proxy) cannot be checked, and gives a warning. The data is never
 touched.
 

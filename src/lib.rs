@@ -12,6 +12,7 @@ pub mod dns;
 pub mod docker;
 pub mod envfile;
 pub mod error;
+mod files;
 pub mod health;
 pub mod release;
 pub mod runner;

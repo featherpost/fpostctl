@@ -557,21 +557,7 @@ fn version_kind(v: &str) -> VersionKind {
 
 /// Write a file only its owner can read (mode 600), through a temporary file.
 pub fn write_private(path: &Path, text: &str) -> crate::error::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::files::replace(path, text.as_bytes(), Some(0o600))
 }
 
 #[cfg(test)]

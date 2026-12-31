@@ -2,11 +2,13 @@
 //! a change is unfinished, and only complete: it gets its name last and loses it first.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
+use crate::files::{at, replace, sync_dir};
 use crate::snapshot::private_dir;
 use crate::state::CHANGE_DIR;
 use crate::ui::Ui;
@@ -37,7 +39,10 @@ pub(super) fn is_there(dir: &Path) -> bool {
 pub(super) fn save(dir: &Path, paths: &[PathBuf]) -> Result<()> {
     let tmp = unnamed(dir);
     let saved = fill(dir, &tmp, paths).and_then(|()| {
+        // The folder counts from here on, also after a power loss.
+        sync_dir(&tmp);
         fs::rename(&tmp, dir.join(CHANGE_DIR))?;
+        sync_dir(dir);
         Ok(())
     });
     if saved.is_err() {
@@ -47,7 +52,6 @@ pub(super) fn save(dir: &Path, paths: &[PathBuf]) -> Result<()> {
 }
 
 fn fill(dir: &Path, tmp: &Path, paths: &[PathBuf]) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     if tmp.exists() {
         fs::remove_dir_all(tmp)?;
     }
@@ -55,6 +59,7 @@ fn fill(dir: &Path, tmp: &Path, paths: &[PathBuf]) -> Result<()> {
     let mut list: Vec<Before> = Vec::new();
     for path in paths {
         let from = dir.join(path);
+        remove_folder(&from)?;
         if !from.exists() {
             list.push(Before {
                 path: path.clone(),
@@ -72,7 +77,7 @@ fn fill(dir: &Path, tmp: &Path, paths: &[PathBuf]) -> Result<()> {
         }
         let to = tmp.join(&name);
         // The copy has the file's mode, which it needs when it is put back.
-        fs::copy(&from, &to)?;
+        fs::copy(&from, &to).map_err(|e| at(&from, e))?;
         if path == Path::new(".env") {
             fs::set_permissions(&to, fs::Permissions::from_mode(0o600))?;
         }
@@ -89,29 +94,50 @@ fn fill(dir: &Path, tmp: &Path, paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// Puts every file back as it was, and removes those that were not there. Doing it again does
-/// no harm.
+/// Removes an empty folder where a file belongs: Docker makes one when a container mounts a
+/// file that is not there.
+fn remove_folder(path: &Path) -> Result<()> {
+    if path.is_dir() {
+        fs::remove_dir(path).map_err(|e| at(path, e))?;
+    }
+    Ok(())
+}
+
+fn list(dir: &Path) -> Result<Vec<Before>> {
+    let path = dir.join(CHANGE_DIR).join(LIST);
+    let text = fs::read_to_string(&path).map_err(|e| at(&path, e))?;
+    serde_json::from_str(&text).map_err(|e| at(&path, e.into()))
+}
+
+/// Puts every file back as it was; those that were not there stay until [`remove_new_files`].
+/// Doing it again does no harm.
 pub(super) fn put_back_files(dir: &Path) -> Result<()> {
-    let from = dir.join(CHANGE_DIR);
-    let list: Vec<Before> = serde_json::from_str(&fs::read_to_string(from.join(LIST))?)
-        .map_err(std::io::Error::from)?;
-    for before in list {
+    for before in list(dir)? {
+        let Some(name) = before.copy else { continue };
+        let copy = dir.join(CHANGE_DIR).join(name);
         let to = dir.join(&before.path);
-        let Some(copy) = before.copy.map(|name| from.join(name)) else {
-            match fs::remove_file(&to) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => continue,
-            }
-        };
-        let old = fs::read(&copy)?;
+        let old = fs::read(&copy).map_err(|e| at(&copy, e))?;
         if fs::read(&to).is_ok_and(|now| now == old) {
             continue;
         }
-        let mut name = to.file_name().unwrap_or_default().to_os_string();
-        name.push(".fpostctl-tmp");
-        let tmp = to.with_file_name(name);
-        fs::copy(&copy, &tmp)?;
-        fs::rename(&tmp, &to)?;
+        let mode = copy.metadata().map_err(|e| at(&copy, e))?.permissions();
+        remove_folder(&to)?;
+        replace(&to, &old, Some(mode.mode() & 0o7777))?;
+    }
+    Ok(())
+}
+
+/// Removes the files that were not there before. Only once no container mounts them: after a
+/// restart of the machine, Docker would make a folder in the place of a missing one, and Caddy
+/// could not start.
+pub(super) fn remove_new_files(dir: &Path) -> Result<()> {
+    for before in list(dir)?.iter().filter(|b| b.copy.is_none()) {
+        let path = dir.join(&before.path);
+        remove_folder(&path)?;
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(at(&path, e)),
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -123,6 +149,7 @@ pub(super) fn finish(dir: &Path, ui: &mut Ui) -> Result<()> {
         fs::remove_dir_all(&tmp)?;
     }
     fs::rename(dir.join(CHANGE_DIR), &tmp)?;
+    sync_dir(dir);
     if let Err(e) = fs::remove_dir_all(&tmp) {
         let shown = tmp.display();
         ui.warn(&t!(

@@ -15,8 +15,10 @@ use crate::types::Proxy;
 use crate::ui::{Captured, Mode};
 
 const HERE: &str = "203.0.113.7";
-const HEALTHY: &str =
-    "{\"Service\":\"featherpost\",\"State\":\"running\",\"Health\":\"healthy\"}\n";
+const HEALTHY: &str = "{\"Service\":\"featherpost\",\"State\":\"running\",\"Health\":\"healthy\"}\n\
+     {\"Service\":\"caddy\",\"State\":\"running\",\"Health\":\"\"}\n";
+/// What asks Docker about Caddy's container.
+const CADDY_PS: &str = "ps --all --format json caddy";
 const COMPOSE: &str = include_str!("../../../deploy/docker-compose.yml");
 const NO_PROXY: &str = include_str!("../../../deploy/docker-compose.no-proxy.yml");
 const EDIT: &str = "\t@blocked not remote_ip 198.51.100.1\n\trespond @blocked 403\n";
@@ -510,6 +512,122 @@ fn interrupted(dir: &Path) {
     }
 }
 
+/// Caddy's container in this state, as Docker reports it.
+fn caddy_is(state: &str) -> Out {
+    let line = format!("{{\"Service\":\"caddy\",\"State\":\"{state}\",\"Health\":\"\"}}\n");
+    out(0, &line, "")
+}
+
+/// Docker makes a folder where a container mounts a file that is not there, such as at a start
+/// of the machine after a power loss.
+#[test]
+fn a_folder_docker_made_does_not_block_putting_back() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let before = files(&dir);
+    interrupted(&dir);
+    let new = dir.join("Caddyfile.split");
+    assert!(new.is_file(), "Caddy's container still mounts it");
+    for name in ["Caddyfile.split", "Caddyfile.single"] {
+        std::fs::remove_file(dir.join(name)).unwrap();
+        std::fs::create_dir(dir.join(name)).unwrap();
+    }
+    std::fs::write(new.join("mine"), "").unwrap();
+    let r = rig(&dir);
+    let m = failed(go(&dir, &r, &to_single()).0);
+    assert!(m.contains(&new.display().to_string()), "{m}");
+    assert!(dir.join(".change-host").is_dir());
+
+    std::fs::remove_file(new.join("mine")).unwrap();
+    go(&dir, &r, &to_single()).0.unwrap();
+    assert_eq!(files(&dir), before);
+}
+
+#[test]
+fn a_folder_docker_made_does_not_block_a_change() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let new = dir.join("Caddyfile.split");
+    std::fs::create_dir(&new).unwrap();
+    std::fs::write(new.join("mine"), "").unwrap();
+    let before = files(&dir);
+    let r = rig(&dir);
+    let m = failed(go(&dir, &r, &to_split()).0);
+    assert!(
+        m.contains(&new.display().to_string()) && m.contains("Nothing was changed"),
+        "{m}"
+    );
+    assert_eq!(files(&dir), before);
+
+    std::fs::remove_file(new.join("mine")).unwrap();
+    go(&dir, &r, &to_split()).0.unwrap();
+    assert!(new.is_file());
+}
+
+/// No host can be asked, so only Caddy's container can tell.
+#[test]
+fn a_caddy_that_does_not_start_puts_everything_back() {
+    let args = Args {
+        skip_dns_check: true,
+        ..rename()
+    };
+    // A crash loop is "running" for moments.
+    for states in [
+        &["running", "running", "restarting", "running"][..],
+        &["exited", "running"],
+    ] {
+        let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+        let before = files(&dir);
+        let r = rig(&dir);
+        r.fake.on_resolve("new.test", vec![]);
+        for state in states {
+            r.on(CADDY_PS, caddy_is(state));
+        }
+        r.on(" logs ", out(0, "unrecognized directive: foo\n", ""));
+        let (res, cap) = go(&dir, &r, &args);
+        let m = failed(res);
+        assert!(m.contains("caddy") && m.contains("put back"), "{m}");
+        assert!(!m.contains("Caddy is not running"), "{m}");
+        let said = cap.out();
+        assert!(said.contains("unrecognized directive: foo"), "{said}");
+        assert_eq!(files(&dir), before);
+        assert_eq!(
+            started(&r),
+            ["featherpost", "caddy", "featherpost", "caddy"]
+        );
+    }
+}
+
+#[test]
+fn a_caddy_that_stays_down_after_putting_back_is_named() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let before = files(&dir);
+    let r = rig(&dir);
+    r.on(CADDY_PS, caddy_is("restarting"));
+    let m = failed(go(&dir, &r, &rename()).0);
+    assert!(
+        m.contains("Everything was put back, but Caddy is not running"),
+        "{m}"
+    );
+    assert_eq!(files(&dir), before);
+}
+
+/// A power loss can leave an empty file.
+#[test]
+fn a_damaged_fpostctl_toml_is_repaired() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let before = files(&dir);
+    interrupted(&dir);
+    std::fs::write(dir.join("fpostctl.toml"), "").unwrap();
+    // The others lead here.
+    let m = usage(state::require(&dir).map(drop));
+    assert!(m.contains("fpostctl change-host"), "{m}");
+    let r = rig(&dir);
+    go_with(&dir, &r, &to_single(), Mode::Plain, true)
+        .0
+        .unwrap();
+    go(&dir, &r, &to_single()).0.unwrap();
+    assert_eq!(files(&dir), before);
+}
+
 #[test]
 fn an_interrupted_run_is_put_back_first() {
     let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
@@ -974,7 +1092,17 @@ fn the_questions_suggest_names() {
     let env = env_of(&dir);
     assert_eq!(env.get("PAGES_HOST").as_deref(), Some("pages.blog.test"));
     assert_eq!(suggested("admin", "blog.test"), "admin.blog.test");
-    assert_eq!(suggested("pages", "blog.example.com"), "pages.example.com");
+    for (public, want) in [
+        ("blog.example.com", "admin.example.com"),
+        ("tenban.com.vn", "admin.tenban.com.vn"),
+        ("example.co.vn", "admin.example.co.vn"),
+        ("tenban.id.vn", "admin.tenban.id.vn"),
+        ("blog.tenban.com.vn", "admin.tenban.com.vn"),
+        ("blog.example.vn", "admin.example.vn"),
+        ("blog.com.example", "admin.com.example"),
+    ] {
+        assert_eq!(suggested("admin", public), want);
+    }
 }
 
 #[test]

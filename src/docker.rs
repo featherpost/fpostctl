@@ -13,6 +13,9 @@ pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(180);
 pub const HEALTH_POLL: Duration = Duration::from_secs(2);
 /// How many log lines a failed wait shows.
 const LOG_LINES: u32 = 30;
+/// How often `wait_running` asks Docker, every [`HEALTH_POLL`]. Docker waits longer before
+/// each start of a container that keeps stopping, so in this time it is seen between two.
+const RUNNING_CHECKS: u32 = 5;
 /// The app's Compose service. Its image has a healthcheck.
 pub const APP: &str = "featherpost";
 
@@ -199,6 +202,44 @@ impl<'a> Compose<'a> {
             }
         };
         ui.step_fail(step, &failure);
+        Err(self.with_logs(service, &failure))
+    }
+
+    /// For a service without a healthcheck: watches its container for 10 s. One that stops at
+    /// start is "running" for moments, so a single look is not enough. The error has the
+    /// service's last 30 log lines.
+    pub fn wait_running(&self, service: &str, ui: &mut Ui) -> Result<()> {
+        let step = ui.step_start(&t!(
+            en: "Checking that {service} keeps running",
+            vi: "Đang kiểm tra {service} có chạy ổn định không"
+        ));
+        for _ in 0..RUNNING_CHECKS {
+            self.r.sleep(HEALTH_POLL);
+            let failure = match self.health(service) {
+                Ok(Health::Stopped) => t!(en: "{service} stopped", vi: "{service} đã dừng"),
+                Ok(Health::Restarting) => t!(
+                    en: "{service} keeps restarting: it stops at start (see the logs)",
+                    vi: "{service} khởi động lại liên tục: vừa chạy đã dừng (xem log)"
+                ),
+                Ok(Health::Missing) => t!(
+                    en: "{service} is not running (no container)",
+                    vi: "{service} không chạy (không có container)"
+                ),
+                Ok(Health::Healthy | Health::Starting | Health::Unhealthy) => continue,
+                Err(err) => {
+                    ui.step_fail(step, "");
+                    return Err(err);
+                }
+            };
+            ui.step_fail(step, &failure);
+            return Err(self.with_logs(service, &failure));
+        }
+        ui.step_ok(step, "");
+        Ok(())
+    }
+
+    /// `failure` with the service's last log lines.
+    fn with_logs(&self, service: &str, failure: &str) -> CtlError {
         let logs = match self.logs(service, LOG_LINES) {
             Ok(text) if text.trim().is_empty() => {
                 t!(en: "(no log lines)", vi: "(không có dòng log nào)")
@@ -209,10 +250,10 @@ impl<'a> Compose<'a> {
             }
         };
         // Callers show the first line alone as the reason.
-        Err(CtlError::Failed(t!(
+        CtlError::Failed(t!(
             en: "{failure}. Last {LOG_LINES} log lines:\n{logs}",
             vi: "{failure}. {LOG_LINES} dòng log cuối:\n{logs}"
-        )))
+        ))
     }
 
     pub fn logs(&self, service: &str, tail: u32) -> Result<String> {
@@ -503,6 +544,43 @@ mod tests {
         assert!(err.to_string().contains("unhealthy"), "{err}");
         assert!(err.to_string().contains("db locked"), "{err}");
         assert_eq!(sleeps(&r), 1);
+    }
+
+    #[test]
+    fn wait_running_sees_a_crash_loop_between_its_starts() {
+        let caddy = |state: &str| {
+            ok(&format!(
+                "{{\"Service\":\"caddy\",\"State\":\"{state}\",\"Health\":\"\"}}\n"
+            ))
+        };
+        let wait = |answers: Vec<Out>| {
+            let r = FakeRunner::new();
+            for out in answers {
+                r.on(PS, out);
+            }
+            r.on(
+                "docker compose --project-directory /srv/fp logs",
+                ok("unrecognized directive\n"),
+            );
+            let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+            let res = Compose::new(&r, "/srv/fp").wait_running("caddy", &mut ui);
+            (res.map_err(|e| e.to_string()), sleeps(&r))
+        };
+        assert_eq!(wait(vec![caddy("running")]), (Ok(()), 5));
+        let (res, slept) = wait(vec![
+            caddy("running"),
+            caddy("running"),
+            caddy("restarting"),
+        ]);
+        let err = res.unwrap_err();
+        assert!(err.starts_with("caddy keeps restarting"), "{err}");
+        assert!(err.ends_with("log lines:\nunrecognized directive"), "{err}");
+        assert_eq!(slept, 3);
+        let err = wait(vec![caddy("exited")]).0.unwrap_err();
+        assert!(err.starts_with("caddy stopped"), "{err}");
+        let err = wait(vec![ok("")]).0.unwrap_err();
+        assert!(err.contains("no container"), "{err}");
+        assert!(wait(vec![fail("no daemon")]).0.is_err());
     }
 
     #[test]

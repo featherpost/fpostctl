@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::address::OldAddress;
 use crate::error::{CtlError, Result};
+use crate::files;
 use crate::i18n::Lang;
 use crate::types::{Channel, DeployMode, Proxy};
 
@@ -101,23 +102,22 @@ impl CtlFile {
             .map_err(|err| CtlError::Failed(format!("cannot read {}: {err}", path.display())))
     }
 
-    /// Writes `fpostctl.toml.tmp`, then renames it over the file.
+    /// Writes the file through a temporary one.
     pub fn save(&self, dir: &Path) -> Result<()> {
         let text = toml::to_string(self)
             .map_err(|err| CtlError::Failed(format!("cannot write {FILE_NAME}: {err}")))?;
-        let tmp = dir.join(format!("{FILE_NAME}.tmp"));
-        std::fs::write(&tmp, text)?;
-        if let Err(err) = std::fs::rename(&tmp, dir.join(FILE_NAME)) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        Ok(())
+        files::replace(&dir.join(FILE_NAME), text.as_bytes(), None)
     }
 }
 
-/// The file of a finished deployment, or a usage error pointing to `init`.
+/// The file of a finished deployment, or a usage error pointing to `init`. A file that an
+/// unfinished change of address left damaged points to `change-host`, which repairs it.
 pub fn require(dir: &Path) -> Result<CtlFile> {
-    let file = CtlFile::load(dir)?.ok_or_else(|| {
+    let loaded = CtlFile::load(dir).or_else(|err| {
+        refuse_unfinished_change(dir)?;
+        Err(err)
+    })?;
+    let file = loaded.ok_or_else(|| {
         CtlError::Usage(format!(
             "no deployment in {}: run fpostctl init, or name the folder of another one with \
              --dir or {}",
@@ -259,8 +259,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         sample().save(dir.path()).unwrap();
         sample().save(dir.path()).unwrap();
-        assert!(!dir.path().join("fpostctl.toml.tmp").exists());
         assert!(dir.path().join("fpostctl.toml").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -97,40 +97,60 @@ impl CtlFile {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        toml::from_str(&text)
-            .map(Some)
-            .map_err(|err| CtlError::Failed(format!("cannot read {}: {err}", path.display())))
+        toml::from_str(&text).map(Some).map_err(|err| {
+            CtlError::Failed(t!(
+                en: "cannot read {}: {err}",
+                vi: "không đọc được {}: {err}",
+                path.display()
+            ))
+        })
     }
 
     /// Writes the file through a temporary one.
     pub fn save(&self, dir: &Path) -> Result<()> {
-        let text = toml::to_string(self)
-            .map_err(|err| CtlError::Failed(format!("cannot write {FILE_NAME}: {err}")))?;
+        let text = toml::to_string(self).map_err(|err| {
+            CtlError::Failed(t!(
+                en: "cannot write {FILE_NAME}: {err}",
+                vi: "không ghi được {FILE_NAME}: {err}"
+            ))
+        })?;
         files::replace(&dir.join(FILE_NAME), text.as_bytes(), None)
     }
 }
 
-/// The file of a finished deployment, or a usage error pointing to `init`. A file that an
-/// unfinished change of address left damaged points to `change-host`, which repairs it.
-pub fn require(dir: &Path) -> Result<CtlFile> {
-    let loaded = CtlFile::load(dir).or_else(|err| {
+/// [`CtlFile::load`], but a file that an unfinished change of address left damaged points to
+/// `change-host`, which repairs it.
+pub(crate) fn load(dir: &Path) -> Result<Option<CtlFile>> {
+    CtlFile::load(dir).or_else(|err| {
         refuse_unfinished_change(dir)?;
         Err(err)
-    })?;
-    let file = loaded.ok_or_else(|| {
-        CtlError::Usage(format!(
-            "no deployment in {}: run fpostctl init, or name the folder of another one with \
-             --dir or {}",
+    })
+}
+
+/// The file of a finished deployment, or a usage error pointing to `init`; see [`load`].
+pub fn require(dir: &Path) -> Result<CtlFile> {
+    let file = load(dir)?.ok_or_else(|| {
+        CtlError::Usage(t!(
+            en: "no deployment in {}: run fpostctl init, or name the folder of another one with \
+                 --dir or {}",
+            vi: "chưa có blog nào trong {}: hãy chạy fpostctl init, hoặc chỉ ra thư mục của blog \
+                 khác bằng --dir hoặc {}",
             dir.display(),
             crate::dir::DIR_ENV
         ))
     })?;
     if file.state.is_none() {
-        return Err(CtlError::Usage(
-            "init has not finished: run fpostctl init".into(),
-        ));
+        return Err(init_not_finished());
     }
     Ok(file)
+}
+
+/// A usage error for a deployment whose `init` stopped half way.
+pub(crate) fn init_not_finished() -> CtlError {
+    CtlError::Usage(t!(
+        en: "init has not finished: run fpostctl init",
+        vi: "init chưa làm xong: hãy chạy fpostctl init"
+    ))
 }
 
 /// What to say while a change of address is unfinished: its files are half old and half new,
@@ -280,5 +300,38 @@ mod tests {
         let out = toml::to_string(&sample()).unwrap();
         assert!(out.starts_with("proxy = \"caddy\"\n"), "{out}");
         assert!(out.contains("\n[state]\n"), "{out}");
+    }
+
+    #[test]
+    fn a_damaged_file_points_to_an_unfinished_change_of_address() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load(dir.path()).unwrap().is_none());
+        std::fs::write(dir.path().join(FILE_NAME), "half").unwrap();
+        let err = load(dir.path()).unwrap_err();
+        assert!(matches!(&err, CtlError::Failed(m) if m.starts_with("cannot read ")));
+        std::fs::create_dir(dir.path().join(CHANGE_DIR)).unwrap();
+        let err = load(dir.path()).unwrap_err();
+        assert!(matches!(&err, CtlError::Usage(m) if m.contains("`fpostctl change-host`")));
+    }
+
+    #[test]
+    fn a_missing_deployment_is_explained_in_vietnamese() {
+        crate::i18n::set(Lang::Vi);
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            require(dir.path()).unwrap_err().to_string(),
+            format!(
+                "chưa có blog nào trong {}: hãy chạy fpostctl init, hoặc chỉ ra thư mục của blog \
+                 khác bằng --dir hoặc FPOSTCTL_DIR",
+                dir.path().display()
+            )
+        );
+        let mut file = sample();
+        file.state = None;
+        file.save(dir.path()).unwrap();
+        assert_eq!(
+            require(dir.path()).unwrap_err().to_string(),
+            "init chưa làm xong: hãy chạy fpostctl init"
+        );
     }
 }

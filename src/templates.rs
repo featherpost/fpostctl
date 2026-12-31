@@ -7,6 +7,7 @@ use similar::TextDiff;
 
 use crate::envfile::mask_value;
 use crate::error::{CtlError, Result};
+use crate::i18n::{self, Lang};
 use crate::release;
 use crate::runner::Runner;
 use crate::types::{DeployMode, Proxy};
@@ -41,6 +42,55 @@ const CUSTOM_CADDY: &str = "# Your own Caddy config. fpostctl never overwrites t
 # Every *.caddy file in this folder is imported inside each site block of the\n\
 # Caddyfile (for example a header, a log or an IP allow-list), but not inside\n\
 # the blocks that redirect the blog's old addresses.\n";
+
+/// The no-proxy Compose file of the newest release known when fpostctl was built.
+pub(crate) const EMBEDDED_NO_PROXY: &str = include_str!("../deploy/docker-compose.no-proxy.yml");
+
+/// The comment at the top of [`EMBEDDED_NO_PROXY`] in Vietnamese. A test tells when that file
+/// has changed.
+const REQUIREMENTS_VI: &str = "\
+Chỉ có Featherpost, dành cho máy chủ đã chạy sẵn một reverse proxy
+(Nginx, Traefik, Nginx Proxy Manager, Cloudflare Tunnel, ...).
+
+Proxy của bạn phải:
+  - chuyển PUBLIC_HOST và ADMIN_HOST tới 127.0.0.1:3000 và giữ nguyên header Host;
+  - đặt X-Forwarded-For là địa chỉ thật của người đọc, thay cho mọi giá trị do họ gửi
+    (Nginx: proxy_set_header X-Forwarded-For $remote_addr;). Việc giới hạn số lần đăng
+    nhập dựa vào mục cuối của X-Forwarded-For; nếu người đọc tự đặt được giá trị này, họ
+    sẽ lách được việc khóa theo IP (chỉ khi DEPLOY_MODE=single hoặc split:
+    DEPLOY_MODE=local bỏ qua header này);
+  - chuyển PAGES_HOST (split) hoặc /p/ (single) tới blog như các đường dẫn khác: blog tự
+    trả các bài HTML, kèm header để cách ly chúng (đừng để proxy tự đọc tệp các trang này);
+  - chuyển cả tên miền riêng của portfolio, nếu bạn có đặt PORTFOLIO_HOST,
+    kèm chứng chỉ HTTPS của nó và giữ nguyên header Host;
+  - chuyển /media/ tới blog như phần còn lại: blog trả các ảnh đã lưu kèm header của chúng
+    (đừng để proxy đọc tệp trực tiếp từ $DATA_PATH);
+  - nhận dữ liệu gửi lên tới 110 MB, chuyển đi ngay khi nhận và cho đủ thời gian để gửi:
+    một bài HTML có thể là tệp zip 100 MiB, một lần nhập có thể là cả thư mục ảnh. Với
+    Nginx (mặc định là 1m):
+      client_max_body_size 110m;
+      proxy_request_buffering off;
+      proxy_read_timeout 300s;
+      proxy_send_timeout 300s;
+    Gói miễn phí của Cloudflare (cả proxy lẫn Tunnel) chặn dữ liệu trên 100 MB: hãy giữ
+    tệp zip của bài HTML nhỏ hơn mức đó, hoặc đặt bản ghi DNS của tên miền trang admin
+    thành \"DNS only\".
+
+Blog chỉ mở tại 127.0.0.1:3000. Nếu proxy nằm trên máy chủ khác, hãy thêm mỗi địa
+chỉ một dòng dưới `ports`, như \"10.0.0.5:3000:3000\" (luôn ghi rõ IP: nếu không,
+Docker mở cả trên địa chỉ công khai), và giữ lại dòng 127.0.0.1. Khi dùng fpostctl,
+chỉ cần chạy `fpostctl config publish 10.0.0.5:3000`: lệnh này tự ghi các dòng đó,
+cả sau mỗi lần cập nhật. Sau đó:
+  - đặt TRUSTED_PROXIES trong .env là địa chỉ của proxy (10.0.0.2): mặc định, địa chỉ
+    nội bộ nào cũng đặt được X-Forwarded-For, nên mọi máy trong mạng đó cũng vậy;
+  - chỉ cho proxy vào cổng đó. ufw không chặn được các cổng do Docker mở: hãy dùng
+    tường lửa của nhà cung cấp máy chủ, hoặc chuỗi DOCKER-USER với địa chỉ gốc (Docker
+    đổi địa chỉ này trước khi tới chuỗi đó):
+      iptables -I DOCKER-USER -p tcp -m conntrack --ctorigdst 10.0.0.5 \\
+        --ctorigdstport 3000 ! -s 10.0.0.2 -j DROP
+  - mã hóa đường truyền giữa proxy và blog (như bằng WireGuard), trừ khi mạng đó chỉ
+    mình bạn dùng: mật khẩu và cookie đăng nhập đi qua đó bằng HTTP không mã hóa.
+";
 
 /// Sample Caddy config for the proxy requirements. Caddy redirects HTTP to HTTPS itself.
 pub const SAMPLE_CADDY: &str = "# single: the one host name; split: blog, admin and HTML pages hosts.\n\
@@ -107,40 +157,61 @@ pub fn valid_publish(s: &str) -> std::result::Result<String, String> {
 
 /// [`valid_publish`], which takes a public address too when `allow_public`.
 pub fn valid_publish_with(s: &str, allow_public: bool) -> std::result::Result<String, String> {
-    const HOW: &str = "write IP:PORT, such as 10.0.0.5:3000";
+    let how = || {
+        t!(
+            en: "write IP:PORT, such as 10.0.0.5:3000",
+            vi: "viết theo dạng IP:PORT, như 10.0.0.5:3000"
+        )
+    };
     let s = s.trim();
     let (ip, port) = if let Some(rest) = s.strip_prefix('[') {
-        let (ip, port) = rest.split_once("]:").ok_or(HOW)?;
+        let (ip, port) = rest.split_once("]:").ok_or_else(how)?;
         (ip, port)
     } else {
-        let (ip, port) = s.rsplit_once(':').ok_or(HOW)?;
+        let (ip, port) = s.rsplit_once(':').ok_or_else(how)?;
         if ip.contains(':') {
-            return Err("write an IPv6 address in brackets, such as [fd00::5]:3000".into());
+            return Err(t!(
+                en: "write an IPv6 address in brackets, such as [fd00::5]:3000",
+                vi: "địa chỉ IPv6 phải để trong ngoặc vuông, như [fd00::5]:3000"
+            ));
         }
         (ip, port)
     };
-    let port: u16 = port
-        .parse()
-        .ok()
-        .filter(|p| *p > 0)
-        .ok_or_else(|| format!("{port} is not a port (1 to 65535)"))?;
-    let addr: IpAddr = ip
-        .parse()
-        .map_err(|_| format!("{ip} is not an IP address; {HOW}"))?;
+    let port: u16 = port.parse().ok().filter(|p| *p > 0).ok_or_else(|| {
+        t!(
+            en: "{port} is not a port (1 to 65535)",
+            vi: "{port} không phải số cổng (1 đến 65535)"
+        )
+    })?;
+    let addr: IpAddr = ip.parse().map_err(|_| {
+        let how = how();
+        t!(
+            en: "{ip} is not an IP address; {how}",
+            vi: "{ip} không phải địa chỉ IP; {how}"
+        )
+    })?;
     if addr.is_unspecified() {
-        return Err(format!(
-            "{ip} publishes the app on every address, the public one included: give one address"
+        return Err(t!(
+            en: "{ip} publishes the app on every address, the public one included: give one address",
+            vi: "{ip} mở blog trên mọi địa chỉ của máy, kể cả địa chỉ công khai: hãy ghi rõ một địa chỉ"
         ));
     }
     if addr.is_loopback() && port == 3000 {
-        return Err("127.0.0.1:3000 is always published".into());
+        return Err(t!(
+            en: "127.0.0.1:3000 is always published",
+            vi: "127.0.0.1:3000 luôn được mở sẵn, không cần thêm"
+        ));
     }
     if !allow_public && !is_private_address(addr) {
-        return Err(format!(
-            "{ip} is not a private address: the app would answer in plain HTTP to everyone who \
-             reaches it. Give the private address your proxy reaches (10.x, 172.16-31.x, \
-             192.168.x, 100.64-127.x, fd00::/8), or pass --allow-public to `fpostctl config \
-             publish` if a firewall keeps that address closed"
+        return Err(t!(
+            en: "{ip} is not a private address: the app would answer in plain HTTP to everyone who \
+                 reaches it. Give the private address your proxy reaches (10.x, 172.16-31.x, \
+                 192.168.x, 100.64-127.x, fd00::/8), or pass --allow-public to `fpostctl config \
+                 publish` if a firewall keeps that address closed",
+            vi: "{ip} không phải địa chỉ nội bộ: ai gọi tới địa chỉ này cũng vào được blog bằng HTTP \
+                 không mã hóa. Hãy dùng địa chỉ nội bộ mà proxy của bạn gọi được (10.x, 172.16-31.x, \
+                 192.168.x, 100.64-127.x, fd00::/8), hoặc thêm --allow-public vào `fpostctl config \
+                 publish` nếu đã có tường lửa chặn địa chỉ đó"
         ));
     }
     Ok(match addr {
@@ -189,9 +260,11 @@ pub fn with_published(compose: &str, publish: &[String]) -> Result<String> {
         }
     }
     if !found && !publish.is_empty() {
-        return Err(CtlError::Failed(format!(
-            "docker-compose.yml has no `{LOOPBACK_PORT}` line under the app's ports, so the \
-             addresses to publish ({}) cannot be added",
+        return Err(CtlError::Failed(t!(
+            en: "docker-compose.yml has no `{LOOPBACK_PORT}` line under the app's ports, so the \
+                 addresses to publish ({}) cannot be added",
+            vi: "docker-compose.yml không có dòng `{LOOPBACK_PORT}` trong phần ports của app, nên \
+                 không thêm được các địa chỉ cần mở ({})",
             publish.join(", ")
         )));
     }
@@ -226,7 +299,12 @@ const NETWORK_MARK: &str = "# fpostctl network";
 /// One entry of `TRUSTED_PROXIES`: an IP address or a CIDR range (`10.0.0.2`, `10.0.0.0/24`,
 /// `fd00:1::/64`).
 pub fn valid_trusted_proxy(s: &str) -> std::result::Result<(), String> {
-    let bad = || format!("{s} is not an IP address or a range like 10.0.0.0/24");
+    let bad = || {
+        t!(
+            en: "{s} is not an IP address or a range like 10.0.0.0/24",
+            vi: "{s} không phải địa chỉ IP hay dải IP như 10.0.0.0/24"
+        )
+    };
     let (ip, bits) = match s.split_once('/') {
         Some((ip, bits)) => (ip, Some(bits)),
         None => (s, None),
@@ -260,7 +338,10 @@ pub fn valid_trusted_list(s: &str) -> std::result::Result<Vec<String>, String> {
         }
     }
     if out.is_empty() {
-        return Err("give the proxy's address, such as 10.0.0.2".into());
+        return Err(t!(
+            en: "give the proxy's address, such as 10.0.0.2",
+            vi: "nhập địa chỉ của proxy, như 10.0.0.2"
+        ));
     }
     Ok(out)
 }
@@ -306,7 +387,10 @@ pub fn valid_network_name(s: &str) -> std::result::Result<(), String> {
     if ok {
         Ok(())
     } else {
-        Err("use letters, digits, '_', '.' and '-', starting with a letter or digit".into())
+        Err(t!(
+            en: "use letters, digits, '_', '.' and '-', starting with a letter or digit",
+            vi: "chỉ dùng chữ cái không dấu, chữ số, '_', '.' và '-', bắt đầu bằng chữ cái hoặc chữ số"
+        ))
     }
 }
 
@@ -315,7 +399,12 @@ pub fn valid_subnet(s: &str) -> std::result::Result<(), String> {
     if s.is_empty() {
         return Ok(());
     }
-    let bad = || "enter a subnet like 172.30.0.0/24, or leave it empty".to_string();
+    let bad = || {
+        t!(
+            en: "enter a subnet like 172.30.0.0/24, or leave it empty",
+            vi: "nhập một subnet như 172.30.0.0/24, hoặc để trống"
+        )
+    };
     let (ip, bits) = s.split_once('/').ok_or_else(bad)?;
     let ip: std::net::IpAddr = ip.parse().map_err(|_| bad())?;
     let bits: u8 = bits.parse().map_err(|_| bad())?;
@@ -381,14 +470,17 @@ pub fn with_network(
     let Some(name) = network else {
         return Ok(clean);
     };
-    valid_network_name(name).map_err(|e| CtlError::Usage(format!("network {name}: {e}")))?;
+    valid_network_name(name)
+        .map_err(|e| CtlError::Usage(t!(en: "network {name}: {e}", vi: "network {name}: {e}")))?;
     if clean
         .lines()
         .any(|l| l.trim_start().starts_with("networks:"))
     {
-        return Err(CtlError::Failed(format!(
-            "docker-compose.yml already has its own `networks:`, so the network {name} cannot be \
-             added: edit the file by hand"
+        return Err(CtlError::Failed(t!(
+            en: "docker-compose.yml already has its own `networks:`, so the network {name} cannot be \
+                 added: edit the file by hand",
+            vi: "docker-compose.yml đã có phần `networks:` riêng, nên không thêm được network {name}: \
+                 hãy tự sửa tệp này"
         )));
     }
     let key = format!("  {service}:");
@@ -412,8 +504,9 @@ pub fn with_network(
         }
     }
     if !found {
-        return Err(CtlError::Failed(format!(
-            "docker-compose.yml has no `{service}` service, so it cannot join the network {name}"
+        return Err(CtlError::Failed(t!(
+            en: "docker-compose.yml has no `{service}` service, so it cannot join the network {name}",
+            vi: "docker-compose.yml không có service `{service}`, nên không vào được network {name}"
         )));
     }
     out.push_str(&format!(
@@ -541,8 +634,6 @@ pub fn diff(path: &str, old: &str, new: &str) -> String {
         .to_string()
 }
 
-/// What a reverse proxy must do: the leading comment of `docker-compose.no-proxy.yml`,
-/// then sample Caddy and Nginx configs.
 /// The local address every no-proxy deployment publishes the app on.
 const LOCAL_APP: &str = "127.0.0.1:3000";
 
@@ -554,6 +645,51 @@ pub fn proxy_target(publish: &[String], network: Option<&str>, project: &str) ->
         (None, Some(p)) => p.clone(),
         (None, None) => LOCAL_APP.to_string(),
     }
+}
+
+/// The comment at the top of a Compose file, without its `#`.
+fn leading_comment(compose: &str) -> String {
+    let mut out = String::new();
+    for line in compose.lines() {
+        let Some(rest) = line.strip_prefix('#') else {
+            break;
+        };
+        out.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+        out.push('\n');
+    }
+    out
+}
+
+/// What the file says a proxy must do, in the current language. Vietnamese exists for the
+/// file built into fpostctl; another release's own words stay English, with a line about it.
+fn requirements(compose_no_proxy: &str) -> String {
+    let english = leading_comment(compose_no_proxy);
+    if i18n::lang() == Lang::Vi && english == leading_comment(EMBEDDED_NO_PROXY) {
+        return REQUIREMENTS_VI.to_string();
+    }
+    let note = t!(
+        en: "",
+        vi: "(Phần yêu cầu dưới đây chỉ có tiếng Anh ở phiên bản này.)\n\n"
+    );
+    note + &english
+}
+
+/// A sample config for a proxy that reaches the app at `target`, its comments in the current
+/// language.
+fn sample(config: &str, target: &str) -> String {
+    config
+        .replace(LOCAL_APP, target)
+        .replace(
+            "# single: the one host name; split: blog, admin and HTML pages hosts.",
+            &t!(
+                en: "# single: the one host name; split: blog, admin and HTML pages hosts.",
+                vi: "# single: tên miền duy nhất; split: tên miền của blog, trang admin và trang HTML."
+            ),
+        )
+        .replace(
+            "(your TLS setup)",
+            &t!(en: "(your TLS setup)", vi: "(phần TLS của bạn)"),
+        )
 }
 
 /// What the proxy must do, then a Caddy and an Nginx example. The examples use the address a
@@ -570,44 +706,52 @@ pub fn proxy_requirements(
     let target = proxy_target(publish, network, project);
     let target = target.as_str();
     let mut out = String::new();
-    for line in compose_no_proxy.lines() {
-        let Some(rest) = line.strip_prefix('#') else {
-            break;
-        };
-        let rest = rest.strip_prefix(' ').unwrap_or(rest);
-        let rest = if rest.contains("forward PUBLIC_HOST") {
-            rest.replace(LOCAL_APP, target)
+    for line in requirements(compose_no_proxy).lines() {
+        let forwards = line.contains("forward PUBLIC_HOST") || line.contains("chuyển PUBLIC_HOST");
+        if forwards {
+            out.push_str(&line.replace(LOCAL_APP, target));
         } else {
-            rest.to_string()
-        };
-        out.push_str(&rest);
+            out.push_str(line);
+        }
         out.push('\n');
     }
     let (here, other): (Vec<&String>, Vec<&String>) =
         publish.iter().partition(|p| is_loopback_publish(p));
     let mut local = vec![LOCAL_APP.to_string()];
     local.extend(here.into_iter().cloned());
-    let mut ways = vec![format!("{} from this server", local.join(" and "))];
+    let and = t!(en: " and ", vi: " và ");
+    let mut ways = vec![t!(
+        en: "{} from this server",
+        vi: "{} từ máy chủ này",
+        local.join(&and)
+    )];
     if !other.is_empty() {
         let other: Vec<&str> = other.iter().map(|p| p.as_str()).collect();
-        ways.push(format!("{} from other servers", other.join(" and ")));
+        ways.push(t!(
+            en: "{} from other servers",
+            vi: "{} từ máy chủ khác",
+            other.join(&and)
+        ));
     }
     if let Some(n) = network {
-        ways.push(format!(
-            "{on_network} from a container on the Docker network {n}"
+        ways.push(t!(
+            en: "{on_network} from a container on the Docker network {n}",
+            vi: "{on_network} từ container trên Docker network {n}"
         ));
     }
     if !publish.is_empty() || network.is_some() {
-        out.push_str(&format!(
-            "\nThis deployment's app answers on {}. The examples use {target}: put the address \
-             your proxy reaches in its configuration.\n",
+        out.push_str(&t!(
+            en: "\nThis deployment's app answers on {}. The examples use {target}: put the address \
+                 your proxy reaches in its configuration.\n",
+            vi: "\nBlog này trả lời tại {}. Các ví dụ dùng {target}: trong cấu hình của proxy, hãy \
+                 ghi địa chỉ mà proxy gọi được.\n",
             ways.join(", ")
         ));
     }
-    out.push_str("\nCaddy example:\n\n");
-    out.push_str(&SAMPLE_CADDY.replace(LOCAL_APP, target));
-    out.push_str("\nNginx example:\n\n");
-    out.push_str(&SAMPLE_NGINX.replace(LOCAL_APP, target));
+    out.push_str(&t!(en: "\nCaddy example:\n\n", vi: "\nVí dụ cho Caddy:\n\n"));
+    out.push_str(&sample(SAMPLE_CADDY, target));
+    out.push_str(&t!(en: "\nNginx example:\n\n", vi: "\nVí dụ cho Nginx:\n\n"));
+    out.push_str(&sample(SAMPLE_NGINX, target));
     out
 }
 
@@ -1109,5 +1253,78 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.files[0].content, "compose");
+    }
+
+    #[test]
+    fn the_checks_of_addresses_speak_vietnamese() {
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        for (bad, want) in [
+            ("nope", "viết theo dạng IP:PORT, như 10.0.0.5:3000"),
+            ("fd00::5:3000", "địa chỉ IPv6 phải để trong ngoặc vuông"),
+            ("10.0.0.5:0", "0 không phải số cổng (1 đến 65535)"),
+            ("a.test:3000", "a.test không phải địa chỉ IP"),
+            ("0.0.0.0:3000", "mọi địa chỉ"),
+            ("127.0.0.1:3000", "luôn được mở sẵn"),
+            ("203.0.113.5:3000", "không phải địa chỉ nội bộ"),
+        ] {
+            let err = valid_publish(bad).unwrap_err();
+            assert!(err.contains(want), "{bad}: {err}");
+        }
+        let err = valid_trusted_list("x").unwrap_err();
+        assert!(err.starts_with("x không phải địa chỉ IP"), "{err}");
+        let err = valid_trusted_list("").unwrap_err();
+        assert!(err.starts_with("nhập địa chỉ của proxy"), "{err}");
+        let err = valid_network_name("-").unwrap_err();
+        assert!(err.starts_with("chỉ dùng chữ cái"), "{err}");
+        let err = valid_subnet("x").unwrap_err();
+        assert!(err.starts_with("nhập một subnet"), "{err}");
+    }
+
+    #[test]
+    fn proxy_requirements_speak_vietnamese() {
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        let list = vec!["10.0.0.5:3000".to_string()];
+        let t = proxy_requirements(NO_PROXY, &list, Some("proxy"), "blog");
+        assert!(t.starts_with("Chỉ có Featherpost, dành cho "), "{t}");
+        for want in [
+            "chuyển PUBLIC_HOST và ADMIN_HOST tới blog-app:3000",
+            "Blog này trả lời tại 127.0.0.1:3000 từ máy chủ này, 10.0.0.5:3000 từ máy chủ khác, \
+             blog-app:3000 từ container trên Docker network proxy.",
+            "\nVí dụ cho Caddy:\n\n# single: ",
+            "\nVí dụ cho Nginx:\n\n# single: ",
+            "proxy_pass http://blog-app:3000;",
+        ] {
+            assert!(t.contains(want), "missing `{want}` in:\n{t}");
+        }
+        for english in ["Your proxy", "example:", "host name", "your TLS"] {
+            assert!(!t.contains(english), "{english}: {t}");
+        }
+
+        // Another release may ask for other things: its own words, and a line that says so.
+        let t = proxy_requirements("# Send all of it.\nservices: {}\n", &[], None, "blog");
+        assert!(
+            t.starts_with("(Phần yêu cầu dưới đây chỉ có tiếng Anh ở phiên bản này.)\n\nSend all"),
+            "{t}"
+        );
+    }
+
+    /// Everything in the English requirements that is not a plain word is in the Vietnamese ones.
+    /// When this fails, the comment of docker-compose.no-proxy.yml has changed: change
+    /// `REQUIREMENTS_VI` too, then the sum.
+    #[test]
+    fn the_vietnamese_requirements_follow_the_file() {
+        let english = leading_comment(NO_PROXY);
+        let exact = |w: &&str| {
+            w.chars()
+                .any(|c| c.is_ascii_digit() || matches!(c, '_' | '$' | '/'))
+        };
+        for word in english.split_whitespace().filter(exact) {
+            let word = word.trim_matches(['(', ')', ';', ',', ':', '.', '`', '"']);
+            assert!(REQUIREMENTS_VI.contains(word), "{word}");
+        }
+        let sum = english
+            .bytes()
+            .fold(0u32, |s, b| s.wrapping_mul(31).wrapping_add(b.into()));
+        assert_eq!(sum, 1_802_819_056);
     }
 }

@@ -285,6 +285,19 @@ pub(crate) mod testutil {
         (tmp, dir)
     }
 
+    /// What `run` prints with `--json`, once it is certain that it prints the same bytes in both
+    /// languages.
+    pub fn same_json(run: impl Fn() -> String) -> String {
+        use crate::i18n::{Lang, set};
+        set(Lang::En);
+        let english = run();
+        set(Lang::Vi);
+        let vietnamese = run();
+        assert!(!english.is_empty());
+        assert_eq!(english, vietnamese);
+        english
+    }
+
     /// A [`FakeRunner`](crate::runner::fake::FakeRunner) that behaves enough like Docker for the
     /// update and rollback flows: a successful archive command leaves its archive in the
     /// snapshot folder, answers can be scripted by a substring of the command line, and every

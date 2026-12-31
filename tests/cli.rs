@@ -5,6 +5,7 @@ use std::process::Command as Process;
 
 use clap::Parser;
 use fp_ctl::cli::{Cli, Command, ConfigCmd};
+use fp_ctl::i18n::Lang;
 use fp_ctl::types::{Channel, DeployMode, Proxy};
 
 fn parse(args: &[&str]) -> Cli {
@@ -183,6 +184,17 @@ fn other_commands_parse() {
             print_proxy_config: true
         })
     ));
+    for (args, want) in [
+        (&["config", "language"][..], None),
+        (&["config", "language", "vi"], Some(Lang::Vi)),
+        (&["config", "language", "en"], Some(Lang::En)),
+    ] {
+        match parse(args).command {
+            Some(Command::Config(ConfigCmd::Language { lang })) => assert_eq!(lang, want),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert!(Cli::try_parse_from(["fpostctl", "config", "language", "fr"]).is_err());
     match parse(&["logs", "-f", "--errors", "--since", "1h", "--caddy"]).command {
         Some(Command::Logs {
             follow,
@@ -265,4 +277,46 @@ fn the_folder_comes_from_fpostctl_dir_without_dir() {
         err.contains(&format!("no deployment in {}", tmp.path().display())),
         "{err}"
     );
+}
+
+/// The folder's file cannot give the language then, so the locale does.
+#[test]
+fn an_unreadable_fpostctl_toml_is_reported_in_the_language_of_the_locale() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("fpostctl.toml"), "half").unwrap();
+    let out = fpostctl()
+        .env_remove("FPOSTCTL_LANG")
+        .env("LC_ALL", "vi_VN.UTF-8")
+        .args(["status", "--dir"])
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.starts_with("lỗi: không đọc được "), "{err}");
+}
+
+#[test]
+fn config_language_changes_the_language_of_the_next_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("fpostctl.toml"),
+        "proxy = \"caddy\"\nmode = \"single\"\nchannel = \"stable\"\n\n[state]\nversion = \"0.4.1\"\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = fpostctl()
+            .env_remove("FPOSTCTL_LANG")
+            .env("LC_ALL", "C")
+            .args(args)
+            .arg("--dir")
+            .arg(tmp.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(run(&["config", "language"]).contains("English"));
+    assert!(run(&["config", "language", "vi"]).contains("tiếng Việt"));
+    assert!(run(&["config", "language"]).contains("Muốn đổi"));
 }

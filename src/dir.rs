@@ -21,12 +21,15 @@ pub enum Source {
 
 impl Source {
     /// How the folder was picked, for the line a command prints.
-    pub fn reason(self) -> &'static str {
+    pub fn reason(self) -> String {
         match self {
-            Source::Flag => "--dir",
-            Source::Env => DIR_ENV,
-            Source::System => "default",
-            Source::Home => "default for a user without root",
+            Source::Flag => "--dir".into(),
+            Source::Env => DIR_ENV.into(),
+            Source::System => t!(en: "default", vi: "mặc định"),
+            Source::Home => t!(
+                en: "default for a user without root",
+                vi: "mặc định khi không dùng quyền root"
+            ),
         }
     }
 }

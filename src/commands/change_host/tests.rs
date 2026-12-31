@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::address::Addresses;
 use crate::address::{OldAddress, OldRole, with_redirects};
-use crate::commands::testutil::{Rig, deployment};
+use crate::commands::testutil::{Rig, deployment, same_json};
 use crate::commands::{Validate, config, restore, rollback, service, status, update};
 use crate::envfile::EnvFile;
 use crate::i18n::{Lang, set};
@@ -604,7 +604,7 @@ fn a_caddy_that_does_not_start_puts_everything_back() {
         let (res, cap) = go(&dir, &r, &args);
         let m = failed(res);
         assert!(m.contains("caddy") && m.contains("put back"), "{m}");
-        assert!(!m.contains("Caddy is not running"), "{m}");
+        assert!(!m.contains("Caddy was not seen running"), "{m}");
         let said = cap.out();
         assert!(said.contains("unrecognized directive: foo"), "{said}");
         assert_eq!(files(&dir), before);
@@ -623,10 +623,24 @@ fn a_caddy_that_stays_down_after_putting_back_is_named() {
     r.on(CADDY_PS, caddy_is("restarting"));
     let m = failed(go(&dir, &r, &rename()).0);
     assert!(
-        m.contains("Everything was put back, but Caddy is not running"),
+        m.contains(
+            "Everything was put back, but Caddy was not seen running steadily: caddy keeps \
+             restarting: it stops at start (see the logs) (`fpostctl logs --caddy` shows its logs)"
+        ),
         "{m}"
     );
     assert_eq!(files(&dir), before);
+}
+
+/// Docker that stops answering says nothing about Caddy: its own words are the reason.
+#[test]
+fn putting_back_keeps_the_real_reason_when_docker_cannot_tell_about_caddy() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let r = rig(&dir);
+    r.on(CADDY_PS, out(1, "", "Cannot connect to the Docker daemon"));
+    let m = failed(go(&dir, &r, &rename()).0);
+    let (_, back) = m.split_once("Everything was put back, but ").unwrap();
+    assert!(back.contains("Cannot connect to the Docker daemon"), "{m}");
 }
 
 /// A power loss can leave an empty file.
@@ -1363,6 +1377,8 @@ fn other_commands_wait_for_an_unfinished_change() {
         restore::run(&mut ctx, Some("x".into()), None, None),
         config::portfolio(&mut ctx, Some("me.test"), false),
         config::publish(&mut ctx, &publish),
+        // It would be lost when the old files come back.
+        config::language(&mut ctx, Some(Lang::Vi)),
     ];
     for res in results {
         assert!(usage(res).contains("fpostctl change-host"));
@@ -1397,4 +1413,38 @@ fn change_host_speaks_vietnamese() {
     assert!(out.contains(want), "{out}");
     assert!(!out.contains("địa chỉ"), "{out}");
     set(Lang::En);
+}
+
+#[test]
+fn json_is_the_same_in_both_languages() {
+    let json = |args: &Args, unfinished: bool, dry_run: bool| {
+        same_json(|| {
+            let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+            if unfinished {
+                crate::i18n::in_english(|| interrupted(&dir));
+            }
+            let (res, cap) = go_with(&dir, &rig(&dir), args, Mode::Json, dry_run);
+            res.unwrap();
+            cap.out()
+        })
+    };
+    assert!(json(&to_split(), false, false).contains("\"changed\":true"));
+    assert!(json(&to_split(), false, true).contains("\"dry_run\":true"));
+    assert!(json(&to_split(), true, true).contains("\"unfinished\":true"));
+    let same = Args {
+        public_host: Some("blog.test".into()),
+        ..Args::default()
+    };
+    assert!(json(&same, false, false).contains("\"changed\":false"));
+}
+
+#[test]
+fn the_work_for_an_own_proxy_is_in_vietnamese() {
+    set(Lang::Vi);
+    let (_t, dir) = blog(DeployMode::Single, Proxy::None);
+    let (res, cap) = go(&dir, &rig(&dir), &rename());
+    res.unwrap();
+    let out = cap.out();
+    assert!(out.contains("Proxy của bạn phải:"), "{out}");
+    assert!(!out.contains("Your proxy must"), "{out}");
 }

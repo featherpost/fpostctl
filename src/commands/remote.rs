@@ -2,7 +2,7 @@
 
 use crate::VERSION;
 use crate::error::{CtlError, Result};
-use crate::i18n::{self, LANG_ENV};
+use crate::i18n::{LANG_ENV, Lang};
 use crate::runner::{Cmd, Runner, cmd};
 use crate::ui::Ui;
 
@@ -36,44 +36,59 @@ fn parse_version(stdout: &str) -> Option<&str> {
     stdout.split_whitespace().nth(1)
 }
 
-/// Run `fpostctl <argv>` on `host` over `ssh -t`, in this run's language; the value is the
-/// remote exit code.
-pub fn forward(r: &dyn Runner, ui: &mut Ui, host: &str, argv: &[String]) -> Result<i32> {
+/// Run `fpostctl <argv>` on `host` over `ssh -t`, in the language `lang`, or with `None` in the
+/// one that machine uses itself; the value is the remote exit code.
+pub fn forward(
+    r: &dyn Runner,
+    ui: &mut Ui,
+    host: &str,
+    argv: &[String],
+    lang: Option<Lang>,
+) -> Result<i32> {
     if host.is_empty() || host.starts_with('-') {
-        return Err(CtlError::Usage(format!("not an SSH target: {host:?}")));
+        return Err(CtlError::Usage(t!(
+            en: "not an SSH target: {host:?}",
+            vi: "không phải máy để kết nối SSH: {host:?}"
+        )));
     }
     let probe = r.run(&cmd("ssh", &[host, "fpostctl", "--version"]))?;
     match probe.code {
         0 => {
-            let remote = parse_version(&probe.stdout).unwrap_or("unknown");
+            let remote = parse_version(&probe.stdout)
+                .map_or_else(|| t!(en: "unknown", vi: "không rõ bản"), str::to_string);
             if remote != VERSION {
-                ui.warn(&format!(
-                    "fpostctl {remote} on {host} differs from this fpostctl {VERSION}"
+                ui.warn(&t!(
+                    en: "fpostctl {remote} on {host} differs from this fpostctl {VERSION}",
+                    vi: "fpostctl {remote} trên {host} khác với fpostctl {VERSION} trên máy này"
                 ));
             }
         }
         127 => {
-            return Err(CtlError::Failed(format!(
-                "fpostctl is not installed on {host}"
+            return Err(CtlError::Failed(t!(
+                en: "fpostctl is not installed on {host}",
+                vi: "máy {host} chưa cài fpostctl"
             )));
         }
         code => {
             let why = probe.stderr.trim();
             return Err(CtlError::Failed(if why.is_empty() {
-                format!("cannot run fpostctl on {host} (exit {code})")
+                t!(
+                    en: "cannot run fpostctl on {host} (exit {code})",
+                    vi: "không chạy được fpostctl trên {host} (mã thoát {code})"
+                )
             } else {
-                format!("cannot run fpostctl on {host}: {why}")
+                t!(
+                    en: "cannot run fpostctl on {host}: {why}",
+                    vi: "không chạy được fpostctl trên {host}: {why}"
+                )
             }));
         }
     }
-    let lang = format!("{LANG_ENV}={}", i18n::lang().as_str());
-    let mut args: Vec<String> = vec![
-        "-t".into(),
-        host.into(),
-        "env".into(),
-        lang,
-        "fpostctl".into(),
-    ];
+    let mut args: Vec<String> = vec!["-t".into(), host.into()];
+    if let Some(lang) = lang {
+        args.extend(["env".into(), format!("{LANG_ENV}={}", lang.as_str())]);
+    }
+    args.push("fpostctl".into());
     args.extend(remote_args(argv));
     Ok(r.run_attached(&Cmd {
         program: "ssh".into(),
@@ -87,6 +102,8 @@ mod tests {
     use crate::runner::Out;
     use crate::runner::fake::FakeRunner;
     use crate::ui::Mode;
+
+    const EN: Option<Lang> = Some(Lang::En);
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|a| a.to_string()).collect()
@@ -110,7 +127,7 @@ mod tests {
         r.on("ssh -t me@h env FPOSTCTL_LANG=en fpostctl", out(3, "", ""));
         let (mut ui, cap) = Ui::capture(Mode::Plain, false);
         let argv = s(&["--host", "me@h", "logs", "--since=1h", "--dir", "/a b"]);
-        assert_eq!(forward(&r, &mut ui, "me@h", &argv).unwrap(), 3);
+        assert_eq!(forward(&r, &mut ui, "me@h", &argv, EN).unwrap(), 3);
         assert_eq!(
             r.calls(),
             [
@@ -147,7 +164,7 @@ mod tests {
         r.on("ssh h fpostctl --version", out(0, "fpostctl 9.9.9\n", ""));
         r.on("ssh -t h env FPOSTCTL_LANG=en fpostctl", out(0, "", ""));
         let (mut ui, cap) = Ui::capture(Mode::Plain, false);
-        assert_eq!(forward(&r, &mut ui, "h", &s(&["status"])).unwrap(), 0);
+        assert_eq!(forward(&r, &mut ui, "h", &s(&["status"]), EN).unwrap(), 0);
         let text = cap.out();
         assert!(
             text.contains("warning:") && text.contains("9.9.9"),
@@ -161,14 +178,40 @@ mod tests {
         let r = FakeRunner::new();
         r.on("ssh h fpostctl --version", out(127, "", "not found"));
         let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
-        match forward(&r, &mut ui, "h", &s(&["status"])) {
+        match forward(&r, &mut ui, "h", &s(&["status"]), EN) {
             Err(CtlError::Failed(m)) => assert_eq!(m, "fpostctl is not installed on h"),
             other => panic!("unexpected: {other:?}"),
         }
         assert_eq!(r.calls().len(), 1);
         assert!(matches!(
-            forward(&r, &mut ui, "-oProxyCommand=x", &[]),
+            forward(&r, &mut ui, "-oProxyCommand=x", &[], EN),
             Err(CtlError::Usage(_))
         ));
+    }
+
+    /// `config language` is about the server's own setting, which `FPOSTCTL_LANG` would hide.
+    #[test]
+    fn without_a_language_the_other_machine_uses_its_own() {
+        let r = FakeRunner::new();
+        let version = format!("fpostctl {VERSION}\n");
+        r.on("ssh h fpostctl --version", out(0, &version, ""));
+        r.on("ssh -t h fpostctl", out(0, "", ""));
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+        let argv = s(&["--host", "h", "config", "language", "vi"]);
+        assert_eq!(forward(&r, &mut ui, "h", &argv, None).unwrap(), 0);
+        assert_eq!(
+            r.calls().last().unwrap(),
+            "ssh -t h fpostctl 'config' 'language' 'vi'"
+        );
+    }
+
+    #[test]
+    fn a_machine_without_fpostctl_is_explained_in_vietnamese() {
+        crate::i18n::set(Lang::Vi);
+        let r = FakeRunner::new();
+        r.on("ssh h fpostctl --version", out(127, "", "not found"));
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+        let err = forward(&r, &mut ui, "h", &[], Some(Lang::Vi)).unwrap_err();
+        assert_eq!(err.to_string(), "máy h chưa cài fpostctl");
     }
 }

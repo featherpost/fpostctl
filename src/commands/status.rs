@@ -10,38 +10,64 @@ use crate::health::check_hosts;
 use crate::i18n;
 use crate::release;
 use crate::runner::cmd;
-use crate::snapshot;
+use crate::snapshot::{self, Snapshot};
 use crate::state::{self, CtlFile, RunState};
 use crate::types::Proxy;
 use crate::ui::Mode;
 
-pub(super) fn health_word(h: Health) -> &'static str {
+pub(super) fn health_word(h: Health) -> String {
     match h {
-        Health::Healthy => "healthy",
-        Health::Starting => "starting",
-        Health::Unhealthy => "unhealthy",
-        Health::Stopped => "stopped",
-        Health::Restarting => "restarting (it stops at start: see `fpostctl logs`)",
-        Health::Missing => "not running",
+        Health::Healthy => t!(en: "healthy", vi: "chạy tốt"),
+        Health::Starting => t!(en: "starting", vi: "đang khởi động"),
+        Health::Unhealthy => t!(en: "unhealthy", vi: "đang gặp lỗi"),
+        Health::Stopped => t!(en: "stopped", vi: "đã dừng"),
+        Health::Restarting => t!(
+            en: "restarting (it stops at start: see `fpostctl logs`)",
+            vi: "khởi động lại liên tục (vừa chạy đã dừng: xem `fpostctl logs`)"
+        ),
+        Health::Missing => t!(en: "not running", vi: "không chạy"),
     }
+}
+
+/// The container's state when Docker does not say.
+pub(super) fn health_unknown() -> String {
+    t!(en: "unavailable", vi: "không kiểm tra được")
+}
+
+pub(super) fn version_line(st: &RunState) -> String {
+    t!(en: "Version: {}", vi: "Phiên bản: {}", st.version)
+}
+
+pub(super) fn last_snapshot_line(newest: Option<&Snapshot>) -> String {
+    match newest {
+        Some(s) => t!(
+            en: "Last snapshot: {} ({})",
+            vi: "Bản sao lưu gần nhất: {} ({})",
+            s.name,
+            human_bytes(s.bytes)
+        ),
+        None => t!(en: "Last snapshot: none", vi: "Bản sao lưu gần nhất: chưa có"),
+    }
+}
+
+pub(super) fn newer_line(version: &str) -> String {
+    t!(en: "Update: {version} is available", vi: "Cập nhật: đã có bản {version}")
 }
 
 /// The deployment's state, or an error when `init` did not finish.
 fn deployed(ctx: &Ctx) -> Result<(CtlFile, RunState)> {
     let file = state::require(&ctx.dir)?;
-    let st = file
-        .state
-        .clone()
-        .ok_or_else(|| CtlError::Usage("init has not finished: run fpostctl init".into()))?;
+    let st = file.state.clone().ok_or_else(state::init_not_finished)?;
     Ok((file, st))
 }
 
 /// The warning for an update that recorded its target and never finished.
 pub(super) fn unfinished(st: &RunState) -> Option<String> {
     st.pending_version.as_ref().map(|v| {
-        format!(
-            "update to {v} did not finish \u{2014} run `{}` to finish it or `fpostctl rollback`",
-            super::update::finish_command(v)
+        let finish = super::update::finish_command(v);
+        t!(
+            en: "update to {v} did not finish \u{2014} run `{finish}` to finish it or `fpostctl rollback`",
+            vi: "lần cập nhật lên {v} chưa xong \u{2014} hãy chạy `{finish}` để làm tiếp cho xong, hoặc `fpostctl rollback` để quay lại bản trước"
         )
     })
 }
@@ -108,7 +134,14 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     let c = Compose::new(ctx.r, &ctx.dir);
 
     let state = c.health(APP).ok();
-    let health = state.map(health_word).unwrap_or("unavailable");
+    let json = ctx.ui.mode == Mode::Json;
+    let health = || state.map_or_else(health_unknown, health_word);
+    // The values of `--json` are in English.
+    let health = if json {
+        i18n::in_english(health)
+    } else {
+        health()
+    };
     // Docker's "up" of a container that keeps restarting counts from its last start: noise.
     let uptime = running_for(&c).filter(|_| state != Some(Health::Restarting));
     let host_names = env
@@ -125,33 +158,28 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     let newest = snapshot::list(&ctx.dir)
         .ok()
         .and_then(|l| l.into_iter().next());
-    let tls = (file.proxy == Proxy::Caddy).then(|| {
-        if !host_health.is_empty() && host_health.iter().all(|h| h.ok) {
-            "valid"
-        } else {
-            "unavailable"
-        }
-    });
+    // Whether every host answers over HTTPS, with Caddy.
+    let tls = (file.proxy == Proxy::Caddy)
+        .then(|| !host_health.is_empty() && host_health.iter().all(|h| h.ok));
     let find_update = || -> std::result::Result<Option<String>, String> {
         let rels = release::list(ctx.r).map_err(|e| e.to_string())?;
         if let Some(note) = own_image(&st) {
             return Err(note);
         }
         let current = Version::parse(st.version.trim_start_matches('v'))
-            .map_err(|e| format!("cannot read the running version: {e}"))?;
+            .map_err(|e| unreadable_version(&e))?;
         Ok(release::newer_than(&rels, &current, file.channel)
             .first()
             .map(|r| r.version.to_string()))
     };
-    // With `--json` the reason of a failure is a value, in English.
-    let update = if ctx.ui.mode == Mode::Json {
+    let update = if json {
         i18n::in_english(find_update)
     } else {
         find_update()
     };
     let aside = snapshot::list_aside(&ctx.dir).unwrap_or_default();
 
-    if ctx.ui.mode == Mode::Json {
+    if json {
         let value = json!({
             "version": st.version,
             "pending_version": st.pending_version,
@@ -166,7 +194,7 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
                 .map(|(t, a)| json!({ "total_bytes": t, "available_bytes": a }))
                 .or(vm_mem.map(|t| json!({ "total_bytes": t, "available_bytes": null }))),
             "newest_snapshot": newest.as_ref().map(|s| json!({ "name": s.name, "bytes": s.bytes })),
-            "tls": tls,
+            "tls": tls.map(|ok| if ok { "valid" } else { "unavailable" }),
             "update": match &update {
                 Ok(latest) => json!({ "available": latest.is_some(), "latest": latest, "error": null }),
                 Err(e) => json!({ "available": false, "latest": null, "error": e }),
@@ -178,8 +206,8 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     }
 
     let ui = &mut *ctx.ui;
-    ui.intro("Featherpost status");
-    ui.info(&format!("Version: {}", st.version));
+    ui.intro(&t!(en: "Featherpost status", vi: "Tình trạng Featherpost"));
+    ui.info(&version_line(&st));
     if let Some(w) = state::unfinished_change(&ctx.dir) {
         ui.warn(&w);
     }
@@ -187,51 +215,75 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
         ui.warn(&w);
     }
     match &uptime {
-        Some(up) => ui.info(&format!("Container: {health} (up {up})")),
-        None => ui.info(&format!("Container: {health}")),
+        // Docker's own words, such as `3 hours ago`.
+        Some(up) => ui.info(&t!(
+            en: "Container: {health} (up {up})",
+            vi: "Container: {health} (Docker báo: {up})"
+        )),
+        None => ui.info(&t!(en: "Container: {health}", vi: "Container: {health}")),
     }
     for h in &host_health {
-        let word = if h.ok { "ok" } else { "failed" };
+        let word = if h.ok {
+            t!(en: "ok", vi: "ok")
+        } else {
+            t!(en: "failed", vi: "lỗi")
+        };
         ui.info(&format!("{}: {word} {}", h.host, h.detail));
     }
-    let size = |n: Option<u64>| n.map_or("unknown".to_string(), human_bytes);
-    ui.info(&format!("Disk: {} free, data {}", size(free), size(data)));
+    let size = |n: Option<u64>| n.map_or_else(|| t!(en: "unknown", vi: "không rõ"), human_bytes);
+    ui.info(&t!(
+        en: "Disk: {} free, data {}",
+        vi: "Ổ đĩa: còn trống {}, dữ liệu {}",
+        size(free),
+        size(data)
+    ));
     match mem {
-        Some((t, a)) => ui.info(&format!(
-            "Memory: {} available of {}",
+        Some((t, a)) => ui.info(&t!(
+            en: "Memory: {} available of {}",
+            vi: "Bộ nhớ: còn {} trên tổng {}",
             human_bytes(a),
             human_bytes(t)
         )),
         None => match vm_mem {
-            Some(t) => ui.info(&format!(
-                "Memory: {} in Docker's VM (available unknown)",
+            Some(t) => ui.info(&t!(
+                en: "Memory: {} in Docker's VM (available unknown)",
+                vi: "Bộ nhớ: {} trong máy ảo của Docker (không rõ còn trống bao nhiêu)",
                 human_bytes(t)
             )),
-            None => ui.info("Memory: unknown"),
+            None => ui.info(&t!(en: "Memory: unknown", vi: "Bộ nhớ: không rõ")),
         },
     }
-    match &newest {
-        Some(s) => ui.info(&format!(
-            "Last snapshot: {} ({})",
-            s.name,
-            human_bytes(s.bytes)
+    ui.info(&last_snapshot_line(newest.as_ref()));
+    match tls {
+        Some(true) => ui.info(&t!(en: "TLS: valid", vi: "TLS: chạy tốt")),
+        Some(false) => ui.info(&t!(
+            en: "TLS: unavailable",
+            vi: "TLS: chưa xác nhận được, vì có tên miền không trả lời"
         )),
-        None => ui.info("Last snapshot: none"),
-    }
-    if let Some(tls) = tls {
-        ui.info(&format!("TLS: {tls}"));
+        None => {}
     }
     match &update {
-        Ok(Some(v)) => ui.info(&format!("Update: {v} is available")),
-        Ok(None) => ui.info("Update: up to date"),
-        Err(e) if own_image(&st).is_some() => ui.info(&format!("Update: not checked: {e}")),
-        Err(e) => ui.info(&format!("update check: unavailable ({e})")),
+        Ok(Some(v)) => ui.info(&newer_line(v)),
+        Ok(None) => ui.info(&t!(
+            en: "Update: up to date",
+            vi: "Cập nhật: đang dùng bản mới nhất"
+        )),
+        Err(e) if own_image(&st).is_some() => ui.info(&t!(
+            en: "Update: not checked: {e}",
+            vi: "Cập nhật: không kiểm tra: {e}"
+        )),
+        Err(e) => ui.info(&t!(
+            en: "update check: unavailable ({e})",
+            vi: "Cập nhật: chưa kiểm tra được ({e})"
+        )),
     }
     if !aside.is_empty() {
         let list: Vec<String> = aside.iter().map(|p| p.display().to_string()).collect();
-        ui.warn(&format!(
-            "data moved aside when a snapshot was put back: {} \u{2014} remove it when you no \
-             longer need it (`fpostctl snapshots --remove-aside`)",
+        ui.warn(&t!(
+            en: "data moved aside when a snapshot was put back: {} \u{2014} remove it when you no \
+                 longer need it (`fpostctl snapshots --remove-aside`)",
+            vi: "dữ liệu cũ được cất riêng khi khôi phục bản sao lưu: {} \u{2014} khi không cần nữa, \
+                 hãy xóa bằng `fpostctl snapshots --remove-aside`",
             list.join(", ")
         ));
     }
@@ -245,21 +297,34 @@ fn own_image(st: &RunState) -> Option<String> {
     Version::parse(st.version.trim_start_matches('v'))
         .is_err()
         .then(|| {
-            format!(
-                "this deployment runs your own image {image}, which fpostctl cannot compare \
-                 with the releases (`fpostctl update --to <VERSION>` goes back to an official one)"
+            t!(
+                en: "this deployment runs your own image {image}, which fpostctl cannot compare \
+                     with the releases (`fpostctl update --to <VERSION>` goes back to an official one)",
+                vi: "blog này chạy image riêng {image}, fpostctl không so sánh được với các bản phát \
+                     hành (muốn quay về bản chính thức: `fpostctl update --to <phiên bản>`)"
             )
         })
 }
 
+fn unreadable_version(err: &semver::Error) -> String {
+    t!(
+        en: "cannot read the running version: {err}",
+        vi: "không đọc được phiên bản đang chạy: {err}"
+    )
+}
+
 pub fn versions(ctx: &mut Ctx) -> Result<()> {
     let (file, st) = deployed(ctx)?;
-    let note = own_image(&st);
+    let note = if ctx.ui.mode == Mode::Json {
+        i18n::in_english(|| own_image(&st))
+    } else {
+        own_image(&st)
+    };
     let newer = match &note {
         Some(_) => Vec::new(),
         None => {
             let current = Version::parse(st.version.trim_start_matches('v'))
-                .map_err(|e| CtlError::Failed(format!("cannot read the running version: {e}")))?;
+                .map_err(|e| CtlError::Failed(unreadable_version(&e)))?;
             let releases = release::list(ctx.r)?;
             release::newer_than(&releases, &current, file.channel)
                 .into_iter()
@@ -281,22 +346,29 @@ pub fn versions(ctx: &mut Ctx) -> Result<()> {
         return Ok(());
     }
     let ui = &mut *ctx.ui;
-    ui.info(&format!("Running: {}", st.version));
+    ui.info(&t!(en: "Running: {}", vi: "Đang chạy: {}", st.version));
     if let Some(w) = unfinished(&st) {
         ui.warn(&w);
     }
     match &st.previous_version {
-        Some(p) => ui.info(&format!("Previous: {p}")),
-        None => ui.info("Previous: none"),
+        Some(p) => ui.info(&t!(en: "Previous: {p}", vi: "Bản trước: {p}")),
+        None => ui.info(&t!(en: "Previous: none", vi: "Bản trước: không có")),
     }
     if let Some(n) = &note {
-        ui.info(&format!("Newer: not checked: {n}"));
+        ui.info(&t!(
+            en: "Newer: not checked: {n}",
+            vi: "Bản mới hơn: không kiểm tra: {n}"
+        ));
     } else if newer.is_empty() {
-        ui.info("Newer: none");
+        ui.info(&t!(en: "Newer: none", vi: "Bản mới hơn: không có"));
     }
     for r in newer {
         let day = r.published.get(..10).unwrap_or("");
-        ui.info(&format!("Newer: {} ({day})", r.version));
+        ui.info(&t!(
+            en: "Newer: {} ({day})",
+            vi: "Bản mới hơn: {} ({day})",
+            r.version
+        ));
     }
     Ok(())
 }
@@ -304,7 +376,7 @@ pub fn versions(ctx: &mut Ctx) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::testutil::deployment;
+    use crate::commands::testutil::{deployment, same_json};
     use crate::runner::fake::FakeRunner;
     use crate::runner::{HttpResp, Out};
     use crate::ui::{Mode, Ui};
@@ -434,26 +506,117 @@ mod tests {
         assert!(out.contains("Version: 0.4.2"), "{out}");
     }
 
+    /// What `status` or `versions` prints with `--json`, the same in both languages.
+    fn json_of(
+        dir: &std::path::Path,
+        script: impl Fn(&FakeRunner),
+        command: fn(&mut Ctx) -> Result<()>,
+    ) -> serde_json::Value {
+        let out = same_json(|| {
+            let r = FakeRunner::new();
+            script(&r);
+            let (mut ui, cap) = Ui::capture(Mode::Json, false);
+            command(&mut Ctx {
+                dir: dir.to_path_buf(),
+                r: &r,
+                ui: &mut ui,
+                dry_run: false,
+            })
+            .unwrap();
+            cap.out()
+        });
+        serde_json::from_str(out.trim()).unwrap()
+    }
+
     #[test]
-    fn status_json_keeps_githubs_error_in_english() {
+    fn json_is_the_same_in_both_languages() {
         let (_t, dir) = deployment(5);
-        let r = FakeRunner::new();
-        script(&r, resp(403, "rate limited"));
-        crate::i18n::set(crate::i18n::Lang::Vi);
-        let (mut ui, cap) = Ui::capture(Mode::Json, false);
-        run(&mut Ctx {
-            dir,
-            r: &r,
-            ui: &mut ui,
-            dry_run: false,
-        })
-        .unwrap();
-        let v: serde_json::Value = serde_json::from_str(cap.out().trim()).unwrap();
+        let v = json_of(&dir, |r| script(r, resp(200, RELEASES)), run);
+        assert_eq!(v["container"]["health"], "healthy");
+        assert_eq!(v["tls"], "valid");
+        let v = json_of(&dir, |r| script(r, resp(200, RELEASES)), versions);
+        assert_eq!(v["newer"][0]["version"], "0.4.3");
+
+        // Nothing answers.
+        let v = json_of(&dir, |_| {}, run);
+        assert_eq!(v["container"]["health"], "unavailable");
+        assert_eq!(v["tls"], "unavailable");
+        for (state, want) in [
+            ("exited", "stopped"),
+            (
+                "restarting",
+                "restarting (it stops at start: see `fpostctl logs`)",
+            ),
+        ] {
+            let ps = format!("{{\"Service\":\"featherpost\",\"State\":\"{state}\"}}\n");
+            let v = json_of(&dir, |r| r.on("docker compose", ok(&ps)), run);
+            assert_eq!(v["container"]["health"], want);
+        }
+
+        // GitHub's error, a version that is none and an image of one's own.
+        let v = json_of(&dir, |r| script(r, resp(403, "rate limited")), run);
         let error = v["update"]["error"].as_str().unwrap();
         assert!(
             error.contains(": refused (GitHub's rate limit for this address"),
             "{error}"
         );
+        let mut file = CtlFile::load(&dir).unwrap().unwrap();
+        file.state.as_mut().unwrap().version = "edge".into();
+        file.save(&dir).unwrap();
+        let v = json_of(&dir, |r| script(r, resp(200, RELEASES)), run);
+        let error = v["update"]["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("cannot read the running version"),
+            "{error}"
+        );
+        file.state.as_mut().unwrap().image = Some("me/featherpost".into());
+        file.save(&dir).unwrap();
+        let note = "this deployment runs your own image me/featherpost";
+        let v = json_of(&dir, |r| script(r, resp(200, RELEASES)), run);
+        assert!(v["update"]["error"].as_str().unwrap().starts_with(note));
+        let v = json_of(&dir, |r| script(r, resp(200, RELEASES)), versions);
+        assert!(v["note"].as_str().unwrap().starts_with(note));
+    }
+
+    #[test]
+    fn status_and_versions_speak_vietnamese() {
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        let (_t, dir) = deployment(5);
+        make_snapshot(&dir, "20261213-100000-manual");
+        std::fs::create_dir_all(dir.join("snapshots/20261212-100000-before-restore")).unwrap();
+        let mut file = CtlFile::load(&dir).unwrap().unwrap();
+        file.state.as_mut().unwrap().pending_version = Some("0.4.3".into());
+        file.save(&dir).unwrap();
+        let r = FakeRunner::new();
+        script(&r, resp(200, RELEASES));
+        let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+        let mut ctx = Ctx {
+            dir,
+            r: &r,
+            ui: &mut ui,
+            dry_run: false,
+        };
+        run(&mut ctx).unwrap();
+        versions(&mut ctx).unwrap();
+        let out = cap.out();
+        for want in [
+            "Tình trạng Featherpost\n",
+            "Phiên bản: 0.4.2\n",
+            "cảnh báo: lần cập nhật lên 0.4.3 chưa xong",
+            "Container: chạy tốt (Docker báo: 3 hours ago)\n",
+            "blog.example: ok 200 (12 ms)\n",
+            "Ổ đĩa: còn trống 40.0 GiB, dữ liệu 5.0 MiB\n",
+            "Bộ nhớ: còn 976.6 MiB trên tổng 1.9 GiB\n",
+            "Bản sao lưu gần nhất: 20261213-100000-manual (2 B)\n",
+            "TLS: chạy tốt\n",
+            "Cập nhật: đã có bản 0.4.3\n",
+            "`fpostctl snapshots --remove-aside`",
+            "Đang chạy: 0.4.2\n",
+            "Bản trước: 0.4.1\n",
+            "Bản mới hơn: 0.4.3 (2026-12-10)\n",
+        ] {
+            assert!(out.contains(want), "missing `{want}` in:\n{out}");
+        }
     }
 
     #[test]

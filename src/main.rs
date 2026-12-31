@@ -26,7 +26,13 @@ fn run(cli: Cli) -> Result<u8> {
     let mut ui = Ui::new(Mode::detect(cli.json), cli.yes);
     if let Some(host) = &cli.host {
         let argv: Vec<String> = std::env::args().skip(1).collect();
-        let code = remote::forward(&SystemRunner, &mut ui, host, &argv)?;
+        // The server's own language is what `config language` shows and changes.
+        let own = matches!(
+            cli.command,
+            Some(Command::Config(ConfigCmd::Language { .. }))
+        );
+        let lang = (!own).then(i18n::lang);
+        let code = remote::forward(&SystemRunner, &mut ui, host, &argv, lang)?;
         return Ok(exit_byte(code));
     }
     // About this program, not about a deployment: no folder is needed.
@@ -45,12 +51,23 @@ fn run(cli: Cli) -> Result<u8> {
     let (dir, source) = fp_ctl::dir::resolve_here(cli.dir);
     let explicit_dir = source == Source::Flag;
     if ui.mode == Mode::Pretty && !explicit_dir {
-        eprintln!("Deployment folder: {} ({})", dir.display(), source.reason());
+        eprintln!(
+            "{}",
+            t!(
+                en: "Deployment folder: {} ({})",
+                vi: "Thư mục cài đặt: {} ({})",
+                dir.display(),
+                source.reason()
+            )
+        );
     }
     let Some(command) = cli.command else {
         if ui.mode != Mode::Pretty {
             let _ = Cli::command().print_help();
-            return Err(CtlError::Usage("no command given".into()));
+            return Err(CtlError::Usage(t!(
+                en: "no command given",
+                vi: "chưa có lệnh nào"
+            )));
         }
         let mut ctx = Ctx {
             dir: dir.clone(),
@@ -108,6 +125,7 @@ fn run(cli: Cli) -> Result<u8> {
                 allow_public,
             },
         )?,
+        Command::Config(ConfigCmd::Language { lang }) => config::language(&mut ctx, lang)?,
         Command::Init {
             print_proxy_config: true,
             ..

@@ -6,6 +6,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 use super::*;
+use crate::commands::testutil::same_json;
 use crate::runner::fake::FakeRunner;
 use crate::runner::{Cmd, HttpResp, Out, SystemRunner};
 use crate::ui::Captured;
@@ -306,4 +307,20 @@ fn upgrade_speaks_vietnamese_but_not_in_json() {
         "fpostctl mới không chạy được trên máy này (mã thoát 0: \"other\"); chưa có gì thay đổi"
     );
     s.assert_untouched();
+}
+
+#[test]
+fn json_is_the_same_in_both_languages() {
+    for (installed, dry, check) in [
+        ("0.2.0-rc.1", false, true),
+        ("0.2.0-rc.1", true, false),
+        ("0.2.0-rc.1", false, false),
+        ("0.2.0-rc.2", false, false),
+    ] {
+        same_json(|| {
+            let (got, cap) = setup(installed, WORKS).go(Mode::Json, true, dry, check);
+            got.unwrap();
+            cap.out()
+        });
+    }
 }

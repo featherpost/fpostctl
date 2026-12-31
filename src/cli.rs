@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use crate::VERSION;
+use crate::i18n::Lang;
 use crate::types::{Channel, DeployMode};
 
 #[derive(Parser, Debug)]
@@ -184,5 +185,11 @@ pub enum ConfigCmd {
         /// nobody can open it. Nothing stored changes.
         #[arg(long, conflicts_with = "domain")]
         none: bool,
+    },
+    /// Show or set the language of fpostctl's messages: vi (Vietnamese) or en (English).
+    Language {
+        /// The new language. Without it, show the one in use.
+        #[arg(value_name = "LANG", value_enum)]
+        lang: Option<Lang>,
     },
 }

@@ -2,12 +2,12 @@
 
 use semver::Version;
 
-use super::{Ctx, change_host, human_bytes, init, restore, rollback, service, status, update};
+use super::{Ctx, change_host, init, restore, rollback, service, status, update};
 use crate::docker::{APP, Compose};
 use crate::error::{CtlError, Result};
 use crate::release;
 use crate::snapshot;
-use crate::state::{CtlFile, RunState};
+use crate::state::{self, CtlFile, RunState};
 
 /// What the operator can pick.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,22 +29,38 @@ pub enum Action {
 pub fn items(state: &RunState, newer: Option<&str>, rollback_ready: bool) -> Vec<(Action, String)> {
     let mut out = Vec::new();
     if let Some(v) = newer {
-        out.push((Action::Update, format!("Update to {v}")));
+        out.push((
+            Action::Update,
+            t!(en: "Update to {v}", vi: "Cập nhật lên {v}"),
+        ));
     }
-    out.push((Action::Status, "Status".into()));
-    out.push((Action::Logs, "Logs".into()));
-    out.push((Action::Snapshot, "Snapshot now".into()));
-    out.push((Action::Restore, "Restore\u{2026}".into()));
+    out.push((Action::Status, t!(en: "Status", vi: "Xem tình trạng")));
+    out.push((Action::Logs, t!(en: "Logs", vi: "Xem log")));
+    out.push((
+        Action::Snapshot,
+        t!(en: "Snapshot now", vi: "Tạo bản sao lưu ngay"),
+    ));
+    out.push((
+        Action::Restore,
+        t!(en: "Restore\u{2026}", vi: "Khôi phục\u{2026}"),
+    ));
     if let Some(prev) = state.previous_version.as_ref().filter(|_| rollback_ready) {
-        out.push((Action::Rollback, format!("Roll back to {prev}")));
+        out.push((
+            Action::Rollback,
+            t!(en: "Roll back to {prev}", vi: "Quay lại bản {prev}"),
+        ));
     }
-    out.push((Action::Restart, "Restart".into()));
+    out.push((Action::Restart, t!(en: "Restart", vi: "Khởi động lại")));
     out.push((
         Action::ChangeHost,
         t!(en: "Change domain\u{2026}", vi: "Đổi tên miền\u{2026}"),
     ));
-    out.push((Action::Quit, "Quit".into()));
+    out.push(quit());
     out
+}
+
+fn quit() -> (Action, String) {
+    (Action::Quit, t!(en: "Quit", vi: "Thoát"))
 }
 
 /// Whether `rollback` has something to put back: a previous version and the snapshot of the
@@ -59,8 +75,11 @@ fn can_roll_back(dir: &std::path::Path, st: &RunState) -> bool {
 /// The items when there is no deployment yet.
 pub fn items_without_deployment() -> Vec<(Action, String)> {
     vec![
-        (Action::Init, "Set up a new deployment (init)".into()),
-        (Action::Quit, "Quit".into()),
+        (
+            Action::Init,
+            t!(en: "Set up a new deployment (init)", vi: "Cài blog mới (init)"),
+        ),
+        quit(),
     ]
 }
 
@@ -69,8 +88,7 @@ pub fn items_without_deployment() -> Vec<(Action, String)> {
 fn header(ctx: &mut Ctx, file: &CtlFile, st: &RunState) -> Option<String> {
     let health = Compose::new(ctx.r, &ctx.dir)
         .health(APP)
-        .map(status::health_word)
-        .unwrap_or("unavailable");
+        .map_or_else(|_| status::health_unknown(), status::health_word);
     let newest = snapshot::list(&ctx.dir)
         .ok()
         .and_then(|l| l.into_iter().next());
@@ -81,32 +99,34 @@ fn header(ctx: &mut Ctx, file: &CtlFile, st: &RunState) -> Option<String> {
             .map(|r| r.version.to_string())
     });
     let ui = &mut *ctx.ui;
-    ui.intro("Featherpost");
-    ui.info(&format!("Version: {}", st.version));
+    ui.intro(&title());
+    ui.info(&status::version_line(st));
     if let Some(w) = status::unfinished(st) {
         ui.warn(&w);
     }
-    ui.info(&format!("Container: {health}"));
-    match &newest {
-        Some(s) => ui.info(&format!(
-            "Last snapshot: {} ({})",
-            s.name,
-            human_bytes(s.bytes)
-        )),
-        None => ui.info("Last snapshot: none"),
-    }
+    ui.info(&t!(en: "Container: {health}", vi: "Container: {health}"));
+    ui.info(&status::last_snapshot_line(newest.as_ref()));
     if let Some(v) = &newer {
-        ui.info(&format!("Update: {v} is available"));
+        ui.info(&status::newer_line(v));
     }
     newer
+}
+
+/// The name of the program, the same in both languages.
+fn title() -> String {
+    t!(en: "Featherpost", vi: "Featherpost")
 }
 
 /// `explicit_dir`: the folder was named with `--dir` (see [`init::run`]).
 pub fn run(ctx: &mut Ctx, explicit_dir: bool) -> Result<()> {
     if !ctx.ui.can_prompt() {
-        return Err(CtlError::Usage("the menu needs a terminal".into()));
+        return Err(CtlError::Usage(t!(
+            en: "the menu needs a terminal",
+            vi: "menu cần một terminal"
+        )));
     }
-    let loaded = CtlFile::load(&ctx.dir)?;
+    let loaded = state::load(&ctx.dir)?;
+    let question = t!(en: "What do you want to do?", vi: "Bạn muốn làm gì?");
     let action = match loaded
         .as_ref()
         .and_then(|f| f.state.as_ref().map(|s| (f, s)))
@@ -114,17 +134,17 @@ pub fn run(ctx: &mut Ctx, explicit_dir: bool) -> Result<()> {
         Some((file, st)) => {
             let newer = header(ctx, file, st);
             let ready = can_roll_back(&ctx.dir, st);
-            ctx.ui.select(
-                "What do you want to do?",
-                &items(st, newer.as_deref(), ready),
-            )?
+            ctx.ui
+                .select(&question, &items(st, newer.as_deref(), ready))?
         }
         None => {
-            ctx.ui.intro("Featherpost");
-            ctx.ui
-                .info(&format!("No finished deployment in {}", ctx.dir.display()));
-            ctx.ui
-                .select("What do you want to do?", &items_without_deployment())?
+            ctx.ui.intro(&title());
+            ctx.ui.info(&t!(
+                en: "No finished deployment in {}",
+                vi: "Chưa có blog nào cài xong trong {}",
+                ctx.dir.display()
+            ));
+            ctx.ui.select(&question, &items_without_deployment())?
         }
     };
     match action {
@@ -244,5 +264,27 @@ mod tests {
             "{:?}",
             r.calls()
         );
+    }
+
+    #[test]
+    fn the_menu_speaks_vietnamese() {
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        let all = items(&state(Some("0.4.0")), Some("0.4.3"), true);
+        let labels: Vec<&str> = all.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Cập nhật lên 0.4.3",
+                "Xem tình trạng",
+                "Xem log",
+                "Tạo bản sao lưu ngay",
+                "Khôi phục\u{2026}",
+                "Quay lại bản 0.4.0",
+                "Khởi động lại",
+                "Đổi tên miền\u{2026}",
+                "Thoát"
+            ]
+        );
+        assert_eq!(items_without_deployment()[0].1, "Cài blog mới (init)");
     }
 }

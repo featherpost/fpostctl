@@ -1395,3 +1395,26 @@ fn json_is_the_same_in_both_languages() {
     );
     assert!(shown.contains("nếu lỗi: quay lại bản trước"), "{shown}");
 }
+
+#[test]
+fn a_caddyfile_that_is_not_text_is_not_called_missing() {
+    for (lang, want) in [
+        (
+            crate::i18n::Lang::En,
+            "Caddyfile.split: cannot be read: stream did not contain valid UTF-8",
+        ),
+        (
+            crate::i18n::Lang::Vi,
+            "Caddyfile.split: không đọc được: stream did not contain valid UTF-8",
+        ),
+    ] {
+        crate::i18n::set(lang);
+        let s = setup(&[HEALTHY]);
+        std::fs::write(s.dir.join("Caddyfile.split"), b"# caf\xff\n").unwrap();
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+        let err = go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(want), "{msg}");
+        assert!(!msg.contains("fpostctl init"), "{msg}");
+    }
+}

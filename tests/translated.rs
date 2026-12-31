@@ -1,39 +1,8 @@
-//! A guard: in the files of [`DONE`], text for people goes through `t!`, so that it exists in
-//! both languages. It reads the source as text and knows the calls that show something; a
+//! A guard: in every source file, text for people goes through `t!`, so that it exists in both
+//! languages. It reads the source as text and knows the calls that show something; a
 //! message that is first kept in a variable or returned by a function is beyond it.
 
-use std::path::Path;
-
-/// The files that are translated.
-const DONE: &[&str] = &[
-    "src/address.rs",
-    "src/commands/change_host.rs",
-    "src/commands/change_host/undo.rs",
-    "src/commands/init/ask.rs",
-    "src/commands/init/docker_setup.rs",
-    "src/commands/init/existing.rs",
-    "src/commands/init/files.rs",
-    "src/commands/init/mod.rs",
-    "src/commands/init/probe.rs",
-    "src/commands/mod.rs",
-    "src/commands/restore.rs",
-    "src/commands/rollback.rs",
-    "src/commands/update/mod.rs",
-    "src/commands/update/plan.rs",
-    "src/commands/upgrade.rs",
-    "src/dns.rs",
-    "src/docker.rs",
-    "src/error.rs",
-    "src/files.rs",
-    "src/health.rs",
-    "src/i18n.rs",
-    "src/lib.rs",
-    "src/release.rs",
-    "src/runner.rs",
-    "src/snapshot.rs",
-    "src/types.rs",
-    "src/ui.rs",
-];
+use std::path::{Path, PathBuf};
 
 /// The calls whose arguments people read.
 const CALLS: &[&str] = &[
@@ -65,7 +34,13 @@ const CALLS: &[&str] = &[
     "lines.push(",
     "steps.push(",
     "warnings.push(",
+    // What `config check` finds: `finding(level, "KEY", "...")`.
+    "finding(",
+    "add(",
 ];
+
+/// The calls of [`CALLS`] that also take the key of a setting, which has no spaces.
+const KEYED: &[&str] = &["finding(", "add("];
 
 /// A question asked before the language is known: it is in both languages already.
 const BILINGUAL: &str = "Ngôn ngữ / Language";
@@ -73,20 +48,49 @@ const BILINGUAL: &str = "Ngôn ngữ / Language";
 /// What may stand between the start of an argument and its literal.
 const WRAPPERS: &[&str] = &["&", "format!(", "String::from("];
 
+/// Every `src/**/*.rs`, relative to `root`, except the files that hold only tests.
+fn done(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut folders = vec![root.join("src")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|x| x == "rs")
+                && path.file_name().is_some_and(|n| n != "tests.rs")
+            {
+                files.push(path.strip_prefix(root).unwrap().to_path_buf());
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
 #[test]
-fn done_files_have_no_untranslated_message() {
+fn no_file_has_an_untranslated_message() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut found = Vec::new();
-    for file in DONE {
-        let source =
-            std::fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
-        found.extend(untranslated(file, &source));
+    for file in done(root) {
+        let source = std::fs::read_to_string(root.join(&file)).unwrap();
+        found.extend(untranslated(&file.display().to_string(), &source));
     }
     assert!(
         found.is_empty(),
         "put these messages in t!(en: ..., vi: ...):\n{}",
         found.join("\n")
     );
+}
+
+#[test]
+fn the_guard_reads_every_file_but_the_tests() {
+    let files = done(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let has = |file: &str| files.contains(&PathBuf::from(file));
+    for file in ["src/main.rs", "src/ui.rs", "src/commands/init/mod.rs"] {
+        assert!(has(file), "{file}: {files:?}");
+    }
+    assert!(!has("src/commands/init/tests.rs"), "{files:?}");
 }
 
 /// `file:line: text` for each literal that a call of [`CALLS`] shows as it is.
@@ -99,7 +103,8 @@ fn untranslated(file: &str, source: &str) -> Vec<String> {
                 let Some((start, text)) = literal(code, arg) else {
                     continue;
                 };
-                if has_words(text) && text != BILINGUAL {
+                let key = KEYED.contains(call) && !text.contains(' ');
+                if has_words(text) && text != BILINGUAL && !key {
                     let line = 1 + code[..start].matches('\n').count();
                     found.push((line, text));
                 }
@@ -233,6 +238,8 @@ fn the_guard_sees_every_form_of_a_literal() {
         r#"Err("enter a path".into())"#,
         r#"return Err(format!("{n} is too long"));"#,
         r#"ui.info(&format!("{{careful}}"));"#,
+        r#"finding(Level::Error, "DATA_PATH", "is missing");"#,
+        r#"add(Level::Error, key, format!("must differ from {other}"));"#,
         "#[cfg(test)]\nmod tests;\nfn f() { ui.info(\"after\") }",
     ] {
         assert_eq!(untranslated("a.rs", code).len(), 1, "{code}");
@@ -260,6 +267,7 @@ fn the_guard_lets_translated_text_and_bare_values_through() {
         "ui.info(&message);",
         r#"println!("{}", t!(en: "error: {err}", vi: "lỗi: {err}"));"#,
         r#"Err(bad(raw))"#,
+        r#"finding(Level::Error, "docker-compose.yml", said);"#,
         r#"ui.info(&format!("{{{n}}}"));"#,
         "#[cfg(test)]\nmod tests {\n    fn f() { ui.info(\"in a test\") }\n}",
     ] {

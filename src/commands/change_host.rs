@@ -1051,11 +1051,12 @@ fn put_back(ctx: &mut Ctx) -> Result<Option<String>> {
     if file.proxy == Proxy::Caddy {
         restart(ctx, CADDY)?;
         undo::remove_new_files(&ctx.dir)?;
-        let caddy = Compose::new(ctx.r, &ctx.dir).wait_running(CADDY, ctx.ui);
-        if caddy.is_err() {
+        if let Err(e) = Compose::new(ctx.r, &ctx.dir).wait_running(CADDY, ctx.ui) {
+            // It may be Docker that does not answer, not Caddy that stopped.
+            let reason = first_line(&e);
             problems.push(t!(
-                en: "Caddy is not running (see `fpostctl logs --caddy`)",
-                vi: "Caddy không chạy (xem `fpostctl logs --caddy`)"
+                en: "Caddy was not seen running steadily: {reason} (`fpostctl logs --caddy` shows its logs)",
+                vi: "chưa thấy Caddy chạy ổn định: {reason} (xem log của Caddy bằng `fpostctl logs --caddy`)"
             ));
         }
     }

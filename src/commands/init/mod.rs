@@ -514,7 +514,7 @@ fn warn_not_reached(ctx: &mut Ctx, hosts: usize) {
     ctx.ui.warn(&if hosts > 1 {
         t!(
             en: "The containers run, but not every address of the blog can be reached yet",
-            vi: "Các container đang chạy, nhưng chưa vào được hết các địa chỉ của blog"
+            vi: "Các container đang chạy, nhưng chưa vào được hết các tên miền của blog"
         )
     } else {
         t!(

@@ -261,7 +261,10 @@ fn flow(
     // Before the hosts are asked: the containers run, whether or not they answer.
     file.save(&ctx.dir)?;
     let reached = match answers.proxy {
-        Proxy::Caddy => reached_through_caddy(ctx, &hosts(&env, answers.mode)),
+        Proxy::Caddy => {
+            let link = admin_link(ctx, &env, answers.mode);
+            reached_through_caddy(ctx, &hosts(&env, answers.mode), link.as_deref())
+        }
         Proxy::None => app_answers(ctx, &hosts(&env, answers.mode)),
     };
     next_steps(ctx, &env, &answers, reached)?;
@@ -429,8 +432,9 @@ pub(super) fn finish_step(ui: &mut Ui, step: crate::ui::StepId, res: Result<()>)
 
 /// Whether every host answers through Caddy, after waiting for them. Only a host that points
 /// to this machine is asked: behind another name there may be another server, such as the one
-/// the blog moves away from. Says what to do when a host is missing.
-fn reached_through_caddy(ctx: &mut Ctx, names: &[String]) -> bool {
+/// the blog moves away from. Shows `link`, which creates the admin account, before the wait:
+/// whoever stops there or loses the connection has it. Says what to do when a host is missing.
+fn reached_through_caddy(ctx: &mut Ctx, names: &[String], link: Option<&str>) -> bool {
     let names: Vec<String> = names.iter().map(|name| normalise_host(name)).collect();
     let elsewhere = dns::not_here(ctx.r, &names);
     let (unknown, waited): (Vec<String>, Vec<String>) = names
@@ -440,6 +444,13 @@ fn reached_through_caddy(ctx: &mut Ctx, names: &[String]) -> bool {
     let silent = if waited.is_empty() {
         None
     } else {
+        if let Some(link) = link {
+            ctx.ui.info(&t!(
+                en: "The blog runs. This link will create the admin account once the blog can be reached; keep it in case this window closes:",
+                vi: "Blog đang chạy. Khi đã vào được blog, đường dẫn này dùng để tạo tài khoản admin; hãy giữ lại, phòng khi cửa sổ này bị đóng:"
+            ));
+            ctx.ui.raw(link);
+        }
         wait_for_hosts_within(ctx.r, ctx.ui, &waited, Proxy::Caddy, FIRST_ANSWER_WAIT).err()
     };
     if unknown.is_empty() && silent.is_none() {
@@ -534,23 +545,27 @@ pub(crate) fn setup_link(logs: &str, admin_host: &str) -> Option<String> {
     Some(format!("https://{admin_host}{PATH}{token}"))
 }
 
+/// The link that creates the first admin, from the app's logs.
+fn admin_link(ctx: &Ctx, env: &EnvFile, mode: DeployMode) -> Option<String> {
+    let logs = Compose::new(ctx.r, &ctx.dir)
+        .logs(APP, SETUP_LOG_LINES)
+        .ok()?;
+    let key = match mode {
+        DeployMode::Split => "ADMIN_HOST",
+        DeployMode::Single => "PUBLIC_HOST",
+    };
+    setup_link(&logs, &normalise_host(&env.get(key).unwrap_or_default()))
+}
+
 /// Step 7: the blog's address, how to create the first admin, commands for later when the
 /// blog is `reached`, and for no proxy what the proxy must do.
 fn next_steps(ctx: &mut Ctx, env: &EnvFile, answers: &InitAnswers, reached: bool) -> Result<()> {
-    let host = |key: &str| normalise_host(&env.get(key).unwrap_or_default());
-    let public = host("PUBLIC_HOST");
+    let public = normalise_host(&env.get("PUBLIC_HOST").unwrap_or_default());
     ctx.ui.info(&t!(
         en: "Blog address: https://{public}",
         vi: "Địa chỉ blog: https://{public}"
     ));
-    let logs = Compose::new(ctx.r, &ctx.dir)
-        .logs(APP, SETUP_LOG_LINES)
-        .unwrap_or_default();
-    let admin = match answers.mode {
-        DeployMode::Split => host("ADMIN_HOST"),
-        DeployMode::Single => public,
-    };
-    if let Some(link) = setup_link(&logs, &admin) {
+    if let Some(link) = admin_link(ctx, env, answers.mode) {
         ctx.ui.info(&match (reached, answers.proxy) {
             (true, Proxy::Caddy) => t!(
                 en: "Next: open this link to create the admin account:",
@@ -584,6 +599,12 @@ fn next_steps(ctx: &mut Ctx, env: &EnvFile, answers: &InitAnswers, reached: bool
             en: "For later: `{status}` shows how the blog is doing, `{update}` installs a newer version",
             vi: "Dùng về sau: `{status}` để xem tình trạng blog, `{update}` để cài bản mới hơn",
             status = shown::command("status"),
+            update = shown::command("update")
+        ));
+    } else {
+        ctx.ui.info(&t!(
+            en: "Until every address of the blog can be reached, `{update}` stops at its check and changes nothing",
+            vi: "Khi chưa vào được hết các tên miền của blog, `{update}` sẽ dừng ở bước kiểm tra và không thay đổi gì",
             update = shown::command("update")
         ));
     }

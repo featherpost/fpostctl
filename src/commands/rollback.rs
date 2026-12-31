@@ -46,6 +46,18 @@ pub(crate) fn taken_at(name: &str) -> String {
     }
 }
 
+/// A sentence for the question before a snapshot is put back, when today's addresses, which
+/// stay, differ from the saved ones; else nothing.
+pub(crate) fn addresses_stay(ctx: &Ctx, snap: &Snapshot, mode: DeployMode) -> Result<String> {
+    if !snapshot::keeps_addresses(&snap.path.join("config"), &ctx.dir, mode)? {
+        return Ok(String::new());
+    }
+    Ok(t!(
+        en: " The blog's addresses stay as they are today.",
+        vi: " Các tên miền của blog vẫn giữ như hiện nay."
+    ))
+}
+
 fn restore_last_with(ctx: &mut Ctx, auto: bool, confirm: &mut Confirm) -> Result<Option<String>> {
     let file = state::require(&ctx.dir)?;
     refuse_unreadable_env(&ctx.dir)?;
@@ -105,6 +117,7 @@ fn restore_last_with(ctx: &mut Ctx, auto: bool, confirm: &mut Confirm) -> Result
             en: "{what} Everything written since {time} (posts, images, settings) will be lost.",
             vi: "{what} Mọi thứ thêm hoặc sửa từ {time} đến nay (bài viết, ảnh, cài đặt) sẽ mất."
         );
+        let question = question + &addresses_stay(ctx, &snap, file.mode)?;
         if !confirm(ctx.ui, &question)? {
             ctx.ui.info(&t!(
                 en: "Nothing rolled back.",
@@ -442,6 +455,35 @@ mod tests {
         assert!(matches!(err, CtlError::Failed(_)), "{err}");
         assert!(err.to_string().contains(NAME), "{err}");
         assert!(r.events().is_empty(), "{:?}", r.events());
+    }
+
+    #[test]
+    fn the_question_says_that_todays_addresses_stay_when_they_differ() {
+        let (_t, dir) = deployment(5);
+        set_state(&dir, "0.4.3", Some("0.4.2"), Some(NAME));
+        make_snapshot(&dir);
+        let ask = || {
+            let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+            let mut question = String::new();
+            go(&dir, &rig(&dir), &mut ui, false, &mut |_, q| {
+                question = q.to_string();
+                Ok(false)
+            })
+            .unwrap();
+            question
+        };
+        assert!(!ask().contains("addresses"), "{}", ask());
+        let env = std::fs::read_to_string(dir.join(".env")).unwrap();
+        std::fs::write(
+            dir.join(".env"),
+            env.replace("=blog.example", "=new.example"),
+        )
+        .unwrap();
+        let want = "The blog's addresses stay as they are today.";
+        assert!(ask().contains(want), "{}", ask());
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        let want = "Các tên miền của blog vẫn giữ như hiện nay.";
+        assert!(ask().contains(want), "{}", ask());
     }
 
     #[test]

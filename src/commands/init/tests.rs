@@ -2309,6 +2309,55 @@ fn success_is_not_claimed_while_the_blog_does_not_answer() {
     assert_eq!(count(&r, "sleep 2000ms"), 60);
 }
 
+/// Whoever stops during the wait, or loses the connection, has the link already.
+#[test]
+fn the_link_is_on_the_screen_before_the_wait() {
+    for (lang, quick, waiting) in [
+        (Lang::En, QUICK, "Waiting for the blog to answer"),
+        (
+            Lang::Vi,
+            &["Nhanh", "blog.example", "me@blog.example"],
+            "Đang chờ blog trả lời",
+        ),
+    ] {
+        crate::i18n::set(lang);
+        let (_t, dir) = tempdir();
+        let r = silent(&dir, &["blog.example"]);
+        let (res, cap) = go(&dir, &r, false, &mut script(quick));
+        res.unwrap();
+        let out = cap.out();
+        let (before, after) = out.split_once(waiting).unwrap();
+        assert!(before.lines().any(|l| l == LINK), "{out}");
+        assert!(after.lines().any(|l| l == LINK), "{out}");
+    }
+}
+
+#[test]
+fn an_init_without_confirmation_says_that_update_waits_for_it() {
+    let (_t, dir) = tempdir();
+    let r = silent(&dir, &["blog.example"]);
+    let (res, cap) = go(&dir, &r, false, &mut script(QUICK));
+    res.unwrap();
+    let named = |l: &str| l.contains("`fpostctl update`") && l.contains("stops at its check");
+    assert!(cap.out().lines().any(named), "{}", cap.out());
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    let (res, cap) = go(&dir, &r, false, &mut script(QUICK));
+    res.unwrap();
+    assert!(!cap.out().contains("stops at its check"), "{}", cap.out());
+}
+
+#[test]
+fn the_refusal_of_a_finished_blog_says_where_the_link_is() {
+    let (_t, dir) = tempdir();
+    finished(&dir);
+    for (lang, want) in [(Lang::En, "admin account"), (Lang::Vi, "tài khoản admin")] {
+        crate::i18n::set(lang);
+        let m = refusal(&Found::Done(dir.clone())).to_string();
+        assert!(m.contains("`fpostctl logs`") && m.contains(want), "{m}");
+    }
+}
+
 #[test]
 fn success_names_the_blog_and_the_link() {
     let (_t, dir) = tempdir();
@@ -2391,6 +2440,8 @@ fn without_a_setup_link_the_logs_are_named() {
         let (_t, dir) = tempdir();
         let r = FakeRunner::new();
         let p = format!("docker compose --project-directory {}", dir.display());
+        // Before the wait and at the end.
+        r.on(&format!("{p} logs"), logs.clone());
         r.on(&format!("{p} logs"), logs);
         let r = base_on(r, &dir, &["v0.4.2"]);
         r.on("ss -ltnH", ok(SS_FREE));
@@ -2456,7 +2507,8 @@ fn the_token_is_only_on_the_screen() {
     let r = silent(&dir, &["blog.example"]);
     let (res, cap) = go(&dir, &r, false, &mut script(QUICK));
     res.unwrap();
-    assert_eq!(cap.out().matches("abc123").count(), 1);
+    // Before the wait and at the end.
+    assert_eq!(cap.out().matches("abc123").count(), 2);
     for file in std::fs::read_dir(&dir).unwrap() {
         let path = file.unwrap().path();
         if path.is_file() {
@@ -2529,6 +2581,7 @@ fn the_commands_on_the_finish_screen_exist() {
     let (_d, own) = tempdir();
     let r = FakeRunner::new();
     let p = format!("docker compose --project-directory {}", no_link.display());
+    r.on(&format!("{p} logs"), ok(""));
     r.on(&format!("{p} logs"), ok(""));
     let r = base_on(r, &no_link, &["v0.4.2"]);
     r.on("ss -ltnH", ok(SS_FREE));

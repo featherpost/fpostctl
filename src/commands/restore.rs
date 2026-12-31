@@ -219,6 +219,7 @@ fn local_with(
         vi: "Khôi phục bản sao lưu tạo lúc {time}? .env, docker-compose.yml và Caddyfile sẽ trở lại \
              như lúc {then}. Mọi thứ thêm hoặc sửa từ lúc đó đến nay (bài viết, ảnh, cài đặt) sẽ mất."
     );
+    let question = question + &rollback::addresses_stay(ctx, snap, state::require(&ctx.dir)?.mode)?;
     if !confirm(ctx.ui, &question)? {
         ctx.ui
             .info(&t!(en: "Nothing restored.", vi: "Chưa khôi phục gì."));
@@ -629,6 +630,33 @@ mod tests {
         assert_eq!(st.version, "0.4.1");
         assert_eq!(st.previous_version, None);
         assert_eq!(st.pending_version, None);
+    }
+
+    #[test]
+    fn the_question_says_that_todays_addresses_stay_when_they_differ() {
+        let ask = |dir: &Path| {
+            let mut question = String::new();
+            local_go(dir, &rig(dir), &mut |_, q| {
+                question = q.to_string();
+                Ok(false)
+            })
+            .unwrap();
+            question
+        };
+        let (_t, dir) = deployment(5);
+        versioned_snapshot(&dir);
+        assert!(!ask(&dir).contains("addresses"), "{}", ask(&dir));
+        let env = std::fs::read_to_string(dir.join(".env")).unwrap();
+        std::fs::write(
+            dir.join(".env"),
+            env.replace("=blog.example", "=new.example"),
+        )
+        .unwrap();
+        let want = "The blog's addresses stay as they are today.";
+        assert!(ask(&dir).contains(want), "{}", ask(&dir));
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        let want = "Các tên miền của blog vẫn giữ như hiện nay.";
+        assert!(ask(&dir).contains(want), "{}", ask(&dir));
     }
 
     #[test]

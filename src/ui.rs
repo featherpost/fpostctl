@@ -127,6 +127,26 @@ fn text_prompt(
     q.interact().map_err(prompt_error)
 }
 
+/// `cliclack`'s own look, with the line under a cancelled question in the language in use.
+struct Look;
+
+impl cliclack::Theme for Look {
+    fn format_footer_with_message(&self, state: &cliclack::ThemeState, message: &str) -> String {
+        use cliclack::ThemeState;
+        /// The look without changes.
+        struct Original;
+        impl cliclack::Theme for Original {}
+        let line = Original.format_footer_with_message(state, message);
+        match state {
+            ThemeState::Cancel => line.replace(
+                "Operation cancelled.",
+                &t!(en: "Operation cancelled.", vi: "Đã hủy."),
+            ),
+            _ => line,
+        }
+    }
+}
+
 /// The output channel of a command.
 pub struct Ui {
     pub mode: Mode,
@@ -139,6 +159,7 @@ pub struct Ui {
 
 impl Ui {
     pub fn new(mode: Mode, yes: bool) -> Ui {
+        cliclack::set_theme(Look);
         Ui {
             mode,
             yes,
@@ -399,6 +420,34 @@ fn prompt_error(e: std::io::Error) -> CtlError {
 mod tests {
     use super::*;
     use crate::i18n::Lang;
+
+    #[test]
+    fn a_cancelled_question_says_so_in_the_language_in_use() {
+        use crate::i18n::{Lang, set};
+        use cliclack::{Theme, ThemeState};
+        struct Original;
+        impl Theme for Original {}
+        let footer = |state: &ThemeState| Look.format_footer_with_message(state, "help");
+        let states = [
+            ThemeState::Active,
+            ThemeState::Submit,
+            ThemeState::Error("bad".into()),
+        ];
+        for lang in [Lang::En, Lang::Vi] {
+            set(lang);
+            for state in &states {
+                let original = Original.format_footer_with_message(state, "help");
+                assert_eq!(footer(state), original);
+            }
+        }
+        set(Lang::En);
+        let original = Original.format_footer(&ThemeState::Cancel);
+        assert_eq!(Look.format_footer(&ThemeState::Cancel), original);
+        set(Lang::Vi);
+        let said = Look.format_footer(&ThemeState::Cancel);
+        assert_eq!(said, original.replace("Operation cancelled.", "Đã hủy."));
+        assert!(said.contains("Đã hủy."), "{said}");
+    }
 
     #[test]
     fn plain_steps_print_ok_and_failed_lines() {

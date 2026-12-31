@@ -143,13 +143,14 @@ pub(super) fn refusal(found: &Found) -> CtlError {
         }
     };
     CtlError::Usage(t!(
-        en: "{what}. Use `{status}`, `{update}`, `{change_host}`, `{config_check}` or `{restart}`, with `--dir {dir}`. For a second blog, name another folder: `{init} --dir <folder>`",
-        vi: "{what}. Hãy dùng `{status}`, `{update}`, `{change_host}`, `{config_check}` hoặc `{restart}`, kèm `--dir {dir}`. Muốn có blog thứ hai, hãy ghi rõ thư mục khác: `{init} --dir <thư mục>`",
+        en: "{what}. Use `{status}`, `{update}`, `{change_host}`, `{config_check}` or `{restart}`, with `--dir {dir}`. No admin account yet? `{logs}`, with the same `--dir`, shows the link that creates it: open the last `/admin/setup?token=...` at the admin's address. For a second blog, name another folder: `{init} --dir <folder>`",
+        vi: "{what}. Hãy dùng `{status}`, `{update}`, `{change_host}`, `{config_check}` hoặc `{restart}`, kèm `--dir {dir}`. Chưa có tài khoản admin? Chạy `{logs}`, cũng kèm `--dir` đó, để xem đường dẫn tạo tài khoản: mở `/admin/setup?token=...` cuối cùng ở tên miền của trang admin. Muốn có blog thứ hai, hãy ghi rõ thư mục khác: `{init} --dir <thư mục>`",
         status = shown::command_anywhere("status"),
         update = shown::command_anywhere("update"),
         change_host = shown::command_anywhere("change-host"),
         config_check = shown::command_anywhere("config check"),
         restart = shown::command_anywhere("restart"),
+        logs = shown::command_anywhere("logs"),
         init = shown::command_anywhere("init")
     ))
 }

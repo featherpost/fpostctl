@@ -59,15 +59,30 @@ pub fn resolve(flag: Option<PathBuf>, facts: &Facts) -> (PathBuf, Source) {
     }
 }
 
-/// The choice on this machine.
-pub fn resolve_here(flag: Option<PathBuf>) -> (PathBuf, Source) {
-    let facts = Facts {
+/// The folder without `--dir` and without `FPOSTCTL_DIR`, which may be set for one command
+/// only.
+fn usual(facts: Facts) -> PathBuf {
+    resolve(None, &Facts { env: None, ..facts }).0
+}
+
+/// This machine.
+fn facts_here() -> Facts<'static> {
+    Facts {
         env: std::env::var_os(DIR_ENV),
         home: std::env::var_os("HOME").map(PathBuf::from),
         root: is_root(),
         exists: &|p: &Path| p.is_dir(),
-    };
-    resolve(flag, &facts)
+    }
+}
+
+/// The choice on this machine.
+pub fn resolve_here(flag: Option<PathBuf>) -> (PathBuf, Source) {
+    resolve(flag, &facts_here())
+}
+
+/// [`usual`] on this machine.
+pub(crate) fn usual_here() -> PathBuf {
+    usual(facts_here())
 }
 
 /// Whether this process runs as root.
@@ -135,6 +150,15 @@ mod tests {
             resolve(None, &f),
             (PathBuf::from("/Users/kei/featherpost"), Source::Home)
         );
+    }
+
+    #[test]
+    fn the_usual_folder_ignores_the_variable() {
+        // `FPOSTCTL_DIR=/x fpostctl init`: the next command does not have it.
+        let f = facts(Some("/x"), Some("/root"), true, NOTHING);
+        assert_eq!(usual(f), PathBuf::from(SYSTEM_DIR));
+        let f = facts(Some("/x"), Some("/home/kei"), false, NOTHING);
+        assert_eq!(usual(f), PathBuf::from("/home/kei/featherpost"));
     }
 
     #[test]

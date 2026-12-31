@@ -290,6 +290,16 @@ impl Ui {
         }
     }
 
+    /// The last line of a run that neither succeeded nor failed.
+    pub fn outro(&mut self, msg: &str) {
+        if self.pretty() {
+            self.line("│");
+            self.line(&format!("◇ {msg}"));
+        } else {
+            self.line(msg);
+        }
+    }
+
     pub fn outro_fail(&mut self, msg: &str) {
         if self.pretty() {
             self.line("│");

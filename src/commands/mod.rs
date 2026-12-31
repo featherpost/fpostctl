@@ -129,19 +129,21 @@ pub(crate) fn hosts(env: &EnvFile, mode: DeployMode) -> Vec<String> {
 pub(crate) const HOST_WAIT: Duration = Duration::from_secs(60);
 const HOST_POLL: Duration = Duration::from_secs(2);
 
-/// [`wait_for_hosts_within`] for up to [`HOST_WAIT`].
+/// Waits for the hosts of a blog that ran before, for up to [`HOST_WAIT`]; see [`poll_hosts`].
 pub(crate) fn wait_for_hosts(
     r: &dyn Runner,
     ui: &mut Ui,
     names: &[String],
     proxy: Proxy,
 ) -> std::result::Result<String, String> {
-    wait_for_hosts_within(r, ui, names, proxy, HOST_WAIT)
+    let label = t!(
+        en: "Check /healthz on every host",
+        vi: "Kiểm tra /healthz trên mọi tên miền"
+    );
+    poll_hosts(r, ui, names, proxy, HOST_WAIT, &label)
 }
 
-/// Ask `/healthz` on every host every 2 s until all answer, for up to `limit`. `Ok` carries the
-/// first host's answer (`/healthz 200 (14 ms)`); `Err` names the hosts that do not answer
-/// (`blog.example does not answer: 502 (14 ms)`).
+/// Waits for the hosts for up to `limit`, whole minutes, and says so; see [`poll_hosts`].
 pub(crate) fn wait_for_hosts_within(
     r: &dyn Runner,
     ui: &mut Ui,
@@ -149,10 +151,26 @@ pub(crate) fn wait_for_hosts_within(
     proxy: Proxy,
     limit: Duration,
 ) -> std::result::Result<String, String> {
-    let step = ui.step_start(&t!(
-        en: "Check /healthz on every host",
-        vi: "Kiểm tra /healthz trên mọi tên miền"
-    ));
+    let minutes = limit.as_secs() / 60;
+    let label = t!(
+        en: "Waiting for the blog to answer, this can take {minutes} minutes",
+        vi: "Đang chờ blog trả lời, có thể mất {minutes} phút"
+    );
+    poll_hosts(r, ui, names, proxy, limit, &label)
+}
+
+/// Ask `/healthz` on every host every 2 s until all answer, for up to `limit`. `Ok` carries the
+/// first host's answer (`/healthz 200 (14 ms)`); `Err` names the hosts that do not answer
+/// (`blog.example does not answer: 502 (14 ms)`). `label` names the step.
+fn poll_hosts(
+    r: &dyn Runner,
+    ui: &mut Ui,
+    names: &[String],
+    proxy: Proxy,
+    limit: Duration,
+    label: &str,
+) -> std::result::Result<String, String> {
+    let step = ui.step_start(label);
     let started = r.now();
     loop {
         let checks = check_hosts(r, names, proxy);

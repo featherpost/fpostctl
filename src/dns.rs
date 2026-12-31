@@ -202,6 +202,17 @@ fn names(wrong: &[Wrong]) -> Vec<String> {
     wrong.iter().map(|(host, _)| host.clone()).collect()
 }
 
+/// The hosts that do not point here right now, or for which nobody can tell. One look, which
+/// says nothing.
+pub(crate) fn not_here(r: &dyn Runner, hosts: &[String]) -> Vec<String> {
+    let here = here(r);
+    if here.is_empty() {
+        return hosts.to_vec();
+    }
+    forget_cached(r);
+    names(&wrong_hosts(r, hosts, &here))
+}
+
 /// Waits until every host points to this machine: shows the records to create, looks every
 /// 10 seconds for 2 minutes, then asks whether to go on. Does not wait when this machine's own
 /// public address is unknown.

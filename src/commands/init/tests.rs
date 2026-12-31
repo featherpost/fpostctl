@@ -2233,6 +2233,8 @@ fn lines_of_env_that_already_hold_the_answer_stay_as_they_are() {
 
 const LINK: &str = "https://blog.example/admin/setup?token=abc123";
 
+const NOT_CONFIRMED: &str = "it could not be confirmed that the blog can be reached";
+
 /// [`machine`] where `/healthz` of these hosts never answers.
 fn silent(dir: &Path, hosts: &[&str]) -> FakeRunner {
     let r = FakeRunner::new();
@@ -2280,7 +2282,9 @@ fn success_is_not_claimed_while_the_blog_does_not_answer() {
     finished_without_success(&dir, &out);
     assert!(out.lines().any(|l| l == LINK), "{out}");
     for said in [
+        "Waiting for the blog to answer, this can take 2 minutes",
         "The containers run, but the blog cannot be reached yet",
+        "Ports 80 and 443 may be closed",
         "connection refused",
         "DNS",
         "80",
@@ -2289,6 +2293,7 @@ fn success_is_not_claimed_while_the_blog_does_not_answer() {
     ] {
         assert!(out.contains(said), "{said}: {out}");
     }
+    assert!(!out.contains("/healthz"), "{out}");
     // Two minutes, one look every 2 seconds.
     assert_eq!(count(&r, "sleep 2000ms"), 60);
 }
@@ -2346,10 +2351,13 @@ fn hosts_skipped_at_the_dns_step_are_not_waited_for() {
     finished_without_success(&dir, &out);
     assert_eq!(count(&r, "GET https://blog.example/"), 0);
     assert_eq!(count(&r, "sleep 2000ms"), 0);
+    assert!(out.contains(NOT_CONFIRMED), "{out}");
     assert!(
-        out.contains("DNS of blog.example is not right yet"),
+        out.contains("blog.example does not point to this machine"),
         "{out}"
     );
+    assert!(out.contains("Cloudflare"), "{out}");
+    assert!(!out.contains("cannot be reached"), "{out}");
     assert!(out.lines().any(|l| l == LINK), "{out}");
 
     // The others are waited for, and one missing host is enough for no success.
@@ -2363,10 +2371,7 @@ fn hosts_skipped_at_the_dns_step_are_not_waited_for() {
     finished_without_success(&dir, &out);
     assert_eq!(count(&r, "GET https://pages.example/"), 0);
     assert_eq!(count(&r, "GET https://admin.example/"), 1);
-    assert!(
-        out.contains("not every address of the blog can be reached yet"),
-        "{out}"
-    );
+    assert!(out.contains(NOT_CONFIRMED), "{out}");
 }
 
 #[test]
@@ -2384,6 +2389,10 @@ fn without_a_setup_link_the_logs_are_named() {
         let out = cap.out();
         assert!(!out.contains("/admin/setup"), "{out}");
         assert!(out.contains("`fpostctl logs`"), "{out}");
+        assert!(
+            out.contains("fpostctl run -- create-admin --username <you>"),
+            "{out}"
+        );
         assert!(out.contains("ok: Featherpost 0.4.2"), "{out}");
     }
 }
@@ -2483,19 +2492,120 @@ fn the_dir_option_is_quoted_when_needed() {
     assert_eq!(option("/home/kei/$x;'y"), " --dir '/home/kei/$x;'\\''y'");
 }
 
+/// The finish screen of an init whose folder is not the usual one.
+fn finish_screen(dir: &Path, r: &FakeRunner, answers: &[&'static str], mode: Mode) -> String {
+    let (mut ui, cap) = Ui::capture(mode, false);
+    let mut c = ctx(dir, r, &mut ui);
+    let search = Search::new(r, dir, true, None, dir);
+    let (mut s, usual) = (script(answers), Path::new("/srv/featherpost"));
+    flow(&mut c, false, false, &search, &mut s, &SERVER, usual).unwrap();
+    let out = cap.out();
+    let (_, screen) = out.split_once("to be healthy").unwrap();
+    screen.to_string()
+}
+
 #[test]
 fn the_commands_on_the_finish_screen_exist() {
     use clap::Parser;
-    for line in [
-        "fpostctl status --dir /x",
-        "fpostctl update --dir /x",
-        "fpostctl logs --dir /x",
-        "fpostctl config check --dir /x",
-        "fpostctl run --dir /x -- create-admin --username kei",
+    let (_a, reached) = tempdir();
+    let (_b, quiet) = tempdir();
+    let (_c, no_link) = tempdir();
+    let (_d, own) = tempdir();
+    let r = FakeRunner::new();
+    let p = format!("docker compose --project-directory {}", no_link.display());
+    r.on(&format!("{p} logs"), ok(""));
+    let r = base_on(r, &no_link, &["v0.4.2"]);
+    r.on("ss -ltnH", ok(SS_FREE));
+    r.on("ip -j addr", ok(&ip_json()));
+    let own_down = FakeRunner::new();
+    own_down.on_http("http://127.0.0.1:3000/healthz", resp(502, ""));
+    let own_down = base_on(own_down, &own, &["v0.4.2"]);
+    let mut seen = std::collections::BTreeSet::new();
+    for (dir, r, answers) in [
+        (&reached, machine(&reached, &["v0.4.2"]), QUICK),
+        (&quiet, silent(&quiet, &["blog.example"]), QUICK),
+        (&no_link, r, QUICK),
+        (&own, own_down, OWN_PROXY),
     ] {
-        let cli = crate::cli::Cli::try_parse_from(line.split(' ')).unwrap();
-        assert_eq!(cli.dir.as_deref(), Some(Path::new("/x")), "{line}");
+        let out = finish_screen(dir, &r, answers, Mode::Plain);
+        // What the proxy must do is not part of these commands.
+        let out = out
+            .split("Your reverse proxy must do this:")
+            .next()
+            .unwrap();
+        for (at, _) in out.match_indices("fpostctl ") {
+            let line = out[at..].split(['`', '\n']).next().unwrap();
+            let cli = crate::cli::Cli::try_parse_from(line.split(' '))
+                .unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(cli.dir.as_deref(), Some(dir.as_path()), "{line}");
+            seen.insert(line.split(' ').nth(1).unwrap().to_string());
+        }
     }
+    let seen: Vec<&str> = seen.iter().map(String::as_str).collect();
+    assert_eq!(seen, ["config", "logs", "run", "status", "update"]);
+}
+
+#[test]
+fn the_screen_is_closed_without_a_claim_too() {
+    let (_t, dir) = tempdir();
+    let r = silent(&dir, &["blog.example"]);
+    let out = finish_screen(&dir, &r, QUICK, Mode::Pretty);
+    let lines: Vec<&str> = out.lines().collect();
+    let end = format!("◇ Featherpost 0.4.2 is in the folder {}", dir.display());
+    assert_eq!(lines[lines.len() - 2..], ["│", end.as_str()]);
+    finished_without_success(&dir, &out);
+}
+
+/// A Quick init that goes on although the domain points to another server, which answers,
+/// and then fails to start; the caller resumes it.
+fn moved_blog(dir: &Path) -> FakeRunner {
+    let r = FakeRunner::new();
+    let p = format!("docker compose --project-directory {}", dir.display());
+    r.on(&format!("{p} up"), failed(1, "no space left"));
+    let r = base_on(r, dir, &["v0.4.2"]);
+    r.on("ss -ltnH", ok(SS_FREE));
+    r.on("ip -j addr", ok(&ip_json()));
+    r.on_resolve("blog.example", vec!["198.51.100.9".parse().unwrap()]);
+    let mut s = script(&[QUICK, &["Continue anyway"]].concat());
+    failure(go(dir, &r, false, &mut s).0);
+    assert_eq!(CtlFile::load(dir).unwrap().unwrap().init_step, Some(5));
+    r
+}
+
+#[test]
+fn a_resumed_init_never_takes_another_servers_answer() {
+    let (_t, dir) = tempdir();
+    let r = moved_blog(&dir);
+    let (res, cap) = go(&dir, &r, false, &mut script(&["Continue"]));
+    res.unwrap();
+    let out = cap.out();
+    finished_without_success(&dir, &out);
+    assert_eq!(count(&r, "GET https://blog.example/"), 0);
+    assert_eq!(count(&r, "sleep 2000ms"), 0);
+    assert!(out.contains(NOT_CONFIRMED), "{out}");
+}
+
+#[test]
+fn a_resumed_init_notices_corrected_dns() {
+    let (_t, dir) = tempdir();
+    let r = moved_blog(&dir);
+    r.on_resolve("blog.example", vec![HERE.parse().unwrap()]);
+    let (res, cap) = go(&dir, &r, false, &mut script(&["Continue"]));
+    res.unwrap();
+    assert!(cap.out().contains("ok: Featherpost 0.4.2"), "{}", cap.out());
+    assert_eq!(count(&r, "GET https://blog.example/"), 1);
+}
+
+#[test]
+fn dns_that_changes_during_init_is_noticed_at_the_end() {
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    let (here, old) = (HERE.parse().unwrap(), "198.51.100.9".parse().unwrap());
+    r.on_resolve_then("blog.example", vec![vec![here], vec![old]]);
+    let (res, cap) = go(&dir, &r, false, &mut script(QUICK));
+    res.unwrap();
+    finished_without_success(&dir, &cap.out());
+    assert_eq!(count(&r, "GET https://blog.example/"), 0);
 }
 
 #[test]
@@ -2526,7 +2636,8 @@ fn the_finish_screen_speaks_vietnamese() {
     for said in [
         "chưa vào được blog",
         "blog.example không trả lời: connection refused",
-        "Cổng 80 và 443 đang bị chặn",
+        "Đang chờ blog trả lời, có thể mất 2 phút",
+        "Cổng 80 và 443 có thể đang bị chặn",
         "`fpostctl config check`",
         LINK,
     ] {

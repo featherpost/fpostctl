@@ -20,7 +20,7 @@ use self::files::{data_folder, write_files};
 use self::probe::checks;
 use super::{Ask, Ctx, Terminal, hosts, remote, wait_for_hosts_within};
 use crate::dir::SYSTEM_DIR;
-use crate::dns::DnsOutcome;
+use crate::dns::{self, DnsOutcome};
 use crate::docker::{APP, Compose};
 use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
@@ -88,7 +88,7 @@ pub fn run(ctx: &mut Ctx, force: bool, explicit_dir: bool) -> Result<()> {
         &search,
         &mut Terminal,
         &Machine::here(),
-        &crate::dir::resolve_here(None).0,
+        &crate::dir::usual_here(),
     )
 }
 
@@ -201,10 +201,8 @@ fn flow(
     };
     file.save(&ctx.dir)?;
 
-    let mut skipped = Vec::new();
     if done < 2 {
-        let dns = checks(ctx, ask, &answers)?;
-        if dns == DnsOutcome::Quit {
+        if checks(ctx, ask, &answers)? == DnsOutcome::Quit {
             let dir = std::path::absolute(&ctx.dir)?;
             let dir = dir.display();
             ctx.ui.outro_ok(&t!(
@@ -212,9 +210,6 @@ fn flow(
                 vi: "Đã dừng, các câu trả lời đã được lưu. Để làm tiếp: `fpostctl init --dir {dir}`"
             ));
             return Ok(());
-        }
-        if let DnsOutcome::Skipped(hosts) = dns {
-            skipped = hosts;
         }
         progress(&mut file, &ctx.dir, 2)?;
     }
@@ -261,15 +256,20 @@ fn flow(
     file.save(&ctx.dir)?;
     let at = dir_option(&ctx.dir, usual_dir);
     let reached = match answers.proxy {
-        Proxy::Caddy => reached_through_caddy(ctx, &hosts(&env, answers.mode), &skipped, &at),
+        Proxy::Caddy => reached_through_caddy(ctx, &hosts(&env, answers.mode), &at),
         Proxy::None => app_answers(ctx, &hosts(&env, answers.mode), &at),
     };
     next_steps(ctx, &env, &answers, reached, &at)?;
+    let dir = ctx.dir.display();
     if reached {
-        let dir = ctx.dir.display();
         ctx.ui.outro_ok(&t!(
             en: "Featherpost {version} is set up in {dir}",
             vi: "Đã cài xong Featherpost {version} ở {dir}"
+        ));
+    } else {
+        ctx.ui.outro(&t!(
+            en: "Featherpost {version} is in the folder {dir}",
+            vi: "Featherpost {version} nằm trong thư mục {dir}"
         ));
     }
     Ok(())
@@ -430,42 +430,50 @@ fn dir_option(dir: &Path, usual: &Path) -> String {
     format!(" --dir {dir}")
 }
 
-/// Whether every host answers through Caddy, after waiting for them. Those `skipped` at the
-/// DNS check count as not reachable without waiting. Says what to do when one is missing.
-fn reached_through_caddy(ctx: &mut Ctx, names: &[String], skipped: &[String], at: &str) -> bool {
-    let (no_dns, waited): (Vec<String>, Vec<String>) = names
+/// Whether every host answers through Caddy, after waiting for them. Only a host that points
+/// to this machine is asked: behind another name there may be another server, such as the one
+/// the blog moves away from. Says what to do when a host is missing.
+fn reached_through_caddy(ctx: &mut Ctx, names: &[String], at: &str) -> bool {
+    let names: Vec<String> = names.iter().map(|name| normalise_host(name)).collect();
+    let elsewhere = dns::not_here(ctx.r, &names);
+    let (unknown, waited): (Vec<String>, Vec<String>) = names
         .iter()
         .cloned()
-        .partition(|name| skipped.contains(&normalise_host(name)));
+        .partition(|name| elsewhere.contains(name));
     let silent = if waited.is_empty() {
         None
     } else {
         wait_for_hosts_within(ctx.r, ctx.ui, &waited, Proxy::Caddy, FIRST_ANSWER_WAIT).err()
     };
-    if no_dns.is_empty() && silent.is_none() {
+    if unknown.is_empty() && silent.is_none() {
         return true;
     }
-    warn_not_reached(ctx, names.len());
     if let Some(silent) = silent {
+        warn_not_reached(ctx, names.len());
         ctx.ui.info(&silent);
+    } else {
+        ctx.ui.warn(&t!(
+            en: "The containers run, but it could not be confirmed that the blog can be reached",
+            vi: "Các container đang chạy, nhưng chưa xác nhận được là vào được blog"
+        ));
     }
     ctx.ui
         .info(&t!(en: "Likely causes:", vi: "Nguyên nhân thường gặp:"));
-    ctx.ui.info(&if no_dns.is_empty() {
+    ctx.ui.info(&if unknown.is_empty() {
         t!(
-            en: "- DNS: the domain does not point to this machine yet, or was changed only a short while ago",
-            vi: "- DNS: tên miền chưa trỏ về máy này, hoặc vừa mới sửa nên chưa có hiệu lực"
+            en: "- DNS: the domain was changed only a short while ago, and the change is not known everywhere yet",
+            vi: "- DNS: tên miền vừa mới sửa nên có nơi chưa nhận được thay đổi"
         )
     } else {
-        let list = no_dns.join(", ");
+        let list = unknown.join(", ");
         t!(
-            en: "- DNS of {list} is not right yet, or could not be checked: it must point to this machine",
-            vi: "- DNS của {list} chưa đúng, hoặc chưa kiểm tra được: tên miền phải trỏ về máy này"
+            en: "- DNS: as far as can be told from here, {list} does not point to this machine. Behind Cloudflare's proxy this cannot be told from here: open the blog in a browser to see",
+            vi: "- DNS: theo những gì máy này thấy, {list} chưa trỏ về máy này. Nếu dùng proxy của Cloudflare thì không kiểm tra được từ đây: hãy mở blog bằng trình duyệt để xem"
         )
     });
     ctx.ui.info(&t!(
-        en: "- Ports 80 and 443 are closed: open both in the firewall on your server provider's website",
-        vi: "- Cổng 80 và 443 đang bị chặn: hãy mở cả hai trong phần tường lửa (firewall) trên trang của nhà cung cấp máy chủ"
+        en: "- Ports 80 and 443 may be closed: open both in the firewall on your server provider's website",
+        vi: "- Cổng 80 và 443 có thể đang bị chặn: hãy mở cả hai trong phần tường lửa (firewall) trên trang của nhà cung cấp máy chủ"
     ));
     ctx.ui.info(&t!(
         en: "After correcting it, wait a few minutes, then check with: `fpostctl config check{at}`",
@@ -571,8 +579,8 @@ fn next_steps(
         ));
     } else {
         ctx.ui.info(&t!(
-            en: "No link to create the admin account was found: there may be an admin already, or the logs cannot be read. To look for it: `fpostctl logs{at}`",
-            vi: "Không tìm thấy đường dẫn tạo tài khoản admin: có thể đã có admin, hoặc không đọc được log. Để tự xem: `fpostctl logs{at}`"
+            en: "No link to create the admin account was found: there may be an admin already, or the logs cannot be read. To look for it: `fpostctl logs{at}`. If there is no admin yet, create one with: `fpostctl run{at} -- create-admin --username <you>`",
+            vi: "Không tìm thấy đường dẫn tạo tài khoản admin: có thể đã có admin, hoặc không đọc được log. Để tự xem: `fpostctl logs{at}`. Nếu chưa có admin, tạo bằng: `fpostctl run{at} -- create-admin --username <tên>`"
         ));
     }
     if reached {

@@ -15,6 +15,19 @@ changes ship in 0.1.0-rc.6.
   checks the download against `SHA256SUMS`, keeps an installed version that is equal or
   newer, and speaks Vietnamese and English. `FPOSTCTL_VERSION` picks a version. Every
   release has the script too.
+- `init` offers a Quick set-up, which asks only for the domain and an email address: one
+  address, the bundled Caddy, data in the deployment folder. Custom asks everything else.
+- `init` offers to install Docker on Linux, and to start it when it does not run. `--yes`
+  does not agree to installing it.
+- With the bundled Caddy, `init` shows the DNS records to create and waits until the names
+  point to the machine. To find its public address it asks `api.ipify.org` when no network
+  card has one.
+- `init` ends with the full link that creates the first administrator, also shown before the
+  last wait, and claims success only when every address of the blog answers.
+- `init` looks for a blog that is already on the machine, in the usual folders and in Docker,
+  and stops instead of installing over it.
+- Messages and help in Vietnamese. `init` asks for the language; `fpostctl config language
+  [en|vi]` shows or changes it, and `FPOSTCTL_LANG` wins over it. `--json` stays as it is.
 - `fpostctl change-host` gives a running blog other host names, or moves it between one
   address (`single`) and three (`split`). It asks, or takes `--mode`, `--public-host`,
   `--admin-host` and `--pages-host`; shows what changes and what is left to do; waits until
@@ -22,7 +35,24 @@ changes ship in 0.1.0-rc.6.
   The bundled Caddy redirects the old addresses (302) until `--forget-redirects`. While a
   change is unfinished, `update`, `rollback`, `restore`, `config portfolio` and
   `config publish` refuse until `change-host` has put the old addresses back, and `status`
-  (with `address_change_unfinished` in `--json`) and `restart` say so.
+  (with `address_change_unfinished` in `--json`), `start`, `restart` and the menu say so.
+
+  Do not go back to an older fpostctl after `change-host`: it loses `lang` and
+  `old_addresses` in `fpostctl.toml` and writes a Caddyfile without redirects.
+
+### Changed
+
+- `rollback` and `restore <snapshot>` keep today's addresses of the blog instead of those in
+  the snapshot, and the question says so when they differ.
+- Yes/no questions are answered with the arrow keys and Enter.
+- The commands that fpostctl shows start with `sudo` when it runs through `sudo`, and name the
+  folder with `--dir` when they need it. A file that this user may not read is named, with
+  the advice to use `sudo`.
+
+### Fixed
+
+- `config portfolio` edits the Caddyfile that `CADDYFILE` in `.env` names, and puts the files
+  back when Caddy does not keep running.
 
 ## [0.1.0-rc.15] - 2026-12-30
 

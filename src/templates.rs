@@ -585,14 +585,12 @@ pub fn has_custom_import(caddyfile: &str) -> bool {
 
 /// Hide the value of a `KEY=value` line (secrets and URL passwords).
 fn mask_line(line: &str) -> String {
-    let t = line.trim_start();
-    if t.starts_with('#') {
-        return line.to_string();
-    }
     let Some((key, value)) = line.split_once('=') else {
         return line.to_string();
     };
-    let k = key.trim().trim_start_matches("export ").trim();
+    // A value that is commented out is a secret all the same.
+    let k = key.trim_start_matches(|c: char| c == '#' || c.is_whitespace());
+    let k = k.trim_start_matches("export ").trim();
     if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return line.to_string();
     }
@@ -1340,5 +1338,13 @@ mod tests {
             .bytes()
             .fold(0u32, |s, b| s.wrapping_mul(31).wrapping_add(b.into()));
         assert_eq!(sum, 1_802_819_056);
+    }
+
+    #[test]
+    fn a_diff_hides_secrets_that_are_commented_out() {
+        let old = "# BACKUP_PASSPHRASE=hunter2\n#SMTP_URL=smtps://me:hun/ter2@mail.example\n";
+        let shown = diff(".env", old, "# A note: x=1\n");
+        assert!(!shown.contains("hun"), "{shown}");
+        assert!(shown.contains("# BACKUP_PASSPHRASE=") && shown.contains("x=1"));
     }
 }

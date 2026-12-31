@@ -334,7 +334,7 @@ fn init_happy_path_caddy_split() {
     let p = format!("docker compose --project-directory {}", dir.display());
     let data = dir.join("data");
     assert!(calls.contains(&format!(
-        "docker run --rm -v {}:/p alpine:3 sh -c mkdir -p \"/p/$1\" && chown 65532:65532 \"/p/$1\" _ data",
+        "docker run --rm -v {}:/p alpine:3 sh -c mkdir -p \"/p/$1\" && chown 65532:65532 \"/p/$1\" && chmod 700 \"/p/$1\" _ data",
         dir.display()
     )), "{calls:#?}");
     assert!(calls.contains(&"docker info --format {{.ServerVersion}}".to_string()));

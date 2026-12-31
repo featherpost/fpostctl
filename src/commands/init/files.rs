@@ -191,7 +191,7 @@ pub(super) fn data_folder(ctx: &mut Ctx, env: &EnvFile) -> Result<()> {
             HELPER_IMAGE,
             "sh",
             "-c",
-            &format!("mkdir -p \"/p/$1\" && chown {APP_OWNER} \"/p/$1\""),
+            &format!("mkdir -p \"/p/$1\" && chown {APP_OWNER} \"/p/$1\" && chmod 700 \"/p/$1\""),
             "_",
             &name,
         ],

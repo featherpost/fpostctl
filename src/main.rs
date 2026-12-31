@@ -213,7 +213,8 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
-            eprintln!("{}", t!(en: "error: {err}", vi: "lỗi: {err}"));
+            let said = t!(en: "error: {err}", vi: "lỗi: {err}");
+            eprintln!("{}", fp_ctl::ui::printable(&said));
             ExitCode::from(exit_code(&err))
         }
     }

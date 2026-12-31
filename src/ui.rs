@@ -199,7 +199,7 @@ impl Ui {
         } else {
             &mut self.out
         };
-        let _ = writeln!(w, "{text}");
+        let _ = writeln!(w, "{}", printable(text));
     }
 
     fn paint(
@@ -406,6 +406,25 @@ impl Ui {
     pub fn json(&mut self, value: &serde_json::Value) {
         let _ = writeln!(self.out, "{value}");
     }
+}
+
+/// `text` without what makes a terminal do something: release notes, logs and answers of other
+/// servers are printed too. Line breaks, tabs and colours stay.
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let colour = rest.strip_prefix("\u{1b}[").and_then(|t| {
+            let end = t.find(|c: char| !c.is_ascii_digit() && c != ';')?;
+            t[end..].starts_with('m').then_some(2 + end + 1)
+        });
+        let len = colour.unwrap_or(c.len_utf8());
+        if colour.is_some() || !c.is_control() || matches!(c, '\n' | '\t') {
+            out.push_str(&rest[..len]);
+        }
+        rest = &rest[len..];
+    }
+    out
 }
 
 fn prompt_error(e: std::io::Error) -> CtlError {
@@ -616,5 +635,17 @@ mod tests {
             ui.select("Pick", &[(1u8, "a".to_string())]),
             Err(CtlError::Usage(_))
         ));
+    }
+
+    #[test]
+    fn what_controls_a_terminal_is_not_printed() {
+        let text = "a\u{1b}]52;c;eA==\u{7}b\u{1b}[2J\r\u{9b}1mc\n\t\u{1b}[1;31mđỏ\u{1b}[0m\u{1b}[";
+        assert_eq!(
+            printable(text),
+            "a]52;c;eA==b[2J1mc\n\t\u{1b}[1;31mđỏ\u{1b}[0m["
+        );
+        let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+        ui.info("x\u{1b}[2Jy");
+        assert_eq!(cap.out(), "x[2Jy\n");
     }
 }

@@ -12,6 +12,15 @@ changes ship in 0.1.0-rc.6.
 
 - `logs --all` shows everything that is kept, not only the last 200 lines.
 
+### Security
+
+- A new data folder is only for the blog's own user (mode `700`). For an existing one:
+  `sudo chmod 700 /srv/featherpost/data`.
+- Diffs also hide secrets that are commented out, `HEARTBEAT_URL`, and a password in an address
+  that holds a `/`, `?` or `#`.
+- Text from elsewhere, such as release notes, can no longer control the terminal.
+- Putting back a snapshot's files does not follow a link left in the deployment folder.
+
 ### Fixed
 
 - `init` names the deployment folder in the language that was chosen.

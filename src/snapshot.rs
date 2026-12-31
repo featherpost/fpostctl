@@ -834,15 +834,14 @@ fn put_back_config(
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut tmp_name = e.file_name();
-        tmp_name.push(".fpostctl-tmp");
-        let tmp = dest.with_file_name(tmp_name);
-        // The copy also carries the file's mode over.
-        fs::copy(e.path(), &tmp)?;
-        if let Some(text) = text {
-            fs::write(&tmp, text)?;
-        }
-        fs::rename(&tmp, &dest)?;
+        // With the mode of the saved file.
+        let mode =
+            std::os::unix::fs::PermissionsExt::mode(&e.path().metadata()?.permissions()) & 0o7777;
+        let bytes = match text {
+            Some(text) => text.as_bytes().to_vec(),
+            None => fs::read(e.path())?,
+        };
+        crate::files::replace(&dest, &bytes, Some(mode))?;
     }
     Ok(())
 }

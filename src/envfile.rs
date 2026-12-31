@@ -71,8 +71,8 @@ pub fn mask_value(key: &str, value: &str) -> String {
     if let Some(i) = value.find("://") {
         let start = i + 3;
         let rest = &value[start..];
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if let Some(at) = authority.rfind('@') {
+        // The last `@` of all: a password may hold a `/`, `?` or `#` that should be escaped.
+        if let Some(at) = rest.rfind('@') {
             return format!(
                 "{}\u{2022}\u{2022}\u{2022}\u{2022}{}",
                 &value[..start],
@@ -296,9 +296,17 @@ impl EnvFile {
     /// Keys whose value must never be printed.
     pub fn is_secret(key: &str) -> bool {
         let k = key.to_ascii_uppercase();
-        ["SECRET", "PASSPHRASE", "KEY", "TOKEN", "PASSWORD"]
-            .iter()
-            .any(|w| k.contains(w))
+        // Whoever knows the heartbeat address can report in the blog's name.
+        [
+            "SECRET",
+            "PASSPHRASE",
+            "KEY",
+            "TOKEN",
+            "PASSWORD",
+            "HEARTBEAT",
+        ]
+        .iter()
+        .any(|w| k.contains(w))
     }
 
     /// Every entry with its value, secrets shown as `set` or `missing`.
@@ -750,6 +758,14 @@ mod tests {
     fn mask_value_hides_secrets_and_url_userinfo() {
         assert_eq!(mask_value("SESSION_SECRET", "abc"), "set");
         assert_eq!(mask_value("SESSION_SECRET", ""), "missing");
+        assert_eq!(mask_value("HEARTBEAT_URL", "https://hc.example/id"), "set");
+        for password in ["a/b", "a?b", "a#b", "a@b"] {
+            let shown = mask_value("SMTP_URL", &format!("smtps://me:{password}@mail.example"));
+            assert_eq!(
+                shown,
+                "smtps://\u{2022}\u{2022}\u{2022}\u{2022}@mail.example"
+            );
+        }
         assert_eq!(
             mask_value("SMTP_URL", "smtps://user:password@smtp.example.com:465"),
             "smtps://\u{2022}\u{2022}\u{2022}\u{2022}@smtp.example.com:465"

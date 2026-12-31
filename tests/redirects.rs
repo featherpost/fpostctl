@@ -201,6 +201,26 @@ fn split_redirects_the_links_of_one_name() {
             "https://admin.test/admin/posts?page=2",
         );
     }
+    // The path cannot make another host of the address.
+    for host in ["blog.test", "first.test"] {
+        for path in [
+            "/p/%2F@evil.test/",
+            "/p%2F@evil.test/",
+            "/p/@evil.test/",
+            "/p/.evil.test/",
+            "/p//evil.test/",
+            "/p%2f.evil.test/x",
+            "/%70/@evil.test/",
+            "/admin%2F@evil.test/",
+            "/admin@evil.test/",
+        ] {
+            let (_, to) = caddy.get(host, path);
+            if let Some(to) = to {
+                let known = ["blog", "admin", "pages"].map(|name| format!("https://{name}.test/"));
+                assert!(known.iter().any(|k| to.starts_with(k)), "{path} -> {to}");
+            }
+        }
+    }
     caddy.assert_redirect("first.test", "/", "https://blog.test/");
     caddy.assert_redirect(
         "first.test",

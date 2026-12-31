@@ -70,8 +70,82 @@ impl Write for Shared {
     }
 }
 
-const NEEDS_CONFIRMATION: &str = "this needs confirmation: add --yes";
-const NEEDS_CHOICE: &str = "this needs a choice: pass it as an option";
+fn needs_confirmation() -> CtlError {
+    CtlError::Usage(t!(en: "this needs confirmation: add --yes", vi: "cần xác nhận: thêm --yes"))
+}
+
+fn needs_choice() -> CtlError {
+    CtlError::Usage(t!(
+        en: "this needs a choice: pass it as an option",
+        vi: "cần chọn một mục: truyền nó bằng tùy chọn"
+    ))
+}
+
+/// The answers of a yes/no question, in the current language.
+pub(crate) fn yes_no() -> [(bool, String); 2] {
+    [
+        (true, t!(en: "Yes", vi: "Có")),
+        (false, t!(en: "No", vi: "Không")),
+    ]
+}
+
+/// Checks a typed answer: an empty one needs a default or an optional question, and then
+/// `validate` decides. It replaces `cliclack`'s own "required" check, which is English only.
+fn checked(
+    s: &str,
+    has_default: bool,
+    optional: bool,
+    validate: fn(&str) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    if s.is_empty() && !has_default && !optional {
+        return Err(t!(en: "Input required", vi: "Cần nhập mục này"));
+    }
+    validate(s)
+}
+
+/// What an empty line shows for a question with a default. `cliclack` writes its own only
+/// when there is none, in English.
+fn default_hint(default: &str) -> String {
+    format!("{default} {}", t!(en: "(default)", vi: "(mặc định)"))
+}
+
+/// A text prompt that reports errors through [`checked`]. Enter on an empty line gives the
+/// default when there is one.
+fn text_prompt(
+    prompt: &str,
+    default: Option<&str>,
+    optional: bool,
+    validate: fn(&str) -> std::result::Result<(), String>,
+) -> Result<String> {
+    let has_default = default.is_some();
+    let mut q = cliclack::input(prompt)
+        .required(false)
+        .validate(move |s: &String| checked(s, has_default, optional, validate));
+    if let Some(d) = default {
+        q = q.default_input(d).placeholder(&default_hint(d));
+    }
+    q.interact().map_err(prompt_error)
+}
+
+/// `cliclack`'s own look, with the line under a cancelled question in the language in use.
+struct Look;
+
+impl cliclack::Theme for Look {
+    fn format_footer_with_message(&self, state: &cliclack::ThemeState, message: &str) -> String {
+        use cliclack::ThemeState;
+        /// The look without changes.
+        struct Original;
+        impl cliclack::Theme for Original {}
+        let line = Original.format_footer_with_message(state, message);
+        match state {
+            ThemeState::Cancel => line.replace(
+                "Operation cancelled.",
+                &t!(en: "Operation cancelled.", vi: "Đã hủy."),
+            ),
+            _ => line,
+        }
+    }
+}
 
 /// The output channel of a command.
 pub struct Ui {
@@ -85,6 +159,7 @@ pub struct Ui {
 
 impl Ui {
     pub fn new(mode: Mode, yes: bool) -> Ui {
+        cliclack::set_theme(Look);
         Ui {
             mode,
             yes,
@@ -124,7 +199,7 @@ impl Ui {
         } else {
             &mut self.out
         };
-        let _ = writeln!(w, "{text}");
+        let _ = writeln!(w, "{}", printable(text));
     }
 
     fn paint(
@@ -163,10 +238,13 @@ impl Ui {
 
     pub fn warn(&mut self, msg: &str) {
         if self.pretty() {
-            let l = self.paint(&format!("│ warning: {msg}"), |s| s.yellow());
+            let l = self.paint(
+                &t!(en: "│ warning: {msg}", vi: "│ cảnh báo: {msg}"),
+                |s| s.yellow(),
+            );
             self.line(&l);
         } else {
-            self.line(&format!("warning: {msg}"));
+            self.line(&t!(en: "warning: {msg}", vi: "cảnh báo: {msg}"));
         }
     }
 
@@ -211,7 +289,7 @@ impl Ui {
         } else if ok {
             self.line(&format!("ok: {name}{tail}"));
         } else {
-            self.line(&format!("failed: {name}{tail}"));
+            self.line(&t!(en: "failed: {name}{tail}", vi: "lỗi: {name}{tail}"));
         }
     }
 
@@ -233,13 +311,23 @@ impl Ui {
         }
     }
 
+    /// The last line of a run that neither succeeded nor failed.
+    pub fn outro(&mut self, msg: &str) {
+        if self.pretty() {
+            self.line("│");
+            self.line(&format!("◇ {msg}"));
+        } else {
+            self.line(msg);
+        }
+    }
+
     pub fn outro_fail(&mut self, msg: &str) {
         if self.pretty() {
             self.line("│");
             let l = self.paint(&format!("✗ {msg}"), |s| s.red());
             self.line(&l);
         } else {
-            self.line(&format!("failed: {msg}"));
+            self.line(&t!(en: "failed: {msg}", vi: "lỗi: {msg}"));
         }
     }
 
@@ -248,7 +336,7 @@ impl Ui {
         if self.yes || self.interactive() {
             Ok(())
         } else {
-            Err(CtlError::Usage(NEEDS_CONFIRMATION.into()))
+            Err(needs_confirmation())
         }
     }
 
@@ -257,17 +345,19 @@ impl Ui {
             return Ok(true);
         }
         if !self.interactive() {
-            return Err(CtlError::Usage(NEEDS_CONFIRMATION.into()));
+            return Err(needs_confirmation());
         }
-        cliclack::confirm(question)
-            .initial_value(default)
-            .interact()
-            .map_err(prompt_error)
+        // `cliclack::confirm` has no way to translate its Yes and No.
+        let mut sel = cliclack::select(question).initial_value(default);
+        for (value, label) in yes_no() {
+            sel = sel.item(value, label, "");
+        }
+        sel.interact().map_err(prompt_error)
     }
 
     pub fn select<T: Clone>(&mut self, prompt: &str, items: &[(T, String)]) -> Result<T> {
         if !self.interactive() {
-            return Err(CtlError::Usage(NEEDS_CHOICE.into()));
+            return Err(needs_choice());
         }
         let mut sel = cliclack::select(prompt);
         for (i, (_, label)) in items.iter().enumerate() {
@@ -286,14 +376,10 @@ impl Ui {
         if !self.interactive() {
             return match default {
                 Some(d) => Ok(d.to_string()),
-                None => Err(CtlError::Usage(NEEDS_CONFIRMATION.into())),
+                None => Err(needs_confirmation()),
             };
         }
-        let mut q = cliclack::input(prompt).validate(move |s: &String| validate(s));
-        if let Some(d) = default {
-            q = q.default_input(d);
-        }
-        q.interact().map_err(prompt_error)
+        text_prompt(prompt, default, false, validate)
     }
 
     /// [`Ui::input`] for a question that may be left empty: Enter on an empty line (without
@@ -307,13 +393,7 @@ impl Ui {
         if !self.interactive() {
             return Ok(default.unwrap_or_default().to_string());
         }
-        let mut q = cliclack::input(prompt)
-            .required(false)
-            .validate(move |s: &String| validate(s));
-        if let Some(d) = default {
-            q = q.default_input(d);
-        }
-        q.interact().map_err(prompt_error)
+        text_prompt(prompt, default, true, validate)
     }
 
     /// One line of program output (log lines) exactly as given, without decoration.
@@ -328,9 +408,28 @@ impl Ui {
     }
 }
 
+/// `text` without what makes a terminal do something: release notes, logs and answers of other
+/// servers are printed too. Line breaks, tabs and colours stay.
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let colour = rest.strip_prefix("\u{1b}[").and_then(|t| {
+            let end = t.find(|c: char| !c.is_ascii_digit() && c != ';')?;
+            t[end..].starts_with('m').then_some(2 + end + 1)
+        });
+        let len = colour.unwrap_or(c.len_utf8());
+        if colour.is_some() || !c.is_control() || matches!(c, '\n' | '\t') {
+            out.push_str(&rest[..len]);
+        }
+        rest = &rest[len..];
+    }
+    out
+}
+
 fn prompt_error(e: std::io::Error) -> CtlError {
     if e.kind() == std::io::ErrorKind::Interrupted {
-        CtlError::Failed("cancelled".into())
+        CtlError::Failed(t!(en: "cancelled", vi: "đã hủy"))
     } else {
         CtlError::Io(e)
     }
@@ -339,6 +438,35 @@ fn prompt_error(e: std::io::Error) -> CtlError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::Lang;
+
+    #[test]
+    fn a_cancelled_question_says_so_in_the_language_in_use() {
+        use crate::i18n::{Lang, set};
+        use cliclack::{Theme, ThemeState};
+        struct Original;
+        impl Theme for Original {}
+        let footer = |state: &ThemeState| Look.format_footer_with_message(state, "help");
+        let states = [
+            ThemeState::Active,
+            ThemeState::Submit,
+            ThemeState::Error("bad".into()),
+        ];
+        for lang in [Lang::En, Lang::Vi] {
+            set(lang);
+            for state in &states {
+                let original = Original.format_footer_with_message(state, "help");
+                assert_eq!(footer(state), original);
+            }
+        }
+        set(Lang::En);
+        let original = Original.format_footer(&ThemeState::Cancel);
+        assert_eq!(Look.format_footer(&ThemeState::Cancel), original);
+        set(Lang::Vi);
+        let said = Look.format_footer(&ThemeState::Cancel);
+        assert_eq!(said, original.replace("Operation cancelled.", "Đã hủy."));
+        assert!(said.contains("Đã hủy."), "{said}");
+    }
 
     #[test]
     fn plain_steps_print_ok_and_failed_lines() {
@@ -413,6 +541,67 @@ mod tests {
     }
 
     #[test]
+    fn yes_no_and_required_follow_the_language() {
+        fn any(_: &str) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        assert_eq!(yes_no().map(|(_, l)| l), ["Yes", "No"]);
+        assert_eq!(checked("", false, false, any), Err("Input required".into()));
+        crate::i18n::set(Lang::Vi);
+        assert_eq!(yes_no().map(|(v, _)| v), [true, false]);
+        assert_eq!(yes_no().map(|(_, l)| l), ["Có", "Không"]);
+        assert_eq!(
+            checked("", false, false, any),
+            Err("Cần nhập mục này".into())
+        );
+        assert!(checked("", true, false, any).is_ok());
+        assert!(checked("", false, true, any).is_ok());
+    }
+
+    #[test]
+    fn the_default_hint_follows_the_language() {
+        assert_eq!(default_hint("/srv/blog"), "/srv/blog (default)");
+        crate::i18n::set(Lang::Vi);
+        assert_eq!(default_hint("/srv/blog"), "/srv/blog (mặc định)");
+    }
+
+    #[test]
+    fn a_filled_answer_goes_to_the_validator() {
+        fn no(s: &str) -> std::result::Result<(), String> {
+            Err(format!("bad {s}"))
+        }
+        assert_eq!(checked("x", false, false, no), Err("bad x".into()));
+        assert_eq!(checked("", false, true, no), Err("bad ".into()));
+    }
+
+    #[test]
+    fn plain_markers_follow_the_language() {
+        crate::i18n::set(Lang::Vi);
+        let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+        ui.warn("x");
+        let s = ui.step_start("y");
+        ui.step_fail(s, "");
+        ui.outro_fail("z");
+        assert_eq!(cap.out(), "cảnh báo: x\nlỗi: y\nlỗi: z\n");
+    }
+
+    #[test]
+    fn prompt_errors_follow_the_language() {
+        crate::i18n::set(Lang::Vi);
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+        let message = |r: Result<bool>| r.unwrap_err().to_string();
+        assert_eq!(message(ui.confirm("Go?", true)), "cần xác nhận: thêm --yes");
+        assert_eq!(
+            ui.select("Pick", &[(1u8, "a".to_string())])
+                .unwrap_err()
+                .to_string(),
+            "cần chọn một mục: truyền nó bằng tùy chọn"
+        );
+        let interrupted = std::io::Error::from(std::io::ErrorKind::Interrupted);
+        assert_eq!(prompt_error(interrupted).to_string(), "đã hủy");
+    }
+
+    #[test]
     fn empty_no_color_is_ignored() {
         use std::ffi::OsString;
         assert!(!no_color(None));
@@ -446,5 +635,17 @@ mod tests {
             ui.select("Pick", &[(1u8, "a".to_string())]),
             Err(CtlError::Usage(_))
         ));
+    }
+
+    #[test]
+    fn what_controls_a_terminal_is_not_printed() {
+        let text = "a\u{1b}]52;c;eA==\u{7}b\u{1b}[2J\r\u{9b}1mc\n\t\u{1b}[1;31mđỏ\u{1b}[0m\u{1b}[";
+        assert_eq!(
+            printable(text),
+            "a]52;c;eA==b[2J1mc\n\t\u{1b}[1;31mđỏ\u{1b}[0m["
+        );
+        let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+        ui.info("x\u{1b}[2Jy");
+        assert_eq!(cap.out(), "x[2Jy\n");
     }
 }

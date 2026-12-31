@@ -84,8 +84,11 @@ jobs:
           pattern: fpostctl-*
           merge-multiple: true
       - name: Checksums
-        working-directory: dist
-        run: sha256sum fpostctl-*.tar.gz > SHA256SUMS && cat SHA256SUMS
+        run: |
+          cp install.sh dist/
+          cd dist
+          sha256sum fpostctl-*.tar.gz install.sh > SHA256SUMS
+          cat SHA256SUMS
       # The section ends at the next version or at the link list that closes the file.
       - name: Notes from the changelog
         run: |
@@ -101,5 +104,5 @@ jobs:
         run: |
           prerelease=""
           case "$GITHUB_REF_NAME" in *-*) prerelease="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" dist/fpostctl-*.tar.gz dist/SHA256SUMS \
+          gh release create "$GITHUB_REF_NAME" dist/fpostctl-*.tar.gz dist/install.sh dist/SHA256SUMS \
             --title "fpostctl ${GITHUB_REF_NAME#v}" --notes-file notes.md $prerelease

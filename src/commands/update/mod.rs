@@ -10,13 +10,15 @@ use UpdateOutcome::{Available, UpToDate, Updated};
 use plan::{Prepared, prepare, semver_of, split_image, target};
 
 use super::rollback::{self, OFFICIAL_IMAGE};
-use super::{Ctx, config, data_path, hosts, human_bytes, wait_for_hosts};
+use super::{Answered, Ctx, config, data_path, hosts, human_bytes, read_env, wait_for_hosts};
 use crate::docker::{APP, Compose};
-use crate::envfile::{self, EnvFile, Level};
+use crate::envfile::{self, Level};
 use crate::error::{CtlError, Result};
+use crate::i18n;
 use crate::release;
-use crate::runner::Cmd;
-use crate::snapshot::{self, Snapshot};
+use crate::runner::cmd;
+use crate::shown;
+use crate::snapshot::{self, Fallback, PutBack, Snapshot};
 use crate::state::{self, CtlFile, RunState};
 use crate::templates;
 use crate::types::{Channel, Proxy};
@@ -73,10 +75,16 @@ pub fn run(
 
 fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateOutcome> {
     if args.check && (args.to.is_some() || args.image.is_some()) {
-        return Err(CtlError::Usage("--check takes no --to or --image".into()));
+        return Err(CtlError::Usage(t!(
+            en: "--check takes no --to or --image",
+            vi: "--check không dùng chung với --to hoặc --image"
+        )));
     }
     if args.image.is_some() && (args.to.is_some() || args.channel.is_some()) {
-        return Err(CtlError::Usage("--image takes no --to or --channel".into()));
+        return Err(CtlError::Usage(t!(
+            en: "--image takes no --to or --channel",
+            vi: "--image không dùng chung với --to hoặc --channel"
+        )));
     }
     let image = args.image.as_deref().map(split_image).transpose()?;
     let file = state::require(&ctx.dir)?;
@@ -89,6 +97,7 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
     if args.check {
         return check(ctx, &st.version, current.as_ref(), channel);
     }
+    state::refuse_unfinished_change(&ctx.dir)?;
     // An update that did not finish: only finishing it (or `rollback`) goes on from here.
     let finishing = match &st.pending_version {
         Some(pending) => {
@@ -105,31 +114,34 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
         let compose =
             std::fs::read_to_string(ctx.dir.join("docker-compose.yml")).unwrap_or_default();
         if !compose.contains("FEATHERPOST_IMAGE") {
-            return Err(CtlError::Usage(
-                "this deployment's docker-compose.yml predates custom images (it does not read \
-                 FEATHERPOST_IMAGE): update to a release that has it first"
-                    .into(),
-            ));
+            return Err(CtlError::Usage(t!(
+                en: "this deployment's docker-compose.yml predates custom images (it does not read \
+                     FEATHERPOST_IMAGE): update to a release that has it first",
+                vi: "docker-compose.yml của blog này còn cũ, chưa dùng được image riêng (không đọc \
+                     FEATHERPOST_IMAGE): hãy cập nhật lên bản phát hành có hỗ trợ trước"
+            )));
         }
     }
     let Some(t) = target(ctx, &st.version, current.as_ref(), channel, args, image)? else {
-        ctx.ui.info(&format!(
-            "{} is running; there is nothing to update.",
+        ctx.ui.info(&t!(
+            en: "{} is running; there is nothing to update.",
+            vi: "{} đang chạy; không có gì để cập nhật.",
             st.version
         ));
         return Ok(UpToDate);
     };
-    let old_env = std::fs::read_to_string(ctx.dir.join(".env"))?;
+    let env = read_env(&ctx.dir)?;
+    let old_env = env.to_string();
     let prep = prepare(ctx, &file, &t, &old_env)?;
-    let env = EnvFile::parse(&old_env);
     let downgrade = match (&current, &t.release) {
         (Some(cur), Some((rel, _))) if rel.version < *cur => Some(cur.to_string()),
         _ => None,
     };
 
     let ui = &mut *ctx.ui;
-    ui.intro(&format!(
-        "fpostctl update · {}",
+    ui.intro(&t!(
+        en: "fpostctl update · {}",
+        vi: "Cập nhật blog · {}",
         env.get("PUBLIC_HOST").unwrap_or_default()
     ));
     ui.info(&format!("{} → {}", st.version, t.label));
@@ -145,44 +157,28 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
         }
     }
     if let Some(cur) = &downgrade {
-        ui.warn(&format!(
-            "{} is older than the running {cur}. An older server cannot read data that a newer \
-             one has migrated: the data must be restored from a snapshot taken on {} \
-             (`fpostctl restore`).",
-            t.label, t.label
+        ui.warn(&t!(
+            en: "{} is older than the running {cur}. An older server cannot read data that a newer \
+                 one has migrated: the data must be restored from a snapshot taken on {} \
+                 (`{restore}`).",
+            vi: "{} cũ hơn bản {cur} đang chạy. Bản cũ không đọc được dữ liệu mà bản mới đã chuyển \
+                 đổi: phải khôi phục dữ liệu từ một bản sao lưu tạo lúc blog đang chạy bản {} \
+                 (`{restore}`).",
+            t.label, t.label,
+            restore = shown::command("restore")
         ));
     }
 
     let data = data_path(&env, &ctx.dir);
     let c = Compose::new(ctx.r, &ctx.dir);
     if ctx.dry_run {
-        ui.info("dry run: nothing is changed. Would run:");
-        let mut steps = Vec::new();
-        if !finishing {
-            steps.push("pre-flight: free disk for a snapshot, fpostctl config check".to_string());
-        }
-        steps.push(format!("docker pull {}", t.image));
-        match &st.last_update_snapshot {
-            Some(name) if finishing => steps.push(format!("no new snapshot: {name} is kept")),
-            _ => steps.push(format!("snapshot {} (reason {REASON})", data.display())),
-        }
-        steps.extend([
-            if prep.files.is_none() {
-                "write .env".to_string()
-            } else {
-                "write .env and the files shown above".to_string()
-            },
-            c.cmd(&["up", "-d"]).line(),
-            format!("wait until {APP} is healthy, then /healthz on every host"),
-            match &st.last_update_snapshot {
-                Some(name) if finishing => format!(
-                    "on failure after the restart: nothing is put back (`fpostctl rollback` \
-                     puts back {name})"
-                ),
-                _ => "on failure: roll back to the snapshot".to_string(),
-            },
-        ]);
-        for l in &steps {
+        ui.info(&t!(
+            en: "dry run: nothing is changed. Would run:",
+            vi: "chạy thử: không có gì thay đổi. Khi chạy thật sẽ làm:"
+        ));
+        let kept = st.last_update_snapshot.as_deref().filter(|_| finishing);
+        let steps = || dry_run_steps(&c, &t.image, &data, prep.files.is_some(), kept);
+        for l in &steps() {
             ui.info(&format!("  {l}"));
         }
         if ui.mode == Mode::Json {
@@ -191,42 +187,50 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
                 "from": st.version,
                 "to": t.label,
                 "diffs": prep.diffs,
-                "steps": steps,
+                "steps": i18n::in_english(steps),
             }));
         }
         return Ok(Available(t.label));
     }
     let question = if finishing {
         let name = st.last_update_snapshot.as_deref().unwrap_or_default();
-        format!(
-            "Finish the update to {} now? If it fails, nothing is put back automatically; \
-             `fpostctl rollback` would put back snapshot {name} from {}.",
+        t!(
+            en: "Finish the update to {} now? If it fails, nothing is put back automatically; \
+                 `{rollback}` would put back snapshot {name} from {}.",
+            vi: "Làm nốt lần cập nhật lên {} ngay bây giờ? Nếu gặp lỗi, sẽ không có gì được tự động đưa \
+                 lại như cũ; khi đó bạn có thể chạy `{rollback}` để khôi phục bản sao lưu \
+                 {name} tạo lúc {}.",
             t.label,
-            rollback::taken_at(name)
+            rollback::taken_at(name),
+            rollback = shown::command("rollback")
         )
     } else if downgrade.is_some() {
-        format!("Go back to {} now?", t.label)
+        t!(en: "Go back to {} now?", vi: "Quay về {} ngay bây giờ?", t.label)
     } else {
-        format!("Update to {} now?", t.label)
+        t!(en: "Update to {} now?", vi: "Cập nhật lên {} ngay bây giờ?", t.label)
     };
     let mut go = confirm(ui, &question)?;
     if go && let Some(cur) = &downgrade {
         go = confirm(
             ui,
-            &format!(
-                "{} is older than {cur}: the data must come from a snapshot taken on {}. Continue anyway?",
+            &t!(
+                en: "{} is older than {cur}: the data must come from a snapshot taken on {}. Continue anyway?",
+                vi: "{} cũ hơn {cur}: dữ liệu phải lấy từ một bản sao lưu tạo lúc blog đang chạy bản {}. Vẫn tiếp tục?",
                 t.label, t.label
             ),
         )?;
     }
     if !go {
-        ui.info("Nothing changed.");
+        ui.info(&t!(en: "Nothing changed.", vi: "Chưa có gì thay đổi."));
         return Ok(Available(t.label));
     }
 
     // Finishing takes no snapshot, and the half-updated blog may not answer the checks.
     if !finishing {
-        let step = ctx.ui.step_start("Pre-flight: disk, config");
+        let step = ctx.ui.step_start(&t!(
+            en: "Pre-flight: disk, config",
+            vi: "Kiểm tra trước: ổ đĩa, cấu hình"
+        ));
         if let Err(err) = preflight(ctx, &data) {
             ctx.ui.step_fail(step, "");
             return Err(err);
@@ -236,14 +240,17 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
 
     // Download first, while the old version keeps serving: the snapshot comes after, so the
     // blog takes no writes it would miss while the image downloads.
-    let step = ctx.ui.step_start(&format!("Pull image {}", t.image));
-    let pull = Cmd {
-        program: "docker".into(),
-        args: vec!["pull".into(), t.image.clone()],
-    };
-    let said = match ctx.r.run(&pull) {
+    let step = ctx
+        .ui
+        .step_start(&t!(en: "Pull image {}", vi: "Tải image {}", t.image));
+    let said = match ctx.r.run(&cmd("docker", &["pull", &t.image])) {
         Ok(out) if out.code == 0 => None,
-        Ok(out) => Some(format!("exit {}: {}", out.code, out.stderr.trim())),
+        Ok(out) => Some(t!(
+            en: "exit {}: {}",
+            vi: "mã thoát {}: {}",
+            out.code,
+            out.stderr.trim()
+        )),
         Err(e) => Some(e.to_string()),
     };
     // An image of one's own may exist only here (`docker build -t`): use it as it is.
@@ -251,30 +258,31 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
         && t.repo.is_some()
         && ctx
             .r
-            .run(&Cmd {
-                program: "docker".into(),
-                args: vec![
-                    "image".into(),
-                    "inspect".into(),
-                    "--format".into(),
-                    "{{.Id}}".into(),
-                    t.image.clone(),
-                ],
-            })
+            .run(&cmd(
+                "docker",
+                &["image", "inspect", "--format", "{{.Id}}", &t.image],
+            ))
             .is_ok_and(|o| o.code == 0);
     match said {
         Some(_) if local => {
-            ctx.ui
-                .step_ok(step, "not pulled: the image on this machine");
-            ctx.ui.warn(&format!(
-                "{} could not be pulled, so the image already on this machine is used",
+            ctx.ui.step_ok(
+                step,
+                &t!(
+                    en: "not pulled: the image on this machine",
+                    vi: "không tải: dùng image có trên máy này"
+                ),
+            );
+            ctx.ui.warn(&t!(
+                en: "{} could not be pulled, so the image already on this machine is used",
+                vi: "không tải được {}, nên dùng image đã có sẵn trên máy này",
                 t.image
             ));
         }
         Some(said) => {
             ctx.ui.step_fail(step, "");
-            return Err(CtlError::Failed(format!(
-                "could not pull {} ({said}); nothing was changed: {} is still running",
+            return Err(CtlError::Failed(t!(
+                en: "could not pull {} ({said}); nothing was changed: {} is still running",
+                vi: "không tải được {} ({said}); chưa có gì thay đổi: {} vẫn đang chạy",
                 t.image, st.version
             )));
         }
@@ -293,10 +301,14 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
         }
     } else {
         let snap = snapshot::create(&c, &ctx.dir, &data, REASON, ctx.ui).map_err(|e| {
-            CtlError::Failed(format!("the snapshot failed: {e}; nothing was updated"))
+            CtlError::Failed(t!(
+                en: "the snapshot failed: {e}; nothing was updated",
+                vi: "không tạo được bản sao lưu: {e}; chưa cập nhật gì"
+            ))
         })?;
-        ctx.ui.info(&format!(
-            "Snapshot {} ({})",
+        ctx.ui.info(&t!(
+            en: "Snapshot {} ({})",
+            vi: "Bản sao lưu {} ({})",
             snap.name,
             human_bytes(snap.bytes)
         ));
@@ -311,9 +323,11 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
             pending_version: Some(t.label.clone()),
         });
         file.save(&ctx.dir).map_err(|e| {
-            CtlError::Failed(format!(
-                "cannot record the update in fpostctl.toml: {e}; nothing was changed: {} is \
-                 still running",
+            CtlError::Failed(t!(
+                en: "cannot record the update in fpostctl.toml: {e}; nothing was changed: {} is \
+                     still running",
+                vi: "không ghi được lần cập nhật này vào fpostctl.toml: {e}; chưa có gì thay đổi: {} \
+                     vẫn đang chạy",
                 st.version
             ))
         })?;
@@ -322,7 +336,9 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
 
     let names = hosts(&env, file.mode);
     match switch(ctx, &c, &prep, &names, file.proxy) {
-        Ok(detail) => {
+        Ok(answered) => {
+            answered.tell(ctx.ui);
+            let detail = &answered.detail;
             let previous = if finishing {
                 st.previous_version.clone()
             } else {
@@ -336,21 +352,31 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
                 pending_version: None,
             });
             file.save(&ctx.dir).map_err(|e| {
-                CtlError::Failed(format!(
-                    "{} is running, but fpostctl.toml could not record it: {e}",
+                CtlError::Failed(t!(
+                    en: "{} is running, but fpostctl.toml could not record it: {e}",
+                    vi: "{} đang chạy, nhưng không ghi được điều đó vào fpostctl.toml: {e}",
                     t.label
                 ))
             })?;
             match snapshot::prune(ctx.r, &ctx.dir, file.keep_snapshots, &[&snap.name]) {
                 Ok(removed) => {
                     for n in removed {
-                        ctx.ui.info(&format!("Removed old snapshot {n}"));
+                        ctx.ui.info(&t!(
+                            en: "Removed old snapshot {n}",
+                            vi: "Đã xóa bản sao lưu cũ {n}"
+                        ));
                     }
                 }
-                Err(e) => ctx.ui.warn(&format!("could not remove old snapshots: {e}")),
+                Err(e) => ctx.ui.warn(&t!(
+                    en: "could not remove old snapshots: {e}",
+                    vi: "không xóa được các bản sao lưu cũ: {e}"
+                )),
             }
-            ctx.ui
-                .outro_ok(&format!("{} is running · {detail}", t.label));
+            ctx.ui.outro_ok(&t!(
+                en: "{} is running · {detail}",
+                vi: "Đã cập nhật xong: {} đang chạy · {detail}",
+                t.label
+            ));
             Ok(Updated(t.label))
         }
         // Finishing: the snapshot may be old, so putting it back is the operator's call.
@@ -370,8 +396,9 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
         Err((err, Stage::NotStarted { .. })) if finishing => {
             let msg = err.to_string();
             let reason = msg.lines().next().unwrap_or_default();
-            Err(CtlError::Failed(format!(
-                "finishing the update failed ({reason}): {}",
+            Err(CtlError::Failed(t!(
+                en: "finishing the update failed ({reason}): {}",
+                vi: "chưa làm xong được lần cập nhật ({reason}): {}",
                 unfinished(&t.label, &st)
             )))
         }
@@ -379,6 +406,63 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
             ctx, file, &st, &t.label, &snap, err, up_ran,
         )),
     }
+}
+
+/// What the update would do, for a dry run. `files`: it writes more than `.env`. `kept` is the
+/// snapshot of the update being finished.
+fn dry_run_steps(
+    c: &Compose,
+    image: &str,
+    data: &Path,
+    files: bool,
+    kept: Option<&str>,
+) -> Vec<String> {
+    let mut steps = Vec::new();
+    if kept.is_none() {
+        steps.push(t!(
+            en: "pre-flight: free disk for a snapshot, fpostctl config check",
+            vi: "kiểm tra trước: chỗ trống cho bản sao lưu, fpostctl config check"
+        ));
+    }
+    steps.push(cmd("docker", &["pull", image]).line());
+    steps.push(match kept {
+        Some(name) => t!(
+            en: "no new snapshot: {name} is kept",
+            vi: "không tạo bản sao lưu mới: giữ {name}"
+        ),
+        None => t!(
+            en: "snapshot {} (reason {REASON})",
+            vi: "tạo bản sao lưu của {} (lý do {REASON})",
+            data.display()
+        ),
+    });
+    steps.push(if files {
+        t!(
+            en: "write .env and the files shown above",
+            vi: "ghi .env và các tệp ở trên"
+        )
+    } else {
+        t!(en: "write .env", vi: "ghi .env")
+    });
+    steps.push(c.cmd(&["up", "-d"]).line());
+    steps.push(t!(
+        en: "wait until {APP} is healthy, then /healthz on every host",
+        vi: "chờ {APP} chạy tốt, rồi kiểm tra /healthz trên mọi tên miền"
+    ));
+    steps.push(match kept {
+        Some(name) => t!(
+            en: "on failure after the restart: nothing is put back (`{rollback}` \
+                 puts back {name})",
+            vi: "nếu lỗi sau khi khởi động lại: không có gì được đưa lại như cũ (muốn khôi phục {name} \
+                 thì chạy `{rollback}`)",
+            rollback = shown::command("rollback")
+        ),
+        None => t!(
+            en: "on failure: roll back to the snapshot",
+            vi: "nếu lỗi: quay lại bản trước bằng bản sao lưu"
+        ),
+    });
+    steps
 }
 
 /// Whether `--to`/`--image` names the version of an update that did not finish.
@@ -391,24 +475,31 @@ fn same_version(to: &str, pending: &str) -> bool {
 
 /// The command that finishes an update to `pending`.
 pub(crate) fn finish_command(pending: &str) -> String {
+    let update = shown::command("update");
     if semver_of(pending).is_some() {
-        format!("fpostctl update --to {pending}")
+        format!("{update} --to {pending}")
     } else {
-        format!("fpostctl update --image {pending}")
+        format!("{update} --image {pending}")
     }
 }
 
 /// What to do about the update to `pending` that did not finish.
-fn unfinished(pending: &str, st: &RunState) -> String {
+pub(crate) fn unfinished(pending: &str, st: &RunState) -> String {
     let finish = finish_command(pending);
     match &st.last_update_snapshot {
-        Some(snap) => format!(
-            "an update to {pending} did not finish: run `fpostctl rollback` to put back \
-             snapshot {snap}, or `{finish}` to finish it"
+        Some(snap) => t!(
+            en: "an update to {pending} did not finish: run `{rollback}` to put back \
+                 snapshot {snap}, or `{finish}` to finish it",
+            vi: "lần cập nhật lên {pending} chưa xong: hãy chạy `{rollback}` để khôi phục bản \
+                 sao lưu {snap}, hoặc `{finish}` để làm tiếp cho xong",
+            rollback = shown::command("rollback")
         ),
-        None => format!(
-            "an update to {pending} did not finish and no snapshot was recorded: \
-             `fpostctl restore` puts back a snapshot"
+        None => t!(
+            en: "an update to {pending} did not finish and no snapshot was recorded: \
+                 `{restore}` puts back a snapshot",
+            vi: "lần cập nhật lên {pending} chưa xong và không ghi lại bản sao lưu nào: dùng \
+                 `{restore}` để khôi phục một bản sao lưu",
+            restore = shown::command("restore")
         ),
     }
 }
@@ -431,8 +522,9 @@ fn check(
 ) -> Result<UpdateOutcome> {
     let releases = release::list(ctx.r)?;
     let cur = current.ok_or_else(|| {
-        CtlError::Failed(format!(
-            "the running version {running} is not a release; --check cannot compare it"
+        CtlError::Failed(t!(
+            en: "the running version {running} is not a release; --check cannot compare it",
+            vi: "phiên bản đang chạy {running} không phải bản phát hành; --check không so sánh được"
         ))
     })?;
     let newest = release::newer_than(&releases, cur, channel)
@@ -443,10 +535,14 @@ fn check(
             .json(&json!({ "running": running, "available": newest }));
     } else {
         match &newest {
-            Some(v) => ctx
-                .ui
-                .info(&format!("{v} is available (running {running})")),
-            None => ctx.ui.info(&format!("{running} is the newest version")),
+            Some(v) => ctx.ui.info(&t!(
+                en: "{v} is available (running {running})",
+                vi: "đã có bản {v} (đang chạy {running})"
+            )),
+            None => ctx.ui.info(&t!(
+                en: "{running} is the newest version",
+                vi: "{running} đã là phiên bản mới nhất"
+            )),
         }
     }
     Ok(newest.map_or(UpToDate, Available))
@@ -457,9 +553,11 @@ fn preflight(ctx: &Ctx, data: &Path) -> Result<()> {
     let need = snapshot::bytes_to_copy(ctx.r, data)?;
     let free = snapshot::free_bytes(ctx.r, &ctx.dir)?;
     if free < need + HEADROOM {
-        return Err(CtlError::Failed(format!(
-            "not enough free disk space for the snapshot: {} free, it needs {} plus 1.0 GiB; \
-             nothing was changed",
+        return Err(CtlError::Failed(t!(
+            en: "not enough free disk space for the snapshot: {} free, it needs {} plus 1.0 GiB; \
+                 nothing was changed",
+            vi: "ổ đĩa không đủ chỗ cho bản sao lưu: còn trống {}, cần {} cộng thêm 1.0 GiB; chưa có \
+                 gì thay đổi",
             human_bytes(free),
             human_bytes(need)
         )));
@@ -470,10 +568,12 @@ fn preflight(ctx: &Ctx, data: &Path) -> Result<()> {
         .map(|f| format!("{}: {}", f.key, f.message))
         .collect();
     if !errors.is_empty() {
-        return Err(CtlError::Failed(format!(
-            "the configuration check failed, nothing was changed (`fpostctl config check` \
-             shows the details):\n  {}",
-            errors.join("\n  ")
+        return Err(CtlError::Failed(t!(
+            en: "the configuration check failed, nothing was changed (`{config_check}` \
+                 shows the details):\n  {}",
+            vi: "cấu hình có lỗi, chưa có gì thay đổi (xem chi tiết bằng `{config_check}`):\n  {}",
+            errors.join("\n  "),
+            config_check = shown::command("config check")
         )));
     }
     Ok(())
@@ -486,8 +586,10 @@ fn switch(
     prep: &Prepared,
     names: &[String],
     proxy: Proxy,
-) -> std::result::Result<String, (CtlError, Stage)> {
-    let step = ctx.ui.step_start("Write configuration");
+) -> std::result::Result<Answered, (CtlError, Stage)> {
+    let step = ctx
+        .ui
+        .step_start(&t!(en: "Write configuration", vi: "Ghi cấu hình"));
     let written = envfile::write_private(&ctx.dir.join(".env"), &prep.new_env).and_then(|()| {
         match &prep.files {
             Some(plan) => templates::apply(&ctx.dir, plan).map(drop),
@@ -500,7 +602,7 @@ fn switch(
     }
     ctx.ui.step_ok(step, "");
 
-    let step = ctx.ui.step_start("Restart");
+    let step = ctx.ui.step_start(&t!(en: "Restart", vi: "Khởi động lại"));
     if let Err(err) = c.up() {
         ctx.ui.step_fail(step, "");
         return Err((err, Stage::NotStarted { up_ran: true }));
@@ -511,7 +613,10 @@ fn switch(
 
     wait_for_hosts(ctx.r, ctx.ui, names, proxy).map_err(|bad| {
         (
-            CtlError::Failed(format!("health check failed: {bad}")),
+            CtlError::Failed(t!(
+                en: "health check failed: {bad}",
+                vi: "kiểm tra blog không đạt: {bad}"
+            )),
             Stage::Started { logs_shown: false },
         )
     })
@@ -532,15 +637,26 @@ fn put_back_config_only(
 ) -> CtlError {
     let old = &before.version;
     let c = Compose::new(ctx.r, &ctx.dir);
-    ctx.ui.warn(&format!("The update to {label} failed: {err}"));
+    ctx.ui.warn(&t!(
+        en: "The update to {label} failed: {err}",
+        vi: "Cập nhật lên {label} không thành công: {err}"
+    ));
     let msg = err.to_string();
     let reason = msg.lines().next().unwrap_or_default();
-    let step = ctx.ui.step_start("Putting back the configuration");
-    let back = snapshot::put_back_config(&snap.path.join("config"), &ctx.dir, Path::new(""))
-        .and_then(|()| if up_ran { c.up() } else { Ok(()) });
+    let step = ctx.ui.step_start(&t!(
+        en: "Putting back the configuration",
+        vi: "Đang đưa lại cấu hình cũ"
+    ));
+    let put_back =
+        snapshot::put_back_config_here(&snap.path.join("config"), &ctx.dir, &file, Fallback::Saved);
+    let (done, back) = match put_back {
+        Ok(done) => (done, if up_ran { c.up() } else { Ok(()) }),
+        Err(e) => (PutBack::default(), Err(e)),
+    };
     let back = match back {
         Ok(()) => {
             ctx.ui.step_ok(step, "");
+            done.tell(ctx.ui);
             if up_ran {
                 c.wait_healthy(APP, ctx.ui)
             } else {
@@ -549,26 +665,36 @@ fn put_back_config_only(
         }
         Err(e) => {
             ctx.ui.step_fail(step, "");
+            done.tell(ctx.ui);
             Err(e)
         }
     };
     if let Err(e) = back {
-        return CtlError::Failed(format!(
-            "the update to {label} failed ({reason}), and putting back the configuration of \
-             {old} failed too: {e}\nThe data was not touched by fpostctl. Run `fpostctl \
-             rollback` to put back snapshot {} (configuration and data); `fpostctl status` \
-             shows what runs.",
-            snap.name
+        return CtlError::Failed(t!(
+            en: "the update to {label} failed ({reason}), and putting back the configuration of \
+                 {old} failed too: {e}\nThe data was not touched by fpostctl. Run `{rollback}` to put back snapshot {} (configuration and data); `{status}` \
+                 shows what runs.",
+            vi: "cập nhật lên {label} không thành công ({reason}), và cũng không đưa lại được cấu hình \
+                 của {old}: {e}\nfpostctl chưa đụng tới dữ liệu. Hãy chạy `{rollback}` để khôi \
+                 phục bản sao lưu {} (cấu hình và dữ liệu); xem bản nào đang chạy bằng `{status}`.",
+            snap.name,
+            rollback = shown::command("rollback"),
+            status = shown::command("status")
         ));
     }
     file.state = Some(before.clone());
     let saved = match file.save(&ctx.dir) {
         Ok(()) => String::new(),
-        Err(e) => format!(" fpostctl.toml could not record it: {e}."),
+        Err(e) => t!(
+            en: " fpostctl.toml could not record it: {e}.",
+            vi: " Không ghi được điều đó vào fpostctl.toml: {e}."
+        ),
     };
-    CtlError::Failed(format!(
-        "the update to {label} failed ({reason}). Only the configuration was put back; the \
-         data was not touched: {old} is running.{saved} Snapshot {} was kept.",
+    CtlError::Failed(t!(
+        en: "the update to {label} failed ({reason}). Only the configuration was put back; the \
+             data was not touched: {old} is running.{saved} Snapshot {} was kept.",
+        vi: "cập nhật lên {label} không thành công ({reason}). Chỉ cấu hình được đưa lại như cũ; dữ \
+             liệu không bị đụng tới: {old} đang chạy.{saved} Bản sao lưu {} vẫn được giữ.",
         snap.name
     ))
 }
@@ -584,32 +710,45 @@ fn roll_back(
     err: CtlError,
     logs_shown: bool,
 ) -> CtlError {
-    ctx.ui.warn(&format!("The update to {label} failed: {err}"));
+    ctx.ui.warn(&t!(
+        en: "The update to {label} failed: {err}",
+        vi: "Cập nhật lên {label} không thành công: {err}"
+    ));
     if !logs_shown {
         show_logs(ctx, c);
     }
-    ctx.ui.info(&format!(
-        "Rolling back to {old} with snapshot {}, without asking: it was taken seconds ago.",
+    ctx.ui.info(&t!(
+        en: "Rolling back to {old} with snapshot {}, without asking: it was taken seconds ago.",
+        vi: "Đang tự động quay lại bản {old} bằng bản sao lưu {} vừa tạo ít giây trước.",
         snap.name
     ));
     let msg = err.to_string();
     let reason = msg.lines().next().unwrap_or_default();
     match rollback::restore_last(ctx, true) {
-        Ok(None) => CtlError::Failed(format!(
-            "the update to {label} failed ({reason}). It was rolled back: {old} is running again \
-             with the data and configuration of snapshot {}.",
+        Ok(None) => CtlError::Failed(t!(
+            en: "the update to {label} failed ({reason}). It was rolled back: {old} is running again \
+                 with the data and configuration of snapshot {}.",
+            vi: "cập nhật lên {label} không thành công ({reason}). Đã quay lại bản trước: {old} đã \
+                 chạy trở lại với dữ liệu và cấu hình của bản sao lưu {}.",
             snap.name
         )),
-        Ok(Some(bad)) => CtlError::Failed(format!(
-            "the update to {label} failed ({reason}). It was rolled back to the data and \
-             configuration of snapshot {}: the app is healthy again, but {bad}.",
+        Ok(Some(bad)) => CtlError::Failed(t!(
+            en: "the update to {label} failed ({reason}). It was rolled back to the data and \
+                 configuration of snapshot {}: the app is healthy again, but {bad}.",
+            vi: "cập nhật lên {label} không thành công ({reason}). Đã quay lại dữ liệu và cấu hình của \
+                 bản sao lưu {}: app đã chạy tốt trở lại, nhưng {bad}.",
             snap.name
         )),
-        Err(e) => CtlError::Failed(format!(
-            "the update to {label} failed ({reason}), and the automatic rollback failed too, so \
-             the blog may be down: {e}\nThe snapshot of {old} is in {}. Run `fpostctl rollback` \
-             to try again; `fpostctl status` shows what runs.",
-            snap.path.display()
+        Err(e) => CtlError::Failed(t!(
+            en: "the update to {label} failed ({reason}), and the automatic rollback failed too, so \
+                 the blog may be down: {e}\nThe snapshot of {old} is in {}. Run `{rollback}` \
+                 to try again; `{status}` shows what runs.",
+            vi: "cập nhật lên {label} không thành công ({reason}), và cũng không tự động quay lại bản \
+                 trước được, nên blog có thể đang không vào được: {e}\nBản sao lưu của {old} nằm trong \
+                 {}. Hãy chạy `{rollback}` để thử lại; xem bản nào đang chạy bằng `{status}`.",
+            snap.path.display(),
+            rollback = shown::command("rollback"),
+            status = shown::command("status")
         )),
     }
 }
@@ -618,13 +757,17 @@ fn roll_back(
 fn show_logs(ctx: &mut Ctx, c: &Compose) {
     match c.logs(APP, LOG_LINES) {
         Ok(text) => {
-            ctx.ui
-                .info(&format!("Last {LOG_LINES} log lines of {APP}:"));
+            ctx.ui.info(&t!(
+                en: "Last {LOG_LINES} log lines of {APP}:",
+                vi: "{LOG_LINES} dòng log cuối của {APP}:"
+            ));
             for l in text.trim_end().lines() {
                 ctx.ui.raw(l);
             }
         }
-        Err(e) => ctx.ui.warn(&format!("logs unavailable: {e}")),
+        Err(e) => ctx
+            .ui
+            .warn(&t!(en: "logs unavailable: {e}", vi: "không xem được log: {e}")),
     }
 }
 
@@ -640,8 +783,10 @@ fn left_unfinished(
     err: CtlError,
     logs_shown: bool,
 ) -> CtlError {
-    ctx.ui
-        .warn(&format!("Finishing the update to {label} failed: {err}"));
+    ctx.ui.warn(&t!(
+        en: "Finishing the update to {label} failed: {err}",
+        vi: "Chưa làm xong được lần cập nhật lên {label}: {err}"
+    ));
     if !logs_shown {
         show_logs(ctx, c);
     }
@@ -651,11 +796,15 @@ fn left_unfinished(
         .previous_version
         .as_deref()
         .unwrap_or(&before.version);
-    CtlError::Failed(format!(
-        "The update to {label} did not finish and the new version is not healthy: {reason}. \
-         Nothing was put back. To go back to {prev}, run `fpostctl rollback`: it puts back \
-         snapshot {} from {}; everything written since then is lost.",
+    CtlError::Failed(t!(
+        en: "The update to {label} did not finish and the new version is not healthy: {reason}. \
+             Nothing was put back. To go back to {prev}, run `{rollback}`: it puts back \
+             snapshot {} from {}; everything written since then is lost.",
+        vi: "Lần cập nhật lên {label} chưa xong và bản mới không chạy tốt: {reason}. Chưa có gì được \
+             đưa lại như cũ. Muốn quay lại {prev}, hãy chạy `{rollback}`: lệnh này khôi phục \
+             bản sao lưu {} tạo lúc {}; mọi thứ thêm hoặc sửa từ lúc đó đến nay sẽ mất.",
         snap.name,
-        rollback::taken_at(&snap.name)
+        rollback::taken_at(&snap.name),
+        rollback = shown::command("rollback")
     ))
 }

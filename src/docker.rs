@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::error::{CtlError, Result};
 use crate::runner::{Cmd, Out, Runner};
+use crate::shown;
 use crate::ui::Ui;
 
 /// How long `wait_healthy` waits before giving up.
@@ -13,6 +14,9 @@ pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(180);
 pub const HEALTH_POLL: Duration = Duration::from_secs(2);
 /// How many log lines a failed wait shows.
 const LOG_LINES: u32 = 30;
+/// How often `wait_running` asks Docker, every [`HEALTH_POLL`]. Docker waits longer before
+/// each start of a container that keeps stopping, so in this time it is seen between two.
+const RUNNING_CHECKS: u32 = 5;
 /// The app's Compose service. Its image has a healthcheck.
 pub const APP: &str = "featherpost";
 
@@ -38,20 +42,20 @@ pub struct Compose<'a> {
 }
 
 /// What to do when Docker cannot publish a port, from what Docker printed.
-fn bind_hint(said: &str) -> Option<&'static str> {
+fn bind_hint(said: &str) -> Option<String> {
     if said.contains("cannot assign requested address") {
-        Some(
-            "This machine has no such IP address: an address the app is published on must be \
-             one of this machine's own (see `ip -br addr`). Docker in a VM, such as Colima on a \
-             Mac, cannot publish on the Mac's addresses. Change the list with \
-             `fpostctl config publish <IP:PORT>...` or `fpostctl config publish --none`.",
-        )
+        Some(t!(
+            en: "This machine has no such IP address: an address the app is published on must be one of this machine's own (see `ip -br addr`). Docker in a VM, such as Colima on a Mac, cannot publish on the Mac's addresses. Change the list with `{config_publish} <IP:PORT>...` or `{config_publish} --none`.",
+            vi: "Máy này không có địa chỉ IP đó: blog chỉ mở được trên địa chỉ của chính máy này (xem `ip -br addr`). Docker chạy trong máy ảo, như Colima trên Mac, không dùng được địa chỉ của máy Mac. Đổi danh sách bằng `{config_publish} <IP:PORT>...` hoặc `{config_publish} --none`.",
+            config_publish = shown::command("config publish")
+        ))
     } else if said.contains("address already in use") || said.contains("port is already allocated")
     {
-        Some(
-            "Another program already uses that port: stop it, or publish on another port \
-             (`fpostctl config publish`, without Caddy).",
-        )
+        Some(t!(
+            en: "Another program already uses that port: stop it, or publish on another port (`{config_publish}`, without Caddy).",
+            vi: "Cổng đó đang được chương trình khác dùng: hãy tắt chương trình đó, hoặc dùng cổng khác (`{config_publish}`, khi không dùng Caddy).",
+            config_publish = shown::command("config publish")
+        ))
     } else {
         None
     }
@@ -86,14 +90,15 @@ impl<'a> Compose<'a> {
             } else {
                 said
             };
-            return Err(CtlError::Failed(format!(
-                "docker compose {} failed (exit {}): {said}{}",
-                rest.join(" "),
-                out.code,
-                bind_hint(said)
-                    .map(|h| format!("\n{h}"))
-                    .unwrap_or_default()
-            )));
+            let (args, code) = (rest.join(" "), out.code);
+            let mut message = t!(
+                en: "docker compose {args} failed (exit {code}): {said}",
+                vi: "lệnh docker compose {args} bị lỗi (mã thoát {code}): {said}"
+            );
+            if let Some(hint) = bind_hint(said) {
+                message = format!("{message}\n{hint}");
+            }
+            return Err(CtlError::Failed(message));
         }
         Ok(out)
     }
@@ -105,9 +110,10 @@ impl<'a> Compose<'a> {
         };
         match self.r.run(&c) {
             Ok(out) if out.code == 0 => Ok(()),
-            _ => Err(CtlError::Failed(
-                "Docker Compose is not available to this user".into(),
-            )),
+            _ => Err(CtlError::Failed(t!(
+                en: "Docker Compose is not available to this user",
+                vi: "người dùng này không dùng được Docker Compose"
+            ))),
         }
     }
 
@@ -149,7 +155,10 @@ impl<'a> Compose<'a> {
     /// Poll every 2 s for up to 180 s. Unhealthy, or still not healthy at the end, fails with
     /// the service's last 30 log lines.
     pub fn wait_healthy(&self, service: &str, ui: &mut Ui) -> Result<()> {
-        let step = ui.step_start(&format!("Waiting for {service} to be healthy"));
+        let step = ui.step_start(&t!(
+            en: "Waiting for {service} to be healthy",
+            vi: "Đang chờ {service} chạy tốt"
+        ));
         let started = self.r.now();
         let failure = loop {
             let health = match self.health(service) {
@@ -162,37 +171,92 @@ impl<'a> Compose<'a> {
             let waited = self.r.now().duration_since(started).unsigned_abs();
             match health {
                 Health::Healthy => {
-                    ui.step_ok(step, &format!("{} s", waited.as_secs()));
+                    let secs = waited.as_secs();
+                    ui.step_ok(step, &t!(en: "{secs} s", vi: "{secs} giây"));
                     return Ok(());
                 }
-                Health::Unhealthy => break format!("{service} is unhealthy"),
-                Health::Stopped => break format!("{service} stopped"),
+                Health::Unhealthy => {
+                    break t!(en: "{service} is unhealthy", vi: "{service} đang gặp lỗi");
+                }
+                Health::Stopped => {
+                    break t!(en: "{service} stopped", vi: "{service} đã dừng");
+                }
                 Health::Restarting => {
-                    break format!("{service} keeps restarting: it stops at start (see the logs)");
+                    break t!(
+                        en: "{service} keeps restarting: it stops at start (see the logs)",
+                        vi: "{service} khởi động lại liên tục: vừa chạy đã dừng (xem log)"
+                    );
                 }
                 Health::Starting | Health::Missing if waited >= HEALTH_TIMEOUT => {
-                    let state = if health == Health::Missing {
-                        "no container"
+                    let secs = HEALTH_TIMEOUT.as_secs();
+                    break if health == Health::Missing {
+                        t!(
+                            en: "{service} did not become healthy within {secs} s (no container)",
+                            vi: "sau {secs} giây {service} vẫn chưa chạy tốt (không có container)"
+                        )
                     } else {
-                        "still starting"
+                        t!(
+                            en: "{service} did not become healthy within {secs} s (still starting)",
+                            vi: "sau {secs} giây {service} vẫn chưa chạy tốt (còn đang khởi động)"
+                        )
                     };
-                    break format!(
-                        "{service} did not become healthy within {} s ({state})",
-                        HEALTH_TIMEOUT.as_secs()
-                    );
                 }
                 Health::Starting | Health::Missing => self.r.sleep(HEALTH_POLL),
             }
         };
         ui.step_fail(step, &failure);
+        Err(self.with_logs(service, &failure))
+    }
+
+    /// For a service without a healthcheck: watches its container for 10 s. One that stops at
+    /// start is "running" for moments, so a single look is not enough. The error has the
+    /// service's last 30 log lines.
+    pub fn wait_running(&self, service: &str, ui: &mut Ui) -> Result<()> {
+        let step = ui.step_start(&t!(
+            en: "Checking that {service} keeps running",
+            vi: "Đang kiểm tra {service} có chạy ổn định không"
+        ));
+        for _ in 0..RUNNING_CHECKS {
+            self.r.sleep(HEALTH_POLL);
+            let failure = match self.health(service) {
+                Ok(Health::Stopped) => t!(en: "{service} stopped", vi: "{service} đã dừng"),
+                Ok(Health::Restarting) => t!(
+                    en: "{service} keeps restarting: it stops at start (see the logs)",
+                    vi: "{service} khởi động lại liên tục: vừa chạy đã dừng (xem log)"
+                ),
+                Ok(Health::Missing) => t!(
+                    en: "{service} is not running (no container)",
+                    vi: "{service} không chạy (không có container)"
+                ),
+                Ok(Health::Healthy | Health::Starting | Health::Unhealthy) => continue,
+                Err(err) => {
+                    ui.step_fail(step, "");
+                    return Err(err);
+                }
+            };
+            ui.step_fail(step, &failure);
+            return Err(self.with_logs(service, &failure));
+        }
+        ui.step_ok(step, "");
+        Ok(())
+    }
+
+    /// `failure` with the service's last log lines.
+    fn with_logs(&self, service: &str, failure: &str) -> CtlError {
         let logs = match self.logs(service, LOG_LINES) {
-            Ok(text) if text.trim().is_empty() => "(no log lines)".to_string(),
+            Ok(text) if text.trim().is_empty() => {
+                t!(en: "(no log lines)", vi: "(không có dòng log nào)")
+            }
             Ok(text) => text.trim_end().to_string(),
-            Err(err) => format!("(logs unavailable: {err})"),
+            Err(err) => {
+                t!(en: "(logs unavailable: {err})", vi: "(không xem được log: {err})")
+            }
         };
-        Err(CtlError::Failed(format!(
-            "{failure}. Last {LOG_LINES} log lines:\n{logs}"
-        )))
+        // Callers show the first line alone as the reason.
+        CtlError::Failed(t!(
+            en: "{failure}\nLast {LOG_LINES} log lines:\n{logs}",
+            vi: "{failure}\n{LOG_LINES} dòng log cuối:\n{logs}"
+        ))
     }
 
     pub fn logs(&self, service: &str, tail: u32) -> Result<String> {
@@ -226,7 +290,10 @@ impl<'a> Compose<'a> {
 /// Reads `docker compose ps --format json`: one object per line, or one array (older Compose).
 fn parse_health(service: &str, text: &str) -> Result<Health> {
     let bad = |err: serde_json::Error| {
-        CtlError::Failed(format!("cannot read `docker compose ps` output: {err}"))
+        CtlError::Failed(t!(
+            en: "cannot read `docker compose ps` output: {err}",
+            vi: "không đọc được kết quả của `docker compose ps`: {err}"
+        ))
     };
     let text = text.trim();
     let items: Vec<serde_json::Value> = if text.starts_with('[') {
@@ -241,7 +308,16 @@ fn parse_health(service: &str, text: &str) -> Result<Health> {
     let field = |v: &serde_json::Value, k: &str| {
         v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
     };
-    let Some(item) = items.iter().find(|v| field(v, "Service") == service) else {
+    // `compose run` makes a container of the service too, beside the one that serves.
+    let one_off = |v: &serde_json::Value| {
+        field(v, "Labels")
+            .split(',')
+            .any(|l| l == "com.docker.compose.oneoff=True")
+    };
+    let Some(item) = items
+        .iter()
+        .find(|v| field(v, "Service") == service && !one_off(v))
+    else {
         return Ok(Health::Missing);
     };
     Ok(
@@ -404,6 +480,14 @@ mod tests {
         let restarting = "{\"Service\":\"featherpost\",\"State\":\"restarting\",\"Health\":\"\"}";
         assert_eq!(parse_health(APP, restarting).unwrap(), Health::Restarting);
         assert!(parse_health(APP, "not json").is_err());
+        // What `compose run` started is not the service.
+        let one_off = "{\"Service\":\"caddy\",\"State\":\"running\",\"Health\":\"\",\
+            \"Labels\":\"a=b,com.docker.compose.oneoff=True,com.docker.compose.service=caddy\"}\n";
+        assert_eq!(parse_health("caddy", one_off).unwrap(), Health::Missing);
+        let service = "{\"Service\":\"caddy\",\"State\":\"restarting\",\"Health\":\"\",\
+            \"Labels\":\"com.docker.compose.oneoff=False\"}\n";
+        let both = format!("{one_off}{service}");
+        assert_eq!(parse_health("caddy", &both).unwrap(), Health::Restarting);
     }
 
     #[test]
@@ -480,5 +564,76 @@ mod tests {
         assert!(err.to_string().contains("unhealthy"), "{err}");
         assert!(err.to_string().contains("db locked"), "{err}");
         assert_eq!(sleeps(&r), 1);
+    }
+
+    #[test]
+    fn wait_running_sees_a_crash_loop_between_its_starts() {
+        let caddy = |state: &str| {
+            ok(&format!(
+                "{{\"Service\":\"caddy\",\"State\":\"{state}\",\"Health\":\"\"}}\n"
+            ))
+        };
+        let wait = |answers: Vec<Out>| {
+            let r = FakeRunner::new();
+            for out in answers {
+                r.on(PS, out);
+            }
+            r.on(
+                "docker compose --project-directory /srv/fp logs",
+                ok("unrecognized directive\n"),
+            );
+            let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+            let res = Compose::new(&r, "/srv/fp").wait_running("caddy", &mut ui);
+            (res.map_err(|e| e.to_string()), sleeps(&r))
+        };
+        assert_eq!(wait(vec![caddy("running")]), (Ok(()), 5));
+        let (res, slept) = wait(vec![
+            caddy("running"),
+            caddy("running"),
+            caddy("restarting"),
+        ]);
+        let err = res.unwrap_err();
+        assert!(err.starts_with("caddy keeps restarting"), "{err}");
+        // The first line is the reason alone: callers show it without the logs.
+        assert!(
+            err.ends_with("(see the logs)\nLast 30 log lines:\nunrecognized directive"),
+            "{err}"
+        );
+        assert_eq!(slept, 3);
+        let err = wait(vec![caddy("exited")]).0.unwrap_err();
+        assert!(err.starts_with("caddy stopped"), "{err}");
+        let err = wait(vec![ok("")]).0.unwrap_err();
+        assert!(err.contains("no container"), "{err}");
+        assert!(wait(vec![fail("no daemon")]).0.is_err());
+    }
+
+    #[test]
+    fn a_failure_is_explained_in_vietnamese_with_dockers_own_words() {
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        let r = FakeRunner::new();
+        r.on(
+            "docker compose",
+            fail("Bind for 0.0.0.0:80 failed: port is already allocated"),
+        );
+        let err = Compose::new(&r, "/srv/fp").up().unwrap_err().to_string();
+        let (first, hint) = err.split_once('\n').unwrap();
+        assert!(first.ends_with("Bind for 0.0.0.0:80 failed: port is already allocated"));
+        assert!(hint.starts_with("Cổng đó đang được chương trình khác dùng"));
+
+        let r = FakeRunner::new();
+        r.on(PS, ps("running", "unhealthy"));
+        r.on(
+            "docker compose --project-directory /srv/fp logs",
+            ok("db locked\n"),
+        );
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+        let err = Compose::new(&r, "/srv/fp")
+            .wait_healthy(APP, &mut ui)
+            .unwrap_err();
+        // Callers show the first line as the reason.
+        assert_eq!(
+            err.to_string(),
+            "featherpost đang gặp lỗi\n30 dòng log cuối:\ndb locked"
+        );
     }
 }

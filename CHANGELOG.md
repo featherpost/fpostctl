@@ -8,6 +8,89 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+## [0.1.0-rc.17] - 2027-01-01
+
+### Added
+
+- `logs --all` shows everything that is kept, not only the last 200 lines.
+
+### Security
+
+- A new data folder is only for the blog's own user (mode `700`). For an existing one:
+  `sudo chmod 700 /srv/featherpost/data`.
+- Diffs also hide secrets that are commented out, `HEARTBEAT_URL`, and a password in an address
+  that holds a `/`, `?` or `#`.
+- Text from elsewhere that `fpostctl` prints itself, such as release notes, can no longer
+  control the terminal.
+- Putting back a snapshot's files does not follow a link left in the deployment folder.
+
+### Fixed
+
+- `init` names the deployment folder in the language that was chosen.
+- Quick refuses a folder the data cannot be in, such as one with a space, before its questions.
+
+## [0.1.0-rc.16] - 2027-01-01
+
+### Added
+
+- `install.sh` installs `fpostctl` on a Linux server with one command and starts `init`:
+  `curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh | sudo sh`. It
+  checks the download against `SHA256SUMS`, keeps an installed version that is equal or
+  newer, and speaks Vietnamese and English. `FPOSTCTL_VERSION` picks a version. Every
+  release has the script too.
+- `init` offers a Quick set-up, which asks only for the domain and an email address: one
+  address, the bundled Caddy, data in the deployment folder. Custom asks everything else.
+- `init` offers to install Docker on Linux, and to start it when it does not run. `--yes`
+  does not agree to installing it.
+- With the bundled Caddy, `init` shows the DNS records to create and waits until the names
+  point to the machine. To find its public address it asks `api.ipify.org` when no network
+  card has one.
+- `init` ends with the full link that creates the first administrator, also shown before the
+  last wait, and claims success only when every address of the blog answers.
+- `init` looks for a blog that is already on the machine, in the usual folders and in Docker,
+  and stops instead of installing over it.
+- Messages and help in Vietnamese. `init` asks for the language; `fpostctl config language
+  [en|vi]` shows or changes it, and `FPOSTCTL_LANG` wins over it. `--json` stays as it is.
+- `fpostctl change-host` gives a running blog other host names, or moves it between one
+  address (`single`) and three (`split`). It asks, or takes `--mode`, `--public-host`,
+  `--admin-host` and `--pages-host`; shows what changes and what is left to do; waits until
+  the new names point to the server; and puts everything back when the blog does not answer.
+  Before it changes anything, it asks a new Caddy container whether it can read the
+  configuration, and stops when it cannot, such as after a typo in `caddy.d`, or when Docker
+  cannot run the check. `config portfolio` does the same, with the new domain.
+  The bundled Caddy redirects the old addresses (302) until `--forget-redirects`. While a
+  change is unfinished, `update`, `rollback`, `restore`, `config portfolio` and
+  `config publish` refuse until `change-host` has put the old addresses back, and `status`
+  (with `address_change_unfinished` in `--json`), `start`, `restart` and the menu say so.
+
+  Do not go back to an older fpostctl after `change-host`: it loses `lang` and
+  `old_addresses` in `fpostctl.toml` and writes a Caddyfile without redirects.
+
+### Changed
+
+- `rollback` and `restore <snapshot>` keep today's addresses of the blog instead of those in
+  the snapshot, and the question says so when they differ.
+- Yes/no questions are answered with the arrow keys and Enter.
+- The commands that fpostctl shows start with `sudo` when it runs through `sudo`, and name the
+  folder with `--dir` when they need it. A file that this user may not read is named, with
+  the advice to use `sudo`. When the name `fpostctl` does not lead to the running program,
+  such as with `sudo` on RHEL and its relatives, they show its full path.
+- In Vietnamese, `status` tells since when the blog runs in Vietnamese too.
+
+### Fixed
+
+- A server that cannot open its own public address no longer counts as a blog that is down.
+  With the bundled Caddy, `fpostctl` then asks Caddy on the machine itself, and warns that it
+  did: `update`, `rollback`, `change-host` and `init` go on, and `status --json` has
+  `here_only` for each host.
+- `config check` tells where to get a missing `docker-compose.yml` or Caddyfile back, instead
+  of naming `init`, which refuses once a blog is set up.
+
+- `config portfolio` edits the Caddyfile that `CADDYFILE` in `.env` names, and puts the files
+  back when Caddy does not keep running.
+- `config check` also checks Caddy's configuration when Caddy does not run, which is what a
+  typo causes; so `update` stops before it changes anything and names the line.
+
 ## [0.1.0-rc.15] - 2026-12-30
 
 ### Added
@@ -293,7 +376,9 @@ First release candidate.
 - `--host` quotes arguments for a POSIX login shell on the server (sh, bash or
   zsh).
 
-[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.15...main
+[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.17...main
+[0.1.0-rc.17]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.16...v0.1.0-rc.17
+[0.1.0-rc.16]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.15...v0.1.0-rc.16
 [0.1.0-rc.15]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.14...v0.1.0-rc.15
 [0.1.0-rc.14]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.13...v0.1.0-rc.14
 [0.1.0-rc.13]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.12...v0.1.0-rc.13

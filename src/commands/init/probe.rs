@@ -1,40 +1,27 @@
-//! Step 2 of `init`: Docker, and for the bundled Caddy the ports and DNS.
-
-use std::net::IpAddr;
+//! Step 2 of `init`: for the bundled Caddy, the ports and DNS.
 
 use super::ask::answer_hosts;
-use crate::commands::Ctx;
+use crate::commands::{Ask, Ctx};
+use crate::dns::{self, DnsOutcome, NoPrompt};
 use crate::docker::{Compose, Health};
 use crate::error::{CtlError, Result};
 use crate::runner::cmd;
+use crate::shown;
 use crate::state::InitAnswers;
 use crate::types::Proxy;
 
-/// Step 2: Docker, then for the bundled Caddy the ports and DNS.
-pub(super) fn checks(ctx: &mut Ctx, answers: &InitAnswers) -> Result<()> {
-    let step = ctx.ui.step_start("Checking Docker");
-    if let Err(err) = Compose::new(ctx.r, &ctx.dir).check_available() {
-        ctx.ui.step_fail(step, "");
-        return Err(err);
-    }
-    let info = ctx
-        .r
-        .run(&cmd("docker", &["info", "--format", "{{.ServerVersion}}"]));
-    if !matches!(info, Ok(ref o) if o.code == 0) {
-        ctx.ui.step_fail(step, "");
-        return Err(CtlError::Failed(
-            "Docker is installed but this user cannot use it: add yourself to the docker group \
-             (sudo usermod -aG docker $USER), then log in again"
-                .into(),
-        ));
-    }
-    ctx.ui.step_ok(step, "");
+/// Step 2: for the bundled Caddy, the ports, then waiting for DNS.
+pub(super) fn checks(
+    ctx: &mut Ctx,
+    ask: &mut dyn Ask,
+    answers: &InitAnswers,
+) -> Result<DnsOutcome> {
     if answers.proxy == Proxy::None {
-        return Ok(());
+        return Ok(DnsOutcome::Ready);
     }
     check_ports(ctx)?;
-    check_dns(ctx, &answer_hosts(answers));
-    Ok(())
+    let hosts = answer_hosts(answers);
+    dns::wait(ctx.r, ctx.ui, Some(ask), &hosts, NoPrompt::Fail)
 }
 
 /// The ports 80 and 443 in `ss -ltnH` output, in the order seen.
@@ -86,15 +73,19 @@ fn check_ports(ctx: &mut Ctx) -> Result<()> {
                 busy_ports_lsof(&out.stdout)
             }
             _ => {
-                ctx.ui.warn(
-                    "cannot tell whether ports 80 and 443 are free (`ss -ltnH` and `lsof` failed)",
-                );
+                ctx.ui.warn(&t!(
+                    en: "cannot tell whether ports 80 and 443 are free (`ss -ltnH` and `lsof` failed)",
+                    vi: "không biết cổng 80 và 443 còn trống không (`ss -ltnH` và `lsof` đều lỗi)"
+                ));
                 return Ok(());
             }
         },
     };
     if busy.is_empty() {
-        ctx.ui.info("Ports 80 and 443 are free");
+        ctx.ui.info(&t!(
+            en: "Ports 80 and 443 are free",
+            vi: "Cổng 80 và 443 còn trống"
+        ));
         return Ok(());
     }
     // A run that stopped after starting the containers holds the ports with its own Caddy.
@@ -103,94 +94,34 @@ fn check_ports(ctx: &mut Ctx) -> Result<()> {
         Ok(Health::Healthy | Health::Starting | Health::Unhealthy | Health::Restarting)
     );
     if ours {
-        ctx.ui
-            .info("Ports 80 and 443 are used by this deployment's Caddy");
+        ctx.ui.info(&t!(
+            en: "Ports 80 and 443 are used by this deployment's Caddy",
+            vi: "Cổng 80 và 443 đang do Caddy của chính blog này dùng"
+        ));
         return Ok(());
     }
-    let list: Vec<String> = busy.iter().map(u16::to_string).collect();
-    Err(CtlError::Failed(format!(
-        "port {} already in use: the bundled Caddy needs 80 and 443. Stop the program that \
-         uses {}, or choose the proxy `None` and keep your own reverse proxy",
-        list.join(" and "),
-        if busy.len() == 1 { "it" } else { "them" }
-    )))
-}
-
-/// The addresses in `ifconfig` output (a Mac has no `ip`).
-fn ifconfig_addresses(text: &str) -> Vec<IpAddr> {
-    text.lines()
-        .filter_map(|l| {
-            let mut w = l.split_whitespace();
-            match w.next()? {
-                "inet" | "inet6" => w.next()?.split('%').next()?.parse().ok(),
-                _ => None,
-            }
-        })
-        .collect()
-}
-
-/// The machine's addresses from `ip -j addr`, else `ifconfig`; `None` when it cannot tell.
-fn machine_addresses(ctx: &Ctx) -> Option<Vec<IpAddr>> {
-    let out = ctx.r.run(&cmd("ip", &["-j", "addr"])).ok();
-    let Some(out) = out.filter(|o| o.code == 0) else {
-        let out = ctx.r.run(&cmd("ifconfig", &[])).ok()?;
-        return (out.code == 0).then(|| ifconfig_addresses(&out.stdout));
-    };
-    let ifaces: Vec<serde_json::Value> = serde_json::from_str(&out.stdout).ok()?;
-    let ips = ifaces
-        .iter()
-        .flat_map(|i| i["addr_info"].as_array().cloned().unwrap_or_default())
-        .filter_map(|a| a["local"].as_str()?.parse().ok())
-        .collect();
-    Some(ips)
-}
-
-fn join_ips(ips: &[IpAddr]) -> String {
-    ips.iter()
-        .map(IpAddr::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Warnings only: behind NAT the machine does not know its public address.
-fn check_dns(ctx: &mut Ctx, hosts: &[String]) {
-    let Some(here) = machine_addresses(ctx) else {
-        ctx.ui
-            .warn("cannot read this machine's addresses (`ip -j addr` and `ifconfig` failed): DNS not checked");
-        return;
-    };
-    for host in hosts {
-        let ips = ctx.r.resolve(host);
-        if ips.is_empty() {
-            ctx.ui.warn(&format!(
-                "{host} does not resolve yet: Caddy cannot get its certificate until it does"
-            ));
-        } else if ips.iter().any(|ip| here.contains(ip)) {
-            ctx.ui.info(&format!("{host} points to this machine"));
-        } else {
-            ctx.ui.warn(&format!(
-                "{host} points to {}, not to this machine ({}); fine if it is behind NAT",
-                join_ips(&ips),
-                join_ips(&here)
-            ));
-        }
-    }
+    let first = busy[0];
+    Err(CtlError::Failed(match busy.get(1) {
+        None => t!(
+            en: "port {first} already in use: the bundled Caddy needs 80 and 443. Stop the program that uses it, then run `{init}` again. If it is your own reverse proxy and you want to keep it, run `{init}` again and choose `Start over`, then `Custom`, then `None` for the reverse proxy",
+            vi: "cổng {first} đang có chương trình khác dùng: Caddy kèm sẵn cần cổng 80 và 443. Hãy tắt chương trình đó rồi chạy lại `{init}`. Nếu đó là reverse proxy của bạn và bạn muốn giữ nó, hãy chạy lại `{init}` rồi chọn `Làm lại từ đầu`, `Tùy chỉnh`, và `Không dùng Caddy` ở câu hỏi về reverse proxy",
+            init = shown::command("init")
+        ),
+        Some(second) => t!(
+            en: "port {first} and {second} already in use: the bundled Caddy needs 80 and 443. Stop the program that uses them, then run `{init}` again. If it is your own reverse proxy and you want to keep it, run `{init}` again and choose `Start over`, then `Custom`, then `None` for the reverse proxy",
+            vi: "cổng {first} và {second} đang có chương trình khác dùng: Caddy kèm sẵn cần cổng 80 và 443. Hãy tắt chương trình đó rồi chạy lại `{init}`. Nếu đó là reverse proxy của bạn và bạn muốn giữ nó, hãy chạy lại `{init}` rồi chọn `Làm lại từ đầu`, `Tùy chỉnh`, và `Không dùng Caddy` ở câu hỏi về reverse proxy",
+            init = shown::command("init")
+        ),
+    }))
 }
 
 #[cfg(test)]
 mod mac_tests {
     #[test]
-    fn lsof_and_ifconfig_are_read() {
+    fn lsof_is_read() {
         let lsof = "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n\
                     limactl  1234 me   12u  IPv4 0x1      0t0  TCP *:443 (LISTEN)\n\
                     limactl  1234 me   13u  IPv6 0x2      0t0  TCP [::1]:8080 (LISTEN)\n";
         assert_eq!(super::busy_ports_lsof(lsof), [443]);
-        let ifc = "en0: flags=8863<UP>\n\tinet 192.168.1.20 netmask 0xffffff00\n\
-                   \tinet6 fe80::1%en0 prefixlen 64\nlo0: flags=8049\n\tinet 127.0.0.1 netmask 0xff000000\n";
-        let got: Vec<String> = super::ifconfig_addresses(ifc)
-            .iter()
-            .map(|i| i.to_string())
-            .collect();
-        assert_eq!(got, ["192.168.1.20", "fe80::1", "127.0.0.1"]);
     }
 }

@@ -16,12 +16,12 @@ pub struct Release {
     pub published: String,
 }
 
-const REPO: &str = "featherpost/featherpost";
+pub(crate) const REPO: &str = "featherpost/featherpost";
 
 pub(crate) fn get(r: &dyn Runner, url: &str) -> Result<String> {
-    let resp = r
-        .http_get(url, None)
-        .map_err(|e| CtlError::Failed(format!("GitHub unreachable: {e}")))?;
+    let resp = r.http_get(url, None).map_err(|e| {
+        CtlError::Failed(t!(en: "GitHub unreachable: {e}", vi: "không kết nối được GitHub: {e}"))
+    })?;
     if resp.status != 200 {
         return Err(CtlError::Failed(http_error(resp.status, url)));
     }
@@ -31,12 +31,28 @@ pub(crate) fn get(r: &dyn Runner, url: &str) -> Result<String> {
 /// The message for a GitHub answer other than 200: the status, the address asked, and the
 /// likely reason for the two answers people meet.
 fn http_error(status: u16, url: &str) -> String {
-    let why = match status {
-        404 => ": not found (the repository may be private, or the version not published)",
-        403 | 429 => ": refused (GitHub's rate limit for this address, try again later)",
-        _ => "",
-    };
-    format!("GitHub: HTTP {status} for {url}{why}")
+    match status {
+        404 => t!(
+            en: "GitHub: HTTP {status} for {url}: not found (the repository may be private, or the version not published)",
+            vi: "GitHub trả lời HTTP {status} cho {url}: không tìm thấy (có thể kho mã không công khai, hoặc phiên bản này chưa phát hành)"
+        ),
+        403 | 429 => t!(
+            en: "GitHub: HTTP {status} for {url}: refused (GitHub's rate limit for this address, try again later)",
+            vi: "GitHub trả lời HTTP {status} cho {url}: bị từ chối (GitHub giới hạn số lần truy cập từ địa chỉ này, hãy thử lại sau)"
+        ),
+        _ => t!(
+            en: "GitHub: HTTP {status} for {url}",
+            vi: "GitHub trả lời HTTP {status} cho {url}"
+        ),
+    }
+}
+
+/// An answer of GitHub that is not the JSON it should be.
+fn unexpected(e: serde_json::Error) -> CtlError {
+    CtlError::Failed(t!(
+        en: "GitHub: unexpected answer: {e}",
+        vi: "GitHub trả lời không như mong đợi: {e}"
+    ))
 }
 
 /// Published server releases, newest first. Other tags (`fp-theme-kit-v...`, `fpostctl-v...`)
@@ -51,8 +67,7 @@ pub fn list_of(r: &dyn Runner, repo: &str) -> Result<Vec<Release>> {
         r,
         &format!("https://api.github.com/repos/{repo}/releases?per_page=50"),
     )?;
-    let items: Vec<serde_json::Value> = serde_json::from_str(&body)
-        .map_err(|e| CtlError::Failed(format!("GitHub: unexpected answer: {e}")))?;
+    let items: Vec<serde_json::Value> = serde_json::from_str(&body).map_err(unexpected)?;
     let text = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
     let mut out: Vec<Release> = items
         .iter()
@@ -88,18 +103,32 @@ pub fn pick<'a>(
     to: Option<&str>,
 ) -> Result<&'a Release> {
     if let Some(to) = to {
-        let wanted = Version::parse(to.strip_prefix('v').unwrap_or(to))
-            .map_err(|_| CtlError::Usage(format!("`{to}` is not a version like 0.4.1")))?;
+        let wanted = Version::parse(to.strip_prefix('v').unwrap_or(to)).map_err(|_| {
+            CtlError::Usage(t!(
+                en: "`{to}` is not a version like 0.4.1",
+                vi: "`{to}` không phải số phiên bản như 0.4.1"
+            ))
+        })?;
         return releases
             .iter()
             .find(|r| r.version == wanted)
-            .ok_or_else(|| CtlError::Usage(format!("no release {wanted} on GitHub")));
+            .ok_or_else(|| {
+                CtlError::Usage(t!(
+                    en: "no release {wanted} on GitHub",
+                    vi: "không có bản phát hành {wanted} trên GitHub"
+                ))
+            });
     }
     releases
         .iter()
         .filter(|r| in_channel(r, channel))
         .max_by(|a, b| a.version.cmp(&b.version))
-        .ok_or_else(|| CtlError::Failed("no release found on GitHub".into()))
+        .ok_or_else(|| {
+            CtlError::Failed(t!(
+                en: "no release found on GitHub",
+                vi: "không tìm thấy bản phát hành nào trên GitHub"
+            ))
+        })
 }
 
 /// Releases of the channel newer than `current`, newest first.
@@ -130,8 +159,7 @@ pub fn migrations_at(r: &dyn Runner, tag: &str) -> Result<Vec<String>> {
         r,
         &format!("https://api.github.com/repos/{REPO}/contents/migrations?ref={tag}"),
     )?;
-    let items: Vec<serde_json::Value> = serde_json::from_str(&body)
-        .map_err(|e| CtlError::Failed(format!("GitHub: unexpected answer: {e}")))?;
+    let items: Vec<serde_json::Value> = serde_json::from_str(&body).map_err(unexpected)?;
     let mut names: Vec<String> = items
         .iter()
         .filter(|it| it["type"].as_str() == Some("file"))
@@ -289,6 +317,27 @@ mod tests {
             Err(CtlError::Failed(m)) => assert_eq!(m, "GitHub unreachable: connection refused"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn errors_follow_the_language() {
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        let r = FakeRunner::new();
+        r.on_http(URL, Err("connection refused".into()));
+        assert_eq!(
+            list(&r).unwrap_err().to_string(),
+            "không kết nối được GitHub: connection refused"
+        );
+        assert_eq!(
+            http_error(500, "https://x"),
+            "GitHub trả lời HTTP 500 cho https://x"
+        );
+        assert_eq!(
+            pick(&[], Channel::Stable, Some("9.9.9"))
+                .unwrap_err()
+                .to_string(),
+            "không có bản phát hành 9.9.9 trên GitHub"
+        );
     }
 
     #[test]

@@ -3,12 +3,13 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::address;
 use crate::docker::{APP, Compose};
-use crate::envfile;
+use crate::envfile::{EnvFile, PORTFOLIO_HOST};
 use crate::error::{CtlError, Result};
 use crate::runner::{Cmd, Runner};
 use crate::state::CtlFile;
-use crate::types::Proxy;
+use crate::types::{DeployMode, Proxy};
 use crate::ui::Ui;
 
 /// The throw-away container that reads and writes the data folder (owned by uid 65532).
@@ -27,11 +28,14 @@ const ARCHIVES: [&str; 2] = ["files.tar.gz", "db.tar.gz"];
 /// Moves every entry of `$1` (dot files too) into `$2`, then fails unless `$1` is empty.
 const MOVE_SCRIPT: &str = "set -e; for f in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; do \
      if [ -e \"$f\" ] || [ -L \"$f\" ]; then mv \"$f\" \"$2\"/; fi; done; \
-     [ -z \"$(ls -A \"$1\")\" ] || { echo \"the data folder is not empty after the move\" >&2; exit 1; }";
+     [ -z \"$(ls -A \"$1\")\" ] || exit 81";
+/// How [`MOVE_SCRIPT`] exits when `$1` is not empty.
+const MOVE_NOT_EMPTY: i32 = 81;
 /// Unpacks both archives into `/data`, refusing to if anything is still there.
-const UNPACK_SCRIPT: &str = "set -e; [ -z \"$(ls -A /data)\" ] || \
-     { echo \"the data folder is not empty; not unpacking over it\" >&2; exit 1; }; \
+const UNPACK_SCRIPT: &str = "set -e; [ -z \"$(ls -A /data)\" ] || exit 82; \
      tar -xzpf /in/files.tar.gz -C /data; tar -xzpf /in/db.tar.gz -C /data";
+/// How [`UNPACK_SCRIPT`] exits when `/data` is not empty.
+const UNPACK_NOT_EMPTY: i32 = 82;
 /// The reason of the folders a restore (`restore`, `rollback`, an update that rolls back)
 /// moves the current data into.
 const ASIDE_REASON: &str = "before-restore";
@@ -69,15 +73,18 @@ fn reason_of(name: &str) -> Option<&str> {
 fn mount(host: &Path, at: &str, read_only: bool) -> Result<String> {
     let h = host.display().to_string();
     if h.contains(':') {
-        return Err(CtlError::Usage(format!(
-            "{h} cannot be mounted into a container: the path contains ':'"
+        return Err(CtlError::Usage(t!(
+            en: "{h} cannot be mounted into a container: the path contains ':'",
+            vi: "không gắn được {h} vào container: đường dẫn có dấu ':'"
         )));
     }
     Ok(format!("{h}:{at}{}", if read_only { ":ro" } else { "" }))
 }
 
-/// `docker run --rm -v … <helper> <command…>`; a non-zero exit fails with what it printed.
-fn helper(r: &dyn Runner, mounts: &[String], command: &[&str], what: &str) -> Result<String> {
+/// `docker run --rm -v … <helper> <command…>`; a non-zero exit fails with `failed` (such as
+/// `moving failed`, in the current language) and what it printed, or what the exit codes of the
+/// scripts above mean.
+fn helper(r: &dyn Runner, mounts: &[String], command: &[&str], failed: &str) -> Result<String> {
     let mut args = vec!["run".to_string(), "--rm".to_string()];
     for m in mounts {
         args.push("-v".into());
@@ -89,14 +96,23 @@ fn helper(r: &dyn Runner, mounts: &[String], command: &[&str], what: &str) -> Re
         program: "docker".into(),
         args,
     })?;
-    if out.code != 0 {
-        return Err(CtlError::Failed(format!(
-            "{what} failed (exit {}): {}",
-            out.code,
-            out.stderr.trim()
-        )));
-    }
-    Ok(out.stdout)
+    let reason = match out.code {
+        0 => return Ok(out.stdout),
+        MOVE_NOT_EMPTY => t!(
+            en: "the data folder is not empty after the move",
+            vi: "thư mục dữ liệu vẫn còn tệp sau khi chuyển"
+        ),
+        UNPACK_NOT_EMPTY => t!(
+            en: "the data folder is not empty; not unpacking over it",
+            vi: "thư mục dữ liệu không trống, nên không giải nén đè lên"
+        ),
+        _ => out.stderr.trim().to_string(),
+    };
+    Err(CtlError::Failed(t!(
+        en: "{failed} (exit {}): {reason}",
+        vi: "{failed} (mã thoát {}): {reason}",
+        out.code
+    )))
 }
 
 /// The archive the helper container wrote must be in the folder on this machine. When Docker
@@ -105,11 +121,16 @@ fn archive_here(dir: &Path, path: &Path, archive: &str) -> Result<()> {
     if path.join(archive).is_file() {
         return Ok(());
     }
-    Err(CtlError::Failed(format!(
-        "the helper container wrote {archive}, but it is not in {} on this machine: Docker does \
-         not share {} with this machine. Docker in a VM (Colima or Docker Desktop on a Mac) sees \
-         only the folders it shares, Colima only your home folder by default: put the deployment \
-         there (`--dir ~/featherpost`) or share the folder in Docker's settings",
+    Err(CtlError::Failed(t!(
+        en: "the helper container wrote {archive}, but it is not in {} on this machine: Docker does \
+             not share {} with this machine. Docker in a VM (Colima or Docker Desktop on a Mac) sees \
+             only the folders it shares, Colima only your home folder by default: put the deployment \
+             there (`--dir ~/featherpost`) or share the folder in Docker's settings",
+        vi: "container phụ đã ghi {archive}, nhưng tệp này không có trong {} trên máy này: Docker \
+             không dùng chung thư mục {} với máy này. Docker chạy trong máy ảo (Colima hoặc Docker \
+             Desktop trên Mac) chỉ thấy các thư mục được chia sẻ, riêng Colima mặc định chỉ thấy thư \
+             mục cá nhân của bạn: hãy đặt thư mục cài đặt ở đó (`--dir ~/featherpost`) hoặc chia sẻ \
+             thư mục này trong phần cài đặt của Docker",
         path.display(),
         dir.display()
     )))
@@ -146,7 +167,7 @@ fn remove_snapshot(r: &dyn Runner, dir: &Path, name: &str) -> Result<()> {
         r,
         &[mount(&root, "/s", false)?],
         &["rm", "-rf", &target],
-        "removing",
+        &t!(en: "removing failed", vi: "lệnh xóa bị lỗi"),
     )
     .map(drop);
     // When Docker does not share the folder, the helper removed its copy in the VM: the
@@ -169,7 +190,7 @@ fn size_of(path: &Path) -> u64 {
 }
 
 /// Create the folder `path` (and its missing parents) readable by its owner only.
-fn private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
+pub(crate) fn private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new()
         .recursive(recursive)
@@ -206,6 +227,13 @@ fn inside(raw: &str) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
+/// The Caddyfile the Compose file mounts with this `.env`.
+pub(crate) fn caddyfile_in(env: &EnvFile) -> String {
+    env.get("CADDYFILE")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "./Caddyfile.split".into())
+}
+
 /// What phase 3 copies: `.env`, `docker-compose.yml`, and with Caddy as the proxy the
 /// Caddyfile in use and `caddy.d/`.
 fn config_files(dir: &Path, ui: &mut Ui) -> Vec<PathBuf> {
@@ -213,13 +241,12 @@ fn config_files(dir: &Path, ui: &mut Ui) -> Vec<PathBuf> {
     let proxy = CtlFile::load(dir).ok().flatten().map(|f| f.proxy);
     if proxy == Some(Proxy::Caddy) {
         let env = fs::read_to_string(dir.join(".env")).unwrap_or_default();
-        let raw = envfile::EnvFile::parse(&env)
-            .get("CADDYFILE")
-            .unwrap_or_else(|| "./Caddyfile.split".into());
+        let raw = caddyfile_in(&EnvFile::parse(&env));
         match inside(&raw) {
             Some(p) => files.push(p),
-            None => ui.warn(&format!(
-                "CADDYFILE={raw} is outside the deployment folder; it is not in the snapshot"
+            None => ui.warn(&t!(
+                en: "CADDYFILE={raw} is outside the deployment folder; it is not in the snapshot",
+                vi: "CADDYFILE={raw} nằm ngoài thư mục cài đặt; tệp này không có trong bản sao lưu"
             )),
         }
         files.push(PathBuf::from("caddy.d"));
@@ -239,8 +266,9 @@ pub fn create(
 ) -> Result<Snapshot> {
     let plain = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.');
     if reason.is_empty() || reason.starts_with('.') || !reason.chars().all(plain) {
-        return Err(CtlError::Usage(format!(
-            "snapshot reason `{reason}`: use letters, digits, '-', '_' and '.'"
+        return Err(CtlError::Usage(t!(
+            en: "snapshot reason `{reason}`: use letters, digits, '-', '_' and '.'",
+            vi: "lý do `{reason}` của bản sao lưu: chỉ dùng chữ cái không dấu, chữ số, '-', '_' và '.'"
         )));
     }
     let dir = std::path::absolute(dir)?;
@@ -251,7 +279,10 @@ pub fn create(
     let path = root.join(&name);
     match private_dir(&path, false) {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(CtlError::Failed(format!("snapshot {name} already exists")));
+            return Err(CtlError::Failed(t!(
+                en: "snapshot {name} already exists",
+                vi: "đã tồn tại bản sao lưu tên {name}"
+            )));
         }
         other => other?,
     }
@@ -259,8 +290,9 @@ pub fn create(
         // The folder is new and ours. Its archives never got their final names, so it cannot
         // be mistaken for a snapshot even if this removal fails.
         if let Err(rm) = remove_snapshot(c.r, &dir, &name) {
-            ui.warn(&format!(
-                "could not remove the incomplete snapshot {}: {rm}",
+            ui.warn(&t!(
+                en: "could not remove the incomplete snapshot {}: {rm}",
+                vi: "không xóa được bản sao lưu dở dang {}: {rm}",
                 path.display()
             ));
         }
@@ -277,9 +309,13 @@ pub fn create(
 fn phases(c: &Compose, dir: &Path, data: &Path, path: &Path, ui: &mut Ui) -> Result<()> {
     let mounts = [mount(data, "/data", true)?, mount(path, "/out", false)?];
 
-    let step = ui.step_start("Copying media, pages and themes");
+    let step = ui.step_start(&t!(
+        en: "Copying media, pages and themes",
+        vi: "Đang chép media, trang và giao diện"
+    ));
     let script = tar_script(ARCHIVES[0], FILES);
-    if let Err(err) = helper(c.r, &mounts, &["sh", "-c", &script], "copying the files") {
+    let failed = t!(en: "copying the files failed", vi: "không chép được các tệp");
+    if let Err(err) = helper(c.r, &mounts, &["sh", "-c", &script], &failed) {
         ui.step_fail(step, "");
         return Err(err);
     }
@@ -289,24 +325,30 @@ fn phases(c: &Compose, dir: &Path, data: &Path, path: &Path, ui: &mut Ui) -> Res
     }
     ui.step_ok(step, "");
 
-    let step = ui.step_start("Copying the database (app stopped)");
+    let step = ui.step_start(&t!(
+        en: "Copying the database (app stopped)",
+        vi: "Đang chép cơ sở dữ liệu (app tạm dừng)"
+    ));
     if let Err(err) = c.stop(APP) {
         let _ = c.start(APP);
         ui.step_fail(step, "");
         return Err(err);
     }
     let script = tar_script(ARCHIVES[1], DB);
-    let archived = helper(c.r, &mounts, &["sh", "-c", &script], "copying the database");
+    let failed = t!(en: "copying the database failed", vi: "không chép được cơ sở dữ liệu");
+    let archived = helper(c.r, &mounts, &["sh", "-c", &script], &failed);
     // The app starts again whatever happened to the archive.
     let started = c.start(APP);
     let failure = match (archived, started) {
         (Ok(_), Ok(())) => None,
         (Err(a), Ok(())) => Some(a),
-        (Ok(_), Err(s)) => Some(CtlError::Failed(format!(
-            "the database was copied but the app did not start again: {s}"
+        (Ok(_), Err(s)) => Some(CtlError::Failed(t!(
+            en: "the database was copied but the app did not start again: {s}",
+            vi: "đã chép xong cơ sở dữ liệu nhưng app không bật lại được: {s}"
         ))),
-        (Err(a), Err(s)) => Some(CtlError::Failed(format!(
-            "{a}; the app did not start again either: {s}"
+        (Err(a), Err(s)) => Some(CtlError::Failed(t!(
+            en: "{a}; the app did not start again either: {s}",
+            vi: "{a}; app cũng không bật lại được: {s}"
         ))),
     };
     if let Some(err) = failure.or_else(|| archive_here(dir, path, ARCHIVES[1]).err()) {
@@ -315,7 +357,10 @@ fn phases(c: &Compose, dir: &Path, data: &Path, path: &Path, ui: &mut Ui) -> Res
     }
     ui.step_ok(step, "");
 
-    let step = ui.step_start("Copying the configuration");
+    let step = ui.step_start(&t!(
+        en: "Copying the configuration",
+        vi: "Đang chép cấu hình"
+    ));
     let cfg = path.join("config");
     let copied = config_files(dir, ui)
         .iter()
@@ -386,9 +431,20 @@ pub fn remove_aside(r: &dyn Runner, dir: &Path, folder: &Path) -> Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| list_aside(dir).is_ok_and(|l| l.iter().any(|p| p.ends_with(n))))
-        .ok_or_else(|| CtlError::Failed(format!("{} is not data moved aside", folder.display())))?;
-    remove_snapshot(r, dir, &name)
-        .map_err(|e| CtlError::Failed(format!("cannot remove {}: {e}", folder.display())))
+        .ok_or_else(|| {
+            CtlError::Failed(t!(
+                en: "{} is not data moved aside",
+                vi: "{} không phải dữ liệu được cất riêng khi khôi phục",
+                folder.display()
+            ))
+        })?;
+    remove_snapshot(r, dir, &name).map_err(|e| {
+        CtlError::Failed(t!(
+            en: "cannot remove {}: {e}",
+            vi: "không xóa được {}: {e}",
+            folder.display()
+        ))
+    })
 }
 
 /// Remove all but the `keep` newest snapshots, through the helper container. The names in
@@ -406,7 +462,11 @@ pub fn prune(r: &dyn Runner, dir: &Path, keep: u32, protect: &[&str]) -> Result<
             continue;
         }
         remove_snapshot(r, dir, &s.name).map_err(|e| {
-            CtlError::Failed(format!("cannot remove snapshot {}: {e}", s.path.display()))
+            CtlError::Failed(t!(
+                en: "cannot remove snapshot {}: {e}",
+                vi: "không xóa được bản sao lưu {}: {e}",
+                s.path.display()
+            ))
         })?;
         removed.push(s.name);
     }
@@ -426,8 +486,9 @@ pub fn restore(
 ) -> Result<()> {
     for a in ARCHIVES {
         if !snap.path.join(a).is_file() {
-            return Err(CtlError::Failed(format!(
-                "snapshot {} is incomplete: {a} is missing",
+            return Err(CtlError::Failed(t!(
+                en: "snapshot {} is incomplete: {a} is missing",
+                vi: "bản sao lưu {} không đầy đủ: thiếu {a}",
                 snap.name
             )));
         }
@@ -437,8 +498,9 @@ pub fn restore(
     let data = fs::canonicalize(data_path)?;
     let snap_path = fs::canonicalize(&snap.path)?;
     if dir.starts_with(&data) {
-        return Err(CtlError::Usage(format!(
-            "the data folder {} holds the deployment folder; restore cannot move it aside",
+        return Err(CtlError::Usage(t!(
+            en: "the data folder {} holds the deployment folder; restore cannot move it aside",
+            vi: "thư mục dữ liệu {} chứa cả thư mục cài đặt, nên không thể cất riêng dữ liệu hiện tại để khôi phục",
             data.display()
         )));
     }
@@ -469,11 +531,16 @@ pub fn restore(
     ];
 
     private_dir(&dir.join("snapshots"), true)?;
-    private_dir(&aside_root, false)
-        .map_err(|e| CtlError::Failed(format!("cannot create {}: {e}", aside_root.display())))?;
+    private_dir(&aside_root, false).map_err(|e| {
+        CtlError::Failed(t!(
+            en: "cannot create {}: {e}",
+            vi: "không tạo được {}: {e}",
+            aside_root.display()
+        ))
+    })?;
     private_dir(&aside, false)?;
 
-    let step = ui.step_start("Stopping the app");
+    let step = ui.step_start(&t!(en: "Stopping the app", vi: "Đang dừng app"));
     if let Err(err) = c.stop(APP) {
         ui.step_fail(step, "");
         let _ = c.start(APP);
@@ -482,55 +549,268 @@ pub fn restore(
     }
     ui.step_ok(step, "");
 
-    const STOPPED: &str = " The app is left stopped.";
-    let recover = |doing: &str, err: CtlError, partial: bool, tail: &str| {
+    // In the current language: `failed` is a clause that the reason follows, `tail` a whole
+    // sentence.
+    let stopped = t!(
+        en: " The app is left stopped.",
+        vi: " App đang dừng và chưa được bật lại."
+    );
+    let recover = |failed: &str, err: CtlError, partial: bool, tail: &str| {
         let partial = if partial {
-            format!(" (part of it may still be in {})", data.display())
+            t!(
+                en: " (part of it may still be in {})",
+                vi: " (một phần có thể vẫn còn trong {})",
+                data.display()
+            )
         } else {
             String::new()
         };
-        CtlError::Failed(format!(
-            "restore failed while {doing}: {err}\nNothing was deleted. The data that was in \
-             place is in {}{partial}; the snapshot is in {}.{tail}",
+        t!(
+            en: "{failed}: {err}\nNothing was deleted. The data that was in \
+                 place is in {}{partial}; the snapshot is in {}.{tail}",
+            vi: "{failed}: {err}\nKhông có gì bị xóa. Dữ liệu trước đó nằm trong {}{partial}; bản \
+                 sao lưu nằm trong {}.{tail}",
             aside.display(),
             snap_path.display(),
-        ))
+        )
     };
 
-    let step = ui.step_start("Moving the current data aside");
+    let step = ui.step_start(&t!(
+        en: "Moving the current data aside",
+        vi: "Đang cất riêng dữ liệu hiện tại"
+    ));
     let args = ["sh", "-c", MOVE_SCRIPT, "sh", &src, &dst];
-    if let Err(err) = helper(c.r, &move_mounts, &args, "moving") {
+    let failed = t!(en: "moving failed", vi: "lệnh chuyển dữ liệu bị lỗi");
+    if let Err(err) = helper(c.r, &move_mounts, &args, &failed) {
         ui.step_fail(step, "");
-        return Err(recover("moving the current data aside", err, true, STOPPED));
+        let failed = t!(
+            en: "restore failed while moving the current data aside",
+            vi: "khôi phục không thành công khi cất riêng dữ liệu hiện tại"
+        );
+        let msg = recover(&failed, err, true, &stopped);
+        return Err(CtlError::AppStopped(msg));
     }
     ui.step_ok(step, &aside.display().to_string());
 
-    let step = ui.step_start(&format!("Unpacking snapshot {}", snap.name));
+    let step = ui.step_start(&t!(
+        en: "Unpacking snapshot {}",
+        vi: "Đang giải nén bản sao lưu {}",
+        snap.name
+    ));
     let args = ["sh", "-c", UNPACK_SCRIPT];
-    if let Err(err) = helper(c.r, &unpack_mounts, &args, "unpacking") {
+    let failed = t!(en: "unpacking failed", vi: "lệnh giải nén bị lỗi");
+    if let Err(err) = helper(c.r, &unpack_mounts, &args, &failed) {
         ui.step_fail(step, "");
-        return Err(recover("unpacking the snapshot", err, false, STOPPED));
+        let failed = t!(
+            en: "restore failed while unpacking the snapshot",
+            vi: "khôi phục không thành công khi giải nén bản sao lưu"
+        );
+        let msg = recover(&failed, err, false, &stopped);
+        return Err(CtlError::AppStopped(msg));
     }
     ui.step_ok(step, "");
 
-    let step = ui.step_start("Starting the app");
+    let step = ui.step_start(&t!(en: "Starting the app", vi: "Đang bật app"));
     if let Err(err) = c.start(APP) {
         ui.step_fail(step, "");
-        let tail = " The app did not start; the blog is probably down.";
-        return Err(recover("starting the app", err, false, tail));
+        let failed = t!(
+            en: "restore failed while starting the app",
+            vi: "khôi phục không thành công khi bật app"
+        );
+        let tail = t!(
+            en: " The app did not start; the blog is probably down.",
+            vi: " App không bật lên được; nhiều khả năng blog đang không vào được."
+        );
+        let msg = recover(&failed, err, false, &tail);
+        return Err(CtlError::AppStopped(msg));
     }
     ui.step_ok(step, "");
-    c.wait_healthy(APP, ui)
-        .map_err(|err| recover("waiting for the app", err, false, ""))
+    c.wait_healthy(APP, ui).map_err(|err| {
+        let failed = t!(
+            en: "restore failed while waiting for the app",
+            vi: "khôi phục không thành công khi chờ app chạy tốt"
+        );
+        CtlError::Failed(recover(&failed, err, false, ""))
+    })
 }
 
 /// The owner's own Caddy snippets: copied into a snapshot, never put back.
 const OWNER_CADDY: &str = "caddy.d";
 
+/// The keys of `.env` that say where the blog answers.
+const ADDRESS_KEYS: [&str; 6] = [
+    "DEPLOY_MODE",
+    "PUBLIC_HOST",
+    "ADMIN_HOST",
+    "PAGES_HOST",
+    PORTFOLIO_HOST,
+    "CADDYFILE",
+];
+
+/// What the operator should know once [`put_back_config_here`] is done.
+#[derive(Default)]
+pub(crate) struct PutBack {
+    /// The snapshot had other addresses, which were not put back.
+    kept_addresses: bool,
+    /// Why the snapshot's Caddyfile did not get today's redirects.
+    warning: Option<String>,
+}
+
+impl PutBack {
+    /// Prints it; not while a step is running.
+    pub(crate) fn tell(&self, ui: &mut Ui) {
+        if self.kept_addresses {
+            ui.info(&t!(
+                en: "The blog keeps its current addresses: the older ones in the snapshot were not brought back.",
+                vi: "Blog giữ các tên miền hiện tại: tên miền cũ trong bản sao lưu không được đưa trở lại."
+            ));
+        }
+        if let Some(warning) = &self.warning {
+            ui.warn(warning);
+        }
+    }
+}
+
+/// Which Caddyfile the blog gets when the saved one cannot take the redirects.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Fallback {
+    /// The one in the deployment folder: it has today's redirects.
+    Current,
+    /// The saved one, unchanged: an update that failed has replaced the one in the folder, and
+    /// the saved one was live just before it.
+    Saved,
+}
+
+/// Put the configuration saved under `src` (a snapshot's `config/`) back into `dir`, but keep
+/// today's addresses: `fpostctl.toml` (`file`) holds the mode and the old names, and no
+/// snapshot brings those back. The bundled Caddy's file gets today's redirects, or what
+/// `fallback` says.
+pub(crate) fn put_back_config_here(
+    src: &Path,
+    dir: &Path,
+    file: &CtlFile,
+    fallback: Fallback,
+) -> Result<PutBack> {
+    let mut done = PutBack::default();
+    // Everything is worked out before the first file is written.
+    let mut instead = Vec::new();
+    let Some(today) = read_if_there(&dir.join(".env"))? else {
+        put_back_config(src, dir, Path::new(""), &instead)?;
+        return Ok(done);
+    };
+    let today = EnvFile::parse(&today);
+    if let Some(env) = env_with_current_addresses(src, &today, file.mode)? {
+        done.kept_addresses = true;
+        instead.push((PathBuf::from(".env"), Some(env)));
+    }
+    if file.proxy == Proxy::Caddy
+        && let Some(rel) = inside(&caddyfile_in(&today))
+        && src.join(&rel).is_file()
+    {
+        let saved = src.join(&rel);
+        let text = fs::read_to_string(&saved)
+            .map_err(CtlError::from)
+            .and_then(|t| {
+                address::with_current_redirects(&t, &today, file.mode, &file.old_addresses)
+            });
+        match text {
+            Ok(text) => instead.push((rel, Some(text))),
+            // Nothing to redirect: the saved file is as good as it was.
+            Err(_) if address::old_in_use(&file.old_addresses, &today).is_empty() => {}
+            // Without any Caddyfile the proxy would not start at all.
+            Err(err) if fallback == Fallback::Current && dir.join(&rel).is_file() => {
+                let (name, saved) = (rel.display(), saved.display());
+                done.warning = Some(t!(
+                    en: "the snapshot's {name} cannot take the redirects from the old addresses, so the current {name} stays: {err}. The snapshot's file is {saved}",
+                    vi: "không thêm được phần chuyển hướng từ tên miền cũ vào {name} trong bản sao lưu, nên giữ {name} hiện tại: {err}. Tệp trong bản sao lưu nằm ở {saved}"
+                ));
+                instead.push((rel, None));
+            }
+            Err(err) => {
+                let name = rel.display();
+                done.warning = Some(t!(
+                    en: "the snapshot's {name} was put back without the redirects from the old addresses: {err}",
+                    vi: "{name} trong bản sao lưu được đưa trở lại nhưng thiếu phần chuyển hướng từ tên miền cũ: {err}"
+                ));
+            }
+        }
+    }
+    put_back_config(src, dir, Path::new(""), &instead)?;
+    Ok(done)
+}
+
+/// Whether [`put_back_config_here`] would keep addresses that differ from the saved ones.
+pub(crate) fn keeps_addresses(src: &Path, dir: &Path, mode: DeployMode) -> Result<bool> {
+    let Some(today) = read_if_there(&dir.join(".env"))? else {
+        return Ok(false);
+    };
+    let env = env_with_current_addresses(src, &EnvFile::parse(&today), mode)?;
+    Ok(env.is_some())
+}
+
+/// The `.env` saved under `src` with the addresses of `today`; `None` when it has them already
+/// or there is none.
+fn env_with_current_addresses(
+    src: &Path,
+    today: &EnvFile,
+    mode: DeployMode,
+) -> Result<Option<String>> {
+    let Some(saved) = read_if_there(&src.join(".env"))? else {
+        return Ok(None);
+    };
+    let mut env = EnvFile::parse(&saved);
+    Ok(keep_addresses(&mut env, today, mode).then(|| env.to_string()))
+}
+
+/// The text of a file, or `None` when there is none.
+fn read_if_there(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(crate::files::cannot_read(path, &e)),
+    }
+}
+
+/// Give `env` the addresses of `today` where it has others; whether it had any. An empty value
+/// is the same as none.
+fn keep_addresses(env: &mut EnvFile, today: &EnvFile, mode: DeployMode) -> bool {
+    let mut changed = false;
+    for key in ADDRESS_KEYS {
+        let value = |e: &EnvFile| e.get(key).filter(|v| !v.is_empty());
+        let (saved, now) = (value(env), value(today));
+        let same = match key {
+            // Two ways to write one path are the same file.
+            "CADDYFILE" => {
+                let (saved, now) = (caddyfile_in(env), caddyfile_in(today));
+                saved == now || inside(&saved).is_some_and(|p| Some(p) == inside(&now))
+            }
+            // An update copies the sample hosts of a release into a `.env` without them. In
+            // single mode they mean nothing, and are not an address to keep.
+            "ADMIN_HOST" | "PAGES_HOST" if mode == DeployMode::Single && saved.is_none() => true,
+            _ => saved == now,
+        };
+        if same {
+            continue;
+        }
+        match now {
+            Some(value) => env.set(key, &value),
+            None => env.remove(key),
+        }
+        changed = true;
+    }
+    changed
+}
+
 /// Copy the files under `config/` back to the deployment folder (write then rename): `.env`,
 /// the Compose file and the Caddyfile. `caddy.d/` belongs to the owner and is left alone, as
-/// are files the snapshot does not hold.
-pub(crate) fn put_back_config(src: &Path, dir: &Path, rel: &Path) -> Result<()> {
+/// are files the snapshot does not hold. A path in `instead` gets that text, or with `None`
+/// stays as it is in the deployment folder.
+fn put_back_config(
+    src: &Path,
+    dir: &Path,
+    rel: &Path,
+    instead: &[(PathBuf, Option<String>)],
+) -> Result<()> {
     let here = src.join(rel);
     if !here.exists() {
         return Ok(());
@@ -542,18 +822,26 @@ pub(crate) fn put_back_config(src: &Path, dir: &Path, rel: &Path) -> Result<()> 
         }
         let rel = rel.join(e.file_name());
         if e.file_type()?.is_dir() {
-            put_back_config(src, dir, &rel)?;
+            put_back_config(src, dir, &rel, instead)?;
             continue;
         }
+        let text = match instead.iter().find(|(path, _)| *path == rel) {
+            Some((_, None)) => continue,
+            Some((_, text)) => text.as_deref(),
+            None => None,
+        };
         let dest = dir.join(&rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut tmp_name = e.file_name();
-        tmp_name.push(".fpostctl-tmp");
-        let tmp = dest.with_file_name(tmp_name);
-        fs::copy(e.path(), &tmp)?;
-        fs::rename(&tmp, &dest)?;
+        // With the mode of the saved file.
+        let mode =
+            std::os::unix::fs::PermissionsExt::mode(&e.path().metadata()?.permissions()) & 0o7777;
+        let bytes = match text {
+            Some(text) => text.as_bytes().to_vec(),
+            None => fs::read(e.path())?,
+        };
+        crate::files::replace(&dest, &bytes, Some(mode))?;
     }
     Ok(())
 }
@@ -568,11 +856,18 @@ pub fn bytes_to_copy(r: &dyn Runner, data_path: &Path) -> Result<u64> {
         present(&members)
     );
     let mounts = [mount(&data, "/data", true)?];
-    let out = helper(r, &mounts, &["sh", "-c", &script], "measuring the data")?;
-    out.trim()
-        .parse::<u64>()
-        .map(|k| k * 1024)
-        .map_err(|_| CtlError::Failed(format!("cannot read the data size from `{}`", out.trim())))
+    let failed = t!(
+        en: "measuring the data failed",
+        vi: "không đo được dung lượng dữ liệu"
+    );
+    let out = helper(r, &mounts, &["sh", "-c", &script], &failed)?;
+    out.trim().parse::<u64>().map(|k| k * 1024).map_err(|_| {
+        CtlError::Failed(t!(
+            en: "cannot read the data size from `{}`",
+            vi: "không đọc được dung lượng dữ liệu từ `{}`",
+            out.trim()
+        ))
+    })
 }
 
 /// Free space where snapshots go, measured in the helper container (`df -k`).
@@ -580,14 +875,24 @@ pub fn free_bytes(r: &dyn Runner, dir: &Path) -> Result<u64> {
     let root = std::path::absolute(dir)?.join("snapshots");
     fs::create_dir_all(&root)?;
     let mounts = [mount(&root, "/s", true)?];
-    let out = helper(r, &mounts, &["df", "-Pk", "/s"], "measuring free space")?;
+    let failed = t!(
+        en: "measuring free space failed",
+        vi: "không đo được chỗ trống trên ổ đĩa"
+    );
+    let out = helper(r, &mounts, &["df", "-Pk", "/s"], &failed)?;
     out.lines()
         .rev()
         .find(|l| !l.trim().is_empty())
         .and_then(|l| l.split_whitespace().nth(3))
         .and_then(|v| v.parse::<u64>().ok())
         .map(|k| k * 1024)
-        .ok_or_else(|| CtlError::Failed(format!("cannot read free space from `{}`", out.trim())))
+        .ok_or_else(|| {
+            CtlError::Failed(t!(
+                en: "cannot read free space from `{}`",
+                vi: "không đọc được chỗ trống trên ổ đĩa từ `{}`",
+                out.trim()
+            ))
+        })
 }
 
 #[cfg(test)]
@@ -1005,6 +1310,11 @@ mod tests {
 
     const ASIDE: &str = "snapshots/20261214-114500-before-restore/data";
 
+    /// A script that exits with `code` and prints nothing.
+    fn exits(code: i32) -> Out {
+        Out { code, ..ok("") }
+    }
+
     /// Nothing was deleted: the moved-aside folder, the snapshot and its archives remain.
     fn nothing_deleted(dir: &Path, snap: &Snapshot) {
         assert!(dir.join(ASIDE).is_dir());
@@ -1078,6 +1388,83 @@ mod tests {
         );
     }
 
+    /// Puts back `saved` over `today` (both `.env`) with `toml` as `fpostctl.toml`; the `.env`
+    /// after it, and whether addresses were kept.
+    fn put_back_env(toml: &str, today: &str, saved: &str) -> (String, bool) {
+        let (_tmp, dir, _data) = deployment();
+        fs::write(dir.join("fpostctl.toml"), toml).unwrap();
+        fs::write(dir.join(".env"), today).unwrap();
+        let cfg = dir.join("saved");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join(".env"), saved).unwrap();
+        let file = CtlFile::load(&dir).unwrap().unwrap();
+        let caddyfile = fs::read(dir.join("Caddyfile.split")).unwrap();
+        let done = put_back_config_here(&cfg, &dir, &file, Fallback::Current).unwrap();
+        // The snapshot holds no Caddyfile: today's is not touched.
+        assert!(done.warning.is_none());
+        assert_eq!(fs::read(dir.join("Caddyfile.split")).unwrap(), caddyfile);
+        let env = fs::read_to_string(dir.join(".env")).unwrap();
+        (env, done.kept_addresses)
+    }
+
+    #[test]
+    fn addresses_stay_todays_with_and_without_the_bundled_caddy() {
+        for proxy in ["caddy", "none"] {
+            let toml = format!("proxy = \"{proxy}\"\nmode = \"split\"\nchannel = \"stable\"\n");
+            let got = put_back_env(
+                &toml,
+                "PUBLIC_HOST=b.test\nADMIN_HOST=a.test\nX=new\n",
+                "export PUBLIC_HOST=old.test\nX=old\nPORTFOLIO_HOST=me.test\n\
+                 CADDYFILE=./Caddyfile.single\n",
+            );
+            let env = "export PUBLIC_HOST=b.test\nX=old\nADMIN_HOST=a.test\n";
+            assert_eq!(got, (env.to_string(), true), "{proxy}");
+        }
+    }
+
+    /// An update merges the sample hosts of `.env.example` into a single deployment's `.env`.
+    #[test]
+    fn sample_hosts_of_a_failed_update_are_not_kept_in_single_mode() {
+        let toml = "proxy = \"none\"\nmode = \"single\"\nchannel = \"stable\"\n";
+        let saved = "DEPLOY_MODE=single\nCADDYFILE=Caddyfile.single\nPUBLIC_HOST=b.test";
+        let today = saved.replace("=Caddy", "=./Caddy");
+        let today = format!("{today}\nADMIN_HOST=admin.example.com\nPAGES_HOST=p.example.com\n");
+        assert_eq!(put_back_env(toml, &today, saved), (saved.into(), false));
+    }
+
+    /// After a failed update the file in the folder is the new release's.
+    #[test]
+    fn a_saved_caddyfile_that_is_not_text_comes_back_byte_for_byte() {
+        for fallback in [Fallback::Saved, Fallback::Current] {
+            let (_tmp, dir, _data) = deployment();
+            let cfg = dir.join("saved");
+            fs::create_dir_all(&cfg).unwrap();
+            fs::write(cfg.join("Caddyfile.split"), b"# caf\xff\n").unwrap();
+            let file = CtlFile::load(&dir).unwrap().unwrap();
+            let done = put_back_config_here(&cfg, &dir, &file, fallback).unwrap();
+            assert!(done.warning.is_none());
+            let now = fs::read(dir.join("Caddyfile.split")).unwrap();
+            assert_eq!(now, b"# caf\xff\n");
+        }
+    }
+
+    #[test]
+    fn a_missing_caddyfile_comes_back_even_without_redirects() {
+        let (_tmp, dir, _data) = deployment();
+        let cfg = dir.join("saved");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("Caddyfile.split"), b"\xff").unwrap();
+        let mut file = CtlFile::load(&dir).unwrap().unwrap();
+        file.old_addresses = vec![address::OldAddress {
+            host: "old.test".into(),
+            role: address::OldRole::Blog,
+        }];
+        fs::remove_file(dir.join("Caddyfile.split")).unwrap();
+        let done = put_back_config_here(&cfg, &dir, &file, Fallback::Current).unwrap();
+        assert!(done.warning.unwrap().contains("put back without"));
+        assert_eq!(fs::read(dir.join("Caddyfile.split")).unwrap(), b"\xff");
+    }
+
     #[test]
     fn put_back_config_restores_files_byte_for_byte_but_never_caddy_d() {
         let (_tmp, dir, _data) = deployment();
@@ -1086,7 +1473,7 @@ mod tests {
         fs::write(cfg.join("docker-compose.yml"), b"old\r\ncompose").unwrap();
         fs::create_dir_all(cfg.join("conf")).unwrap();
         fs::write(cfg.join("conf/Caddyfile"), "old caddy\n").unwrap();
-        put_back_config(&cfg, &dir, Path::new("")).unwrap();
+        put_back_config(&cfg, &dir, Path::new(""), &[]).unwrap();
         assert_eq!(
             fs::read_to_string(dir.join(".env")).unwrap(),
             "FEATHERPOST_VERSION=0.4.2\n"
@@ -1135,7 +1522,7 @@ mod tests {
         let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
         let err = restore(&Compose::new(&r, &dir), &dir, &data, &snap, &mut ui).unwrap_err();
 
-        assert!(matches!(err, CtlError::Failed(_)));
+        assert!(matches!(err, CtlError::AppStopped(_)), "{err:?}");
         let msg = err.to_string();
         names_both(&msg, &dir, &snap);
         assert!(msg.contains("invalid magic"), "{msg}");
@@ -1155,24 +1542,53 @@ mod tests {
         let (_tmp, dir, data) = deployment();
         let snap = saved(&dir);
         let r = FakeRunner::new();
-        r.on(
-            "docker run",
-            fail("the data folder is not empty after the move"),
-        );
+        r.on("docker run", exits(MOVE_NOT_EMPTY));
         r.on("docker compose", ok(""));
         let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
         let err = restore(&Compose::new(&r, &dir), &dir, &data, &snap, &mut ui).unwrap_err();
 
         assert_eq!(labels(&r), vec!["stop", "move aside"]);
+        assert!(matches!(err, CtlError::AppStopped(_)), "{err:?}");
         let msg = err.to_string();
         names_both(&msg, &dir, &snap);
-        assert!(msg.contains("not empty"), "{msg}");
+        assert!(
+            msg.contains("moving failed (exit 81): the data folder is not empty after the move\n"),
+            "{msg}"
+        );
         assert!(
             msg.contains(&format!("(part of it may still be in {})", data.display())),
             "{msg}"
         );
         assert!(msg.contains("The app is left stopped."), "{msg}");
         nothing_deleted(&dir, &snap);
+    }
+
+    /// The scripts as the shell runs them; nothing is printed in English.
+    #[test]
+    fn a_data_folder_that_is_not_empty_has_its_own_exit_codes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, aside) = (tmp.path().join("data"), tmp.path().join("aside"));
+        fs::create_dir(&data).unwrap();
+        fs::create_dir(&aside).unwrap();
+        fs::write(data.join(".hidden"), "x").unwrap();
+        let run = |script: &str| {
+            let out = std::process::Command::new("sh")
+                .args(["-c", script, "sh"])
+                .args([&data, &aside])
+                .output()
+                .unwrap();
+            assert!(out.stderr.is_empty(), "{out:?}");
+            out.status.code()
+        };
+        let unpack = UNPACK_SCRIPT.replace("/data", &data.display().to_string());
+        assert_eq!(run(&unpack), Some(UNPACK_NOT_EMPTY));
+        // A move that leaves files behind.
+        assert_eq!(
+            run(&format!("mv() {{ :; }}; {MOVE_SCRIPT}")),
+            Some(MOVE_NOT_EMPTY)
+        );
+        assert_eq!(run(MOVE_SCRIPT), Some(0));
+        assert!(aside.join(".hidden").is_file());
     }
 
     #[test]
@@ -1189,6 +1605,7 @@ mod tests {
         let err = restore(&Compose::new(&r, &dir), &dir, &data, &snap, &mut ui).unwrap_err();
 
         assert_eq!(labels(&r), vec!["stop", "move aside", "unpack", "start"]);
+        assert!(matches!(err, CtlError::AppStopped(_)), "{err:?}");
         let msg = err.to_string();
         assert!(msg.contains("port is already allocated"), "{msg}");
         assert!(
@@ -1217,11 +1634,157 @@ mod tests {
             labels(&r),
             vec!["stop", "move aside", "unpack", "start", "ps"]
         );
+        // Started but unhealthy: the text does not say it is stopped.
+        assert!(matches!(err, CtlError::Failed(_)), "{err:?}");
         let msg = err.to_string();
         assert!(msg.contains("waiting for the app"), "{msg}");
         assert!(msg.contains("schema too new"), "{msg}");
         names_both(&msg, &dir, &snap);
         nothing_deleted(&dir, &snap);
+    }
+
+    /// The error of a restore on the canned answers of `script`, in Vietnamese.
+    fn restore_failure_in_vietnamese(
+        script: impl Fn(&FakeRunner, &Path),
+    ) -> (String, PathBuf, Snapshot, tempfile::TempDir) {
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        let (tmp, dir, data) = deployment();
+        let snap = saved(&dir);
+        let r = FakeRunner::new();
+        script(&r, &dir);
+        r.on("docker", ok(""));
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+        let err = restore(&Compose::new(&r, &dir), &dir, &data, &snap, &mut ui).unwrap_err();
+        (err.to_string(), dir, snap, tmp)
+    }
+
+    #[test]
+    fn a_failed_restore_says_in_vietnamese_where_the_data_is_and_what_runs() {
+        let kept = |dir: &Path, snap: &Snapshot, partial: &str| {
+            format!(
+                "\nKhông có gì bị xóa. Dữ liệu trước đó nằm trong {}{partial}; bản sao lưu nằm \
+                 trong {}.",
+                dir.join(ASIDE).display(),
+                snap.path.display()
+            )
+        };
+
+        let (msg, dir, snap, _tmp) =
+            restore_failure_in_vietnamese(|r, _| r.on("docker run", fail("disk full")));
+        let partial = format!(
+            " (một phần có thể vẫn còn trong {})",
+            dir.join("data").display()
+        );
+        assert_eq!(
+            msg,
+            format!(
+                "khôi phục không thành công khi cất riêng dữ liệu hiện tại: lệnh chuyển dữ liệu \
+                 bị lỗi (mã thoát 1): disk full{} App đang dừng và chưa được bật lại.",
+                kept(&dir, &snap, &partial)
+            )
+        );
+
+        let (msg, dir, snap, _tmp) = restore_failure_in_vietnamese(|r, _| {
+            r.on("docker run", ok(""));
+            r.on("docker run", fail("invalid magic"));
+        });
+        assert_eq!(
+            msg,
+            format!(
+                "khôi phục không thành công khi giải nén bản sao lưu: lệnh giải nén bị lỗi (mã \
+                 thoát 1): invalid magic{} App đang dừng và chưa được bật lại.",
+                kept(&dir, &snap, "")
+            )
+        );
+
+        let (msg, dir, snap, _tmp) = restore_failure_in_vietnamese(|r, dir| {
+            r.on(&compose_prefix(dir, "start"), fail("no such container"));
+        });
+        assert_eq!(
+            msg,
+            format!(
+                "khôi phục không thành công khi bật app: lệnh docker compose start featherpost bị \
+                 lỗi (mã thoát 1): no such container{} App không bật lên được; nhiều khả năng \
+                 blog đang không vào được.",
+                kept(&dir, &snap, "")
+            )
+        );
+    }
+
+    #[test]
+    fn a_data_folder_that_is_not_empty_is_said_in_vietnamese() {
+        let (msg, ..) =
+            restore_failure_in_vietnamese(|r, _| r.on("docker run", exits(MOVE_NOT_EMPTY)));
+        assert!(
+            msg.contains(
+                "lệnh chuyển dữ liệu bị lỗi (mã thoát 81): thư mục dữ liệu vẫn còn tệp sau khi \
+                 chuyển\n"
+            ),
+            "{msg}"
+        );
+        let (msg, ..) = restore_failure_in_vietnamese(|r, _| {
+            r.on("docker run", ok(""));
+            r.on("docker run", exits(UNPACK_NOT_EMPTY));
+        });
+        assert!(
+            msg.contains(
+                "lệnh giải nén bị lỗi (mã thoát 82): thư mục dữ liệu không trống, nên không giải \
+                 nén đè lên\n"
+            ),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn an_unhealthy_app_after_a_restore_is_not_called_stopped_in_vietnamese() {
+        let (msg, dir, snap, _tmp) = restore_failure_in_vietnamese(|r, dir| {
+            r.on(
+                &compose_prefix(dir, "ps"),
+                ok("{\"Service\":\"featherpost\",\"State\":\"running\",\"Health\":\"unhealthy\"}\n"),
+            );
+            r.on(&compose_prefix(dir, "logs"), ok("schema too new\n"));
+        });
+        assert_eq!(
+            msg,
+            format!(
+                "khôi phục không thành công khi chờ app chạy tốt: featherpost đang gặp lỗi\n30 \
+                 dòng log cuối:\nschema too new\nKhông có gì bị xóa. Dữ liệu trước đó nằm trong \
+                 {}; bản sao lưu nằm trong {}.",
+                dir.join(ASIDE).display(),
+                snap.path.display()
+            )
+        );
+        assert!(!msg.contains("dừng"), "{msg}");
+    }
+
+    #[test]
+    fn an_app_that_stays_down_after_a_snapshot_is_said_in_vietnamese() {
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        for (tar_fails, want) in [
+            (
+                false,
+                "đã chép xong cơ sở dữ liệu nhưng app không bật lại được: lệnh docker compose \
+                 start featherpost bị lỗi (mã thoát 1): boom",
+            ),
+            (
+                true,
+                "không chép được cơ sở dữ liệu (mã thoát 1): short write; app cũng không bật lại \
+                 được: lệnh docker compose start featherpost bị lỗi (mã thoát 1): boom",
+            ),
+        ] {
+            let (_tmp, dir, data) = deployment();
+            let r = FakeRunner::new();
+            if tar_fails {
+                r.on("docker run", ok(""));
+                r.on("docker run", fail("short write"));
+            }
+            r.on(&compose_prefix(&dir, "start"), fail("boom"));
+            r.on("docker", ok(""));
+            let c = Compose::new(&r, &dir);
+            let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+            let err = create(&c, &dir, &data, "manual", &mut ui).unwrap_err();
+            assert_eq!(err.to_string(), want);
+        }
     }
 
     #[test]

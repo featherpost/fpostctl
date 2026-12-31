@@ -9,6 +9,9 @@ pub enum CtlError {
     /// The command ran and failed (exit 1).
     #[error("{0}")]
     Failed(String),
+    /// The command failed and its text already says that the app is stopped (exit 1).
+    #[error("{0}")]
+    AppStopped(String),
     /// A file or process could not be used (exit 1).
     #[error("{0}")]
     Io(#[from] std::io::Error),
@@ -20,7 +23,7 @@ pub type Result<T> = std::result::Result<T, CtlError>;
 pub fn exit_code(err: &CtlError) -> u8 {
     match err {
         CtlError::Usage(_) => 2,
-        CtlError::Failed(_) | CtlError::Io(_) => 1,
+        CtlError::Failed(_) | CtlError::AppStopped(_) | CtlError::Io(_) => 1,
     }
 }
 
@@ -32,6 +35,7 @@ mod tests {
     fn exit_codes() {
         assert_eq!(exit_code(&CtlError::Usage("x".into())), 2);
         assert_eq!(exit_code(&CtlError::Failed("x".into())), 1);
+        assert_eq!(exit_code(&CtlError::AppStopped("x".into())), 1);
         assert_eq!(exit_code(&std::io::Error::other("x").into()), 1);
     }
 }

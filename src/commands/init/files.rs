@@ -1,6 +1,6 @@
 //! Steps 4 and 5 of `init`: `.env`, the template files and the data folder.
 
-use super::ask::valid_data_path;
+use super::ask::{normalise_host, valid_data_path};
 use crate::commands::{Ctx, data_path};
 use crate::envfile::{EnvFile, write_private};
 use crate::error::{CtlError, Result};
@@ -44,15 +44,42 @@ fn answer_values(a: &InitAnswers) -> Vec<(&'static str, String)> {
 /// 32 random bytes as hex.
 fn new_secret() -> Result<String> {
     let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes)
-        .map_err(|e| CtlError::Failed(format!("random number generator: {e}")))?;
+    getrandom::fill(&mut bytes).map_err(|e| {
+        CtlError::Failed(t!(
+            en: "random number generator: {e}",
+            vi: "không tạo được số ngẫu nhiên: {e}"
+        ))
+    })?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Step 4: `.env` and the template files. A `.env` already there keeps every value; only
-/// the version is replaced and missing keys are added.
+/// Whether an answer replaces `old`, the value in an existing `.env`: the email was just
+/// asked for, and a host name may be written in another way there (`https://Blog.Example`),
+/// which the server does not take.
+fn replaces(key: &str, old: &str, answer: &str) -> bool {
+    match key {
+        "ACME_EMAIL" => !answer.is_empty(),
+        "PUBLIC_HOST" | "ADMIN_HOST" | "PAGES_HOST" => normalise_host(old) == answer,
+        _ => false,
+    }
+}
+
+/// Writes `value`, unless the line already holds it: a rewritten line loses its comment,
+/// indentation and quotes.
+fn set_if_changed(env: &mut EnvFile, key: &str, value: &str) {
+    if env.get(key).as_deref() != Some(value) {
+        env.set(key, value);
+    }
+}
+
+/// Step 4: `.env` and the template files. A `.env` already there keeps its values, except
+/// those the answers replace (see [`replaces`], and `TRUSTED_PROXIES`) and the version;
+/// missing keys are added.
 pub(super) fn write_files(ctx: &mut Ctx, a: &InitAnswers, version: &str, tag: &str) -> Result<()> {
-    let step = ctx.ui.step_start("Writing the deployment files");
+    let step = ctx.ui.step_start(&t!(
+        en: "Writing the deployment files",
+        vi: "Đang ghi các tệp cài đặt"
+    ));
     let example = EnvFile::parse(&release::file_at(ctx.r, tag, "deploy/.env.example")?);
     let plan = templates::plan(
         ctx.r,
@@ -73,12 +100,15 @@ pub(super) fn write_files(ctx: &mut Ctx, a: &InitAnswers, version: &str, tag: &s
     let mut kept = Vec::new();
     for (key, value) in answer_values(a) {
         match env.get(key).filter(|v| !v.is_empty()) {
-            Some(old) if !fresh => {
+            Some(old) if !fresh && !replaces(key, &old, &value) => {
                 if old != value && !value.is_empty() {
-                    kept.push(format!("{key} kept as `{old}` (from the existing .env)"));
+                    kept.push(t!(
+                        en: "{key} kept as `{old}` (from the existing .env)",
+                        vi: "{key} vẫn là `{old}` (theo .env đang có)"
+                    ));
                 }
             }
-            _ => env.set(key, &value),
+            _ => set_if_changed(&mut env, key, &value),
         }
     }
     // TRUSTED_PROXIES follows the answers, also over an existing .env: a value left from
@@ -89,15 +119,17 @@ pub(super) fn write_files(ctx: &mut Ctx, a: &InitAnswers, version: &str, tag: &s
     if old != want {
         env.set("TRUSTED_PROXIES", &want);
         if !old.is_empty() {
-            let new = if want.is_empty() {
-                "empty"
+            kept.push(if want.is_empty() {
+                t!(
+                    en: "TRUSTED_PROXIES was `{old}` in the existing .env and is now empty, from the answers",
+                    vi: "TRUSTED_PROXIES trong .env đang có là `{old}`, nay để trống theo các câu trả lời"
+                )
             } else {
-                want.as_str()
-            };
-            kept.push(format!(
-                "TRUSTED_PROXIES was `{old}` in the existing .env and is now {new}, from the \
-                 answers"
-            ));
+                t!(
+                    en: "TRUSTED_PROXIES was `{old}` in the existing .env and is now {want}, from the answers",
+                    vi: "TRUSTED_PROXIES trong .env đang có là `{old}`, nay là {want} theo các câu trả lời"
+                )
+            });
         }
     }
     if !fresh {
@@ -108,10 +140,13 @@ pub(super) fn write_files(ctx: &mut Ctx, a: &InitAnswers, version: &str, tag: &s
     if !has("SESSION_SECRET") && !has("SESSION_SECRET_FILE") {
         env.set("SESSION_SECRET", &new_secret()?);
     }
-    env.set("FEATHERPOST_VERSION", version);
+    set_if_changed(&mut env, "FEATHERPOST_VERSION", version);
     write_private(&path, &env.to_string())?;
     templates::apply(&ctx.dir, &plan)?;
-    ctx.ui.step_ok(step, &format!("version {version}"));
+    ctx.ui.step_ok(
+        step,
+        &t!(en: "version {version}", vi: "phiên bản {version}"),
+    );
     for k in kept {
         ctx.ui.warn(&k);
     }
@@ -122,26 +157,30 @@ pub(super) fn write_files(ctx: &mut Ctx, a: &InitAnswers, version: &str, tag: &s
 pub(super) fn data_folder(ctx: &mut Ctx, env: &EnvFile) -> Result<()> {
     let data = std::path::absolute(data_path(env, &ctx.dir))?;
     let shown = data.display().to_string();
-    valid_data_path(&shown).map_err(|e| CtlError::Usage(format!("DATA_PATH {shown}: {e}")))?;
+    valid_data_path(&shown).map_err(|e| {
+        CtlError::Usage(t!(en: "DATA_PATH {shown}: {e}", vi: "DATA_PATH {shown}: {e}"))
+    })?;
     let has_content = data
         .read_dir()
         .map(|mut d| d.next().is_some())
         .unwrap_or(false);
     if has_content {
-        ctx.ui.info(&format!(
-            "{} is not empty: existing data will be used (the server migrates it on start)",
-            data.display()
+        ctx.ui.info(&t!(
+            en: "{shown} is not empty: existing data will be used (the server migrates it on start)",
+            vi: "{shown} đã có dữ liệu: dữ liệu này sẽ được dùng tiếp (blog tự nâng cấp dữ liệu khi khởi động)"
         ));
         return Ok(());
     }
     let (Some(parent), Some(name)) = (data.parent(), data.file_name()) else {
-        return Err(CtlError::Usage(format!(
-            "DATA_PATH {} is not a folder path",
-            data.display()
+        return Err(CtlError::Usage(t!(
+            en: "DATA_PATH {shown} is not a folder path",
+            vi: "DATA_PATH {shown} không phải đường dẫn thư mục"
         )));
     };
     let name = name.to_string_lossy();
-    let step = ctx.ui.step_start(&format!("Creating {}", data.display()));
+    let step = ctx
+        .ui
+        .step_start(&t!(en: "Creating {shown}", vi: "Đang tạo {shown}"));
     let c = cmd(
         "docker",
         &[
@@ -152,7 +191,7 @@ pub(super) fn data_folder(ctx: &mut Ctx, env: &EnvFile) -> Result<()> {
             HELPER_IMAGE,
             "sh",
             "-c",
-            &format!("mkdir -p \"/p/$1\" && chown {APP_OWNER} \"/p/$1\""),
+            &format!("mkdir -p \"/p/$1\" && chown {APP_OWNER} \"/p/$1\" && chmod 700 \"/p/$1\""),
             "_",
             &name,
         ],
@@ -160,13 +199,15 @@ pub(super) fn data_folder(ctx: &mut Ctx, env: &EnvFile) -> Result<()> {
     let out = ctx.r.run(&c)?;
     if out.code != 0 {
         ctx.ui.step_fail(step, "");
-        return Err(CtlError::Failed(format!(
-            "cannot create {} (exit {}): {}",
-            data.display(),
-            out.code,
-            out.stderr.trim()
+        let (code, said) = (out.code, out.stderr.trim());
+        return Err(CtlError::Failed(t!(
+            en: "cannot create {shown} (exit {code}): {said}",
+            vi: "không tạo được {shown} (mã thoát {code}): {said}"
         )));
     }
-    ctx.ui.step_ok(step, &format!("owner {APP_OWNER}"));
+    ctx.ui.step_ok(
+        step,
+        &t!(en: "owner {APP_OWNER}", vi: "chủ sở hữu {APP_OWNER}"),
+    );
     Ok(())
 }

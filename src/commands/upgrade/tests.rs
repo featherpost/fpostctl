@@ -6,6 +6,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 use super::*;
+use crate::commands::testutil::same_json;
 use crate::runner::fake::FakeRunner;
 use crate::runner::{Cmd, HttpResp, Out, SystemRunner};
 use crate::ui::Captured;
@@ -30,6 +31,9 @@ impl Runner for Rig {
     }
     fn http_get(&self, url: &str, host: Option<&str>) -> std::result::Result<HttpResp, String> {
         self.web.http_get(url, host)
+    }
+    fn http_get_here(&self, url: &str) -> std::result::Result<HttpResp, String> {
+        self.web.http_get_here(url)
     }
     fn download(&self, url: &str, _max: u64) -> std::result::Result<Vec<u8>, String> {
         self.downloads.borrow_mut().push(url.into());
@@ -281,4 +285,45 @@ fn checksums_are_read_strictly() {
         sha256(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+}
+
+#[test]
+fn upgrade_speaks_vietnamese_but_not_in_json() {
+    crate::i18n::set(crate::i18n::Lang::Vi);
+    let s = setup("0.2.0-rc.1", WORKS);
+    let (got, cap) = s.go(Mode::Json, true, false, false);
+    got.unwrap();
+    assert_eq!(
+        cap.out(),
+        "{\"available\":null,\"installed\":\"0.2.0-rc.2\",\"upgraded\":true}\n"
+    );
+    assert!(
+        cap.err().contains("Đã cài xong fpostctl 0.2.0-rc.2"),
+        "{}",
+        cap.err()
+    );
+
+    let s = setup("0.2.0-rc.1", "#!/bin/sh\necho other\n");
+    let err = s.go(Mode::Plain, true, false, false).0.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "fpostctl mới không chạy được trên máy này (mã thoát 0: \"other\"); chưa có gì thay đổi"
+    );
+    s.assert_untouched();
+}
+
+#[test]
+fn json_is_the_same_in_both_languages() {
+    for (installed, dry, check) in [
+        ("0.2.0-rc.1", false, true),
+        ("0.2.0-rc.1", true, false),
+        ("0.2.0-rc.1", false, false),
+        ("0.2.0-rc.2", false, false),
+    ] {
+        same_json(|| {
+            let (got, cap) = setup(installed, WORKS).go(Mode::Json, true, dry, check);
+            got.unwrap();
+            cap.out()
+        });
+    }
 }

@@ -5,11 +5,46 @@ Compose. It writes the deployment folder, starts the server, updates it to a
 new version with a snapshot and an automatic rollback, and covers the daily
 tasks: status, logs, restart, snapshots and restore.
 
-It talks to Docker Compose and to GitHub (to find new versions). It needs no
-database access of its own, and it never prints a secret: `SESSION_SECRET`
+It talks to Docker Compose and to GitHub (to find new versions). When `init` or
+`change-host` checks DNS and no network card of the machine has a public IPv4
+address, it asks `https://api.ipify.org` which address the internet sees. It
+needs no database access of its own, and it never prints a secret: `SESSION_SECRET`
 and every other key that looks like a secret shows as `set` or `missing`.
 
 ## Install
+
+On a Linux server (x86_64 or aarch64), paste this into a terminal:
+
+```bash
+curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh | sudo sh
+```
+
+It downloads the newest release for your machine, checks it against
+`SHA256SUMS`, puts `fpostctl` in `/usr/local/bin` and starts `fpostctl init`,
+which asks everything else. Logged in as root? Use `| sh` instead of
+`| sudo sh`: a small system may have no `sudo`. Until there is a stable release, the newest is a
+pre-release. Running it again is safe: an installed version that is equal or
+newer stays, and `init` does not install over a blog that is already there.
+
+To read the script before you run it:
+
+```bash
+curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh -o install.sh
+less install.sh
+sudo sh install.sh
+```
+
+To install a version you choose, name it after `sudo`, which does not pass on
+variables set before it:
+
+```bash
+curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh | sudo FPOSTCTL_VERSION=0.1.0-rc.17 sh
+```
+
+It does not go back to an older version: when a newer one is installed, that one
+stays.
+
+### By hand
 
 Download the file for your machine from the
 [releases](https://github.com/featherpost/fpostctl/releases), check it against `SHA256SUMS`, and unpack it:
@@ -33,8 +68,9 @@ there is no Mac download):
 cargo install --locked --path .
 ```
 
-The server needs Docker with the Compose plugin. The Linux binaries are
-static, so they run on any distribution.
+The blog runs in Docker with the Compose plugin. Docker does not have to be
+there first: on Linux, `sudo fpostctl init` offers to install it. The Linux
+binaries are static, so they run on any distribution.
 
 ### Upgrade fpostctl
 
@@ -60,16 +96,38 @@ command instead.
 On the server:
 
 ```bash
-fpostctl init
+sudo fpostctl init
 ```
 
-`init` asks how the blog is reached (`split` or `single`), the host names, the
-reverse proxy (the bundled Caddy or your own), the email for Let's Encrypt and
-the data folder. It writes `.env`, the Compose file and the proxy configuration
-into the deployment folder, starts the server and waits until it is healthy. It then
-prints the one-time link to create the first administrator. It needs a
-terminal in this version, so it cannot run from a script or a pipe. If it
-stops half way, run it again: it resumes.
+The install command above starts it for you. (Without `sudo` when you are
+logged in as root, or [without root](#without-root).) `init`:
+
+1. asks for the language, Vietnamese or English;
+2. stops when the blog is already set up on this machine: in the deployment
+   folder, in the usual folders, or as a container of Docker;
+3. offers to install Docker (on Linux) and to start it when it does not run.
+   `--yes` does not agree to installing it;
+4. asks how to install. **Quick** asks only for the domain and an email address
+   for the HTTPS certificates: one address for the blog, the admin (`/admin`)
+   and the HTML pages, with the bundled Caddy. **Custom** also asks for one
+   address or three (`single` or `split`), your own reverse proxy, the Docker
+   network and the data folder;
+5. with the bundled Caddy, shows the DNS records to create and waits until the
+   names point to this machine. After 2 minutes it asks whether to check
+   again, go on anyway, or quit and continue later;
+6. writes `.env`, the Compose file and the proxy configuration into the
+   deployment folder, starts the blog and waits until it answers;
+7. prints the full link that creates the first administrator. Lost it?
+   `sudo fpostctl logs --all` has its path, `/admin/setup?token=...`: open the last
+   one at the admin's address.
+
+It says that the blog is set up only when every address answers. Until then
+`update` stops at its check. It needs a terminal, so it cannot run from a
+script. If it stops half way, run it again: it resumes.
+
+The commands below are written without `sudo`. When you set up the blog with
+`sudo`, its `.env` belongs to root, so put `sudo` before them too; the commands
+that fpostctl shows have it already.
 
 The deployment folder holds `.env`, the Compose file, `fpostctl.toml`,
 `snapshots/` and, unless you answer otherwise, `data/`. Every command works on
@@ -85,6 +143,20 @@ When it is not `--dir`, the command prints the folder it picked on a terminal
 (not with `--json` or when its output goes to a pipe or a file). `sudo
 fpostctl` runs as root, with root's home: it finds a deployment in
 `/srv/featherpost`, not one in your `~/featherpost`.
+
+### Language
+
+fpostctl speaks English and Vietnamese. It takes the first of these:
+
+1. the `FPOSTCTL_LANG` environment variable, `en` or `vi`;
+2. the language saved in `fpostctl.toml`: the answer in `init`, or
+   `fpostctl config language vi`;
+3. the locale of the terminal (`LC_ALL`, `LC_MESSAGES`, `LANG`);
+4. English.
+
+`sudo` does not pass on variables set before it: `sudo FPOSTCTL_LANG=vi fpostctl
+status`. `--json` output and what Docker, Caddy and the server write are never
+translated.
 
 ### Without root
 
@@ -129,12 +201,14 @@ These match `fpostctl --help`.
 | `config check` | Check `.env` and the Compose file. |
 | `config publish [IP:PORT ...]` | Without the bundled Caddy: show, or replace, the addresses the app is published on besides `127.0.0.1:3000`; `--none` keeps `127.0.0.1:3000` only. Starts a new app container. |
 | `config portfolio [DOMAIN]` | Show, or set, the portfolio's own domain (`PORTFOLIO_HOST` in `.env`). Split mode needs it to publish the page; in single mode the page is the blog's `/portfolio` without it. `--none` takes it away after asking. Starts a new app container, and a new Caddy when it is the bundled one, then says which DNS record and proxy settings are left to make. Needs a server that has it. |
+| `config language [en\|vi]` | Show the language of the messages, or save another one. `FPOSTCTL_LANG` wins over it. |
+| `change-host` | Give the blog other host names, or move it between one address and three (`--mode split\|single`, `--public-host`, `--admin-host`, `--pages-host`; it asks when none is given). `--skip-dns-check` does not wait for DNS; `--replace-caddyfile` goes on when your edits in the Caddyfile would no longer apply; `--forget-redirects` stops redirecting the old addresses. See [Change the blog's address](#change-the-blogs-address). |
 | `update` | Move the server to a newer version. `--check` only looks (exit 10 when there is one); `--to <VERSION>` picks a version; `--channel stable\|rc` picks the release channel; `--image <REPOSITORY:TAG>` uses another image (refused while the Compose file does not read `FEATHERPOST_IMAGE`; an image built on this machine is used when it cannot be pulled). `versions` and `update --check` do not compare such an image with the releases; `update --to <VERSION>` goes back to an official one. |
 | `upgrade` | Replace `fpostctl` itself with a newer release; the server stays as it is. `--check` only looks (exit 10 when there is one); `--channel stable\|rc` picks the release channel (default: `rc` for a pre-release, else `stable`). |
 | `rollback` | Go back to the version before the last update. |
 | `versions` | List the versions that can be installed. |
 | `status` | Show the state of the server. |
-| `logs` | Show the server's logs. `-f` follows; `--errors` shows errors only; `--since <TIME>` (such as `1h`); `--caddy` shows the proxy's logs instead. |
+| `logs` | Show the server's logs. `-f` follows; `--errors` shows errors only; `--since <TIME>` (such as `1h`); `--caddy` shows the proxy's logs instead; `--all` shows everything that is kept, not only the last 200 lines. |
 | `start`, `stop`, `restart` | Start, stop or restart the server. `restart` starts a new container, so changes to `.env` apply. |
 | `run` | Run a server command in the container, such as `fpostctl run -- create-admin`. |
 | `snapshot` | Copy the data folder to a snapshot. |
@@ -237,6 +311,42 @@ an address of its own on the physical network, and `overlay` reaches other
 hosts. The own network of another Featherpost deployment on the machine is
 left out too.
 
+## Change the blog's address
+
+```bash
+fpostctl change-host                                   # asks
+fpostctl change-host --public-host new.example.com     # the others stay as they are
+fpostctl change-host --mode split --admin-host admin.example.com --pages-host pages.example.com
+```
+
+`change-host` shows what changes and what is left for you to do, and asks before
+it starts (`--dry-run` stops there). With the bundled Caddy it then waits until
+the new names point to this server; `--yes` does not skip that. It writes
+`.env`, `fpostctl.toml` and the Caddyfile, starts new containers, looks whether
+Caddy keeps running and asks every host that points to this server for
+`/healthz`. If Caddy stops or a host does not answer, the old files and
+addresses come back. A host that does not point here (or is behind
+Cloudflare's proxy) cannot be checked, and gives a warning. So does a host that
+does not answer when you did not wait for its DNS (`--skip-dns-check`, or
+"Continue anyway"). Until every host answers, `update` stops at its check. Some
+servers cannot open their own public address: `fpostctl` then asks Caddy on the
+machine itself, warns that it did, and goes on. The data is never touched.
+
+- Caddy redirects the old addresses to the new ones, so keep their DNS records.
+  `--forget-redirects` stops that; alone, it changes nothing else. With a proxy
+  of your own, `change-host` lists the redirects to make.
+- New names keep your edits in the Caddyfile. A change of mode uses the other
+  Caddyfile: `change-host` shows the edits that would no longer apply and asks,
+  or with `--yes` or without a terminal needs `--replace-caddyfile`. The old
+  file stays in the folder, also one that `CADDYFILE` in `.env` names.
+- If a run is cut off, `.change-host/` stays in the deployment folder, and
+  `update`, `rollback`, `restore` and the `config` commands that write refuse.
+  Run `fpostctl change-host` again: it puts the old addresses back first.
+  `status`, `start`, `restart` and the menu warn about it.
+- Do not go back to an older fpostctl (0.1.0-rc.15 or before) after
+  `change-host`: it loses `lang` and `old_addresses` in `fpostctl.toml` and
+  writes a Caddyfile without the redirects.
+
 ## Update and rollback
 
 `fpostctl update` does this, in order:
@@ -251,7 +361,9 @@ left out too.
 
 If a wait runs out, `update` rolls back to the snapshot on its own: the old
 data and the old version come back, with `.env`, the Compose file and the
-Caddyfile byte for byte (your `caddy.d/` stays as it is).
+Caddyfile from the snapshot, your edits included. The bundled Caddy's file also
+gets the redirects from the blog's old addresses, if there are any. Your
+`caddy.d/` stays as it is.
 If the update fails before the new version starts (writing the files, or
 `docker compose up -d` itself), only the configuration goes back and the data
 is left as it is.
@@ -267,7 +379,9 @@ which snapshot `fpostctl rollback` would put back and when it was taken.
 60 s for `/healthz` too. `fpostctl restore <snapshot>` puts back any snapshot
 the same way: `.env`, the Compose file and the Caddyfile as they were when it
 was taken, the container recreated from them, then the data; the version that
-`.env` names is the one that runs. Snapshots live in `snapshots/` in the deployment
+`.env` names is the one that runs. Both keep today's addresses: after
+`change-host`, the host names in `.env`, `CADDYFILE` and the redirects stay as
+they are now, and the question before the start says so. Snapshots live in `snapshots/` in the deployment
 folder, named `<date>-<time>-<reason>`. The newest 5 are kept
 (`keep_snapshots` in `fpostctl.toml`). Before copying, `fpostctl` checks that
 the disk has room for the copy plus 1 GiB.
@@ -290,9 +404,10 @@ shells are not supported.
 
 ## What it never touches
 
-- Values in `.env`, except `FEATHERPOST_VERSION` and `FEATHERPOST_IMAGE`.
-  `rollback` and `restore <snapshot>` put back the whole `.env` saved in the
-  snapshot, and say so before they start.
+- Values in `.env`, except `FEATHERPOST_VERSION` and `FEATHERPOST_IMAGE`, and
+  what `change-host` and `config` are asked to change.
+  `rollback` and `restore <snapshot>` put back the `.env` saved in the
+  snapshot, except the blog's addresses, which stay as they are today.
 - `caddy.d/` (your own proxy snippets, never put back from a snapshot either)
   and `docker-compose.override.yml`.
 - The data folder: it is never deleted or emptied. `restore` moves the
@@ -310,7 +425,7 @@ builds the binaries and the GitHub release:
 3. The release workflow stops unless the tag matches `Cargo.toml` and every
    check passes, then builds each target on a machine of its own kind, runs
    `fpostctl --version` from each archive, and publishes the archives,
-   `SHA256SUMS` and the changelog section. A tag with a dash, such as
+   `install.sh`, `SHA256SUMS` and the changelog section. A tag with a dash, such as
    `v0.2.0-rc.1`, makes a pre-release. Only the two Linux targets are built.
 
 0.1.0-rc.1 was built in the featherpost repository; its release has been

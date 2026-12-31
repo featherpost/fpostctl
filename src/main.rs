@@ -2,19 +2,25 @@
 //! the library (`fp_ctl`).
 //!
 //! Exit codes: `0` ok, `1` failed, `2` usage, `10` `update --check` or
-//! `upgrade --check` found a newer version. Errors print `error: …` on stderr.
+//! `upgrade --check` found a newer version. Errors print `error: …`
+//! (`lỗi: …` in Vietnamese) on stderr.
 
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser};
+use clap::FromArgMatches;
 use fp_ctl::cli::{Cli, Command, ConfigCmd};
+use fp_ctl::cli_help;
 use fp_ctl::commands::update::UpdateOutcome;
 use fp_ctl::commands::{
-    Ctx, config, init, menu, remote, restore, rollback, service, status, update, upgrade,
+    Ctx, change_host, config, init, menu, remote, restore, rollback, service, status, update,
+    upgrade,
 };
 use fp_ctl::dir::Source;
 use fp_ctl::error::{CtlError, Result, exit_code};
+use fp_ctl::i18n;
 use fp_ctl::runner::SystemRunner;
+use fp_ctl::shown;
+use fp_ctl::t;
 use fp_ctl::ui::{Mode, Ui};
 
 /// Runs the command; the value is the process exit code.
@@ -22,9 +28,16 @@ fn run(cli: Cli) -> Result<u8> {
     let mut ui = Ui::new(Mode::detect(cli.json), cli.yes);
     if let Some(host) = &cli.host {
         let argv: Vec<String> = std::env::args().skip(1).collect();
-        let code = remote::forward(&SystemRunner, &mut ui, host, &argv)?;
+        // The server's own language is what `config language` shows and changes.
+        let own = matches!(
+            cli.command,
+            Some(Command::Config(ConfigCmd::Language { .. }))
+        );
+        let lang = (!own).then(i18n::lang);
+        let code = remote::forward(&SystemRunner, &mut ui, host, &argv, lang)?;
         return Ok(exit_byte(code));
     }
+    shown::set(shown::Caller::here());
     // About this program, not about a deployment: no folder is needed.
     if let Some(Command::Upgrade { check, channel }) = cli.command {
         let install = upgrade::Install::current()?;
@@ -39,13 +52,28 @@ fn run(cli: Cli) -> Result<u8> {
         return Ok(update_code(&outcome, check));
     }
     let (dir, source) = fp_ctl::dir::resolve_here(cli.dir);
-    if ui.mode == Mode::Pretty && source != Source::Flag {
-        eprintln!("Deployment folder: {} ({})", dir.display(), source.reason());
+    shown::work_in(&dir);
+    let explicit_dir = source == Source::Flag;
+    // `init` says it itself, once it knows the language.
+    let init = matches!(cli.command, Some(Command::Init { .. }));
+    if ui.mode == Mode::Pretty && !explicit_dir && !init {
+        eprintln!(
+            "{}",
+            t!(
+                en: "Deployment folder: {} ({})",
+                vi: "Thư mục cài đặt: {} ({})",
+                dir.display(),
+                source.reason()
+            )
+        );
     }
     let Some(command) = cli.command else {
         if ui.mode != Mode::Pretty {
-            let _ = Cli::command().print_help();
-            return Err(CtlError::Usage("no command given".into()));
+            let _ = cli_help::command(i18n::lang()).print_help();
+            return Err(CtlError::Usage(t!(
+                en: "no command given",
+                vi: "chưa nhập lệnh nào"
+            )));
         }
         let mut ctx = Ctx {
             dir: dir.clone(),
@@ -53,7 +81,7 @@ fn run(cli: Cli) -> Result<u8> {
             ui: &mut ui,
             dry_run: cli.dry_run,
         };
-        menu::run(&mut ctx)?;
+        menu::run(&mut ctx, explicit_dir)?;
         return Ok(0);
     };
     let mut ctx = Ctx {
@@ -70,7 +98,8 @@ fn run(cli: Cli) -> Result<u8> {
             errors,
             since,
             caddy,
-        } => service::logs(&mut ctx, follow, errors, since.as_deref(), caddy)?,
+            all,
+        } => service::logs(&mut ctx, follow, errors, since.as_deref(), caddy, all)?,
         Command::Start => service::start(&mut ctx)?,
         Command::Stop => service::stop(&mut ctx)?,
         Command::Restart => service::restart(&mut ctx)?,
@@ -103,11 +132,32 @@ fn run(cli: Cli) -> Result<u8> {
                 allow_public,
             },
         )?,
+        Command::Config(ConfigCmd::Language { lang }) => config::language(&mut ctx, lang)?,
         Command::Init {
             print_proxy_config: true,
             ..
         } => config::print_proxy_config(&mut ctx)?,
-        Command::Init { force, .. } => init::run(&mut ctx, force)?,
+        Command::Init { force, .. } => init::run(&mut ctx, force, explicit_dir)?,
+        Command::ChangeHost {
+            mode,
+            public_host,
+            admin_host,
+            pages_host,
+            skip_dns_check,
+            replace_caddyfile,
+            forget_redirects,
+        } => change_host::run(
+            &mut ctx,
+            &change_host::Args {
+                mode,
+                public_host,
+                admin_host,
+                pages_host,
+                skip_dns_check,
+                replace_caddyfile,
+                forget_redirects,
+            },
+        )?,
         Command::Update {
             check,
             to,
@@ -137,12 +187,34 @@ fn exit_byte(code: i32) -> u8 {
     if code < 0 { 1 } else { code.min(255) as u8 }
 }
 
+/// The arguments, or the exit clap makes for `--help`, `--version` and a usage error, with
+/// the help and the explaining sentence in the chosen language.
+fn parse() -> Cli {
+    let lang = i18n::lang();
+    let matches = cli_help::command(lang)
+        .try_get_matches()
+        .unwrap_or_else(|err| {
+            let sentence = cli_help::explain(lang, err.kind());
+            if !sentence.is_empty() {
+                eprintln!("{sentence}");
+            }
+            err.exit()
+        });
+    Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit())
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    i18n::set(i18n::for_argv(&argv));
+    let cli = parse();
     match run(cli) {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
-            eprintln!("error: {err}");
+            let said = t!(en: "error: {err}", vi: "lỗi: {err}");
+            eprintln!("{}", fp_ctl::ui::printable(&said));
             ExitCode::from(exit_code(&err))
         }
     }

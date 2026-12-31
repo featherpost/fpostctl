@@ -21,12 +21,15 @@ pub enum Source {
 
 impl Source {
     /// How the folder was picked, for the line a command prints.
-    pub fn reason(self) -> &'static str {
+    pub fn reason(self) -> String {
         match self {
-            Source::Flag => "--dir",
-            Source::Env => DIR_ENV,
-            Source::System => "default",
-            Source::Home => "default for a user without root",
+            Source::Flag => "--dir".into(),
+            Source::Env => DIR_ENV.into(),
+            Source::System => t!(en: "default", vi: "mặc định"),
+            Source::Home => t!(
+                en: "default for a user without root",
+                vi: "mặc định khi không dùng quyền root"
+            ),
         }
     }
 }
@@ -59,18 +62,53 @@ pub fn resolve(flag: Option<PathBuf>, facts: &Facts) -> (PathBuf, Source) {
     }
 }
 
-/// The choice on this machine.
-pub fn resolve_here(flag: Option<PathBuf>) -> (PathBuf, Source) {
-    let facts = Facts {
+/// Whether two paths name one folder, also through a link.
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
+    let same = |x: std::io::Result<PathBuf>, y: std::io::Result<PathBuf>| matches!((x, y), (Ok(x), Ok(y)) if x == y);
+    same(std::path::absolute(a), std::path::absolute(b)) || same(a.canonicalize(), b.canonicalize())
+}
+
+/// What a later command without `--dir` may work on.
+#[derive(Clone)]
+pub(crate) struct Later {
+    /// The folder picked without `FPOSTCTL_DIR`, which may be set for one command only.
+    pub usual: PathBuf,
+    /// The folder `FPOSTCTL_DIR` names, which may be set for good.
+    pub env: Option<PathBuf>,
+}
+
+fn later(facts: Facts) -> Later {
+    let env = facts
+        .env
+        .clone()
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let usual = resolve(None, &Facts { env: None, ..facts }).0;
+    Later { usual, env }
+}
+
+/// This machine.
+fn facts_here() -> Facts<'static> {
+    Facts {
         env: std::env::var_os(DIR_ENV),
         home: std::env::var_os("HOME").map(PathBuf::from),
         root: is_root(),
         exists: &|p: &Path| p.is_dir(),
-    };
-    resolve(flag, &facts)
+    }
 }
 
-fn is_root() -> bool {
+/// The choice on this machine.
+pub fn resolve_here(flag: Option<PathBuf>) -> (PathBuf, Source) {
+    resolve(flag, &facts_here())
+}
+
+/// [`later`] on this machine.
+pub(crate) fn later_here() -> Later {
+    later(facts_here())
+}
+
+/// Whether this process runs as root.
+pub(crate) fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() == 0 }
 }
@@ -134,6 +172,19 @@ mod tests {
             resolve(None, &f),
             (PathBuf::from("/Users/kei/featherpost"), Source::Home)
         );
+    }
+
+    #[test]
+    fn a_later_command_may_or_may_not_have_the_variable() {
+        // `FPOSTCTL_DIR=/x fpostctl init`, or `export FPOSTCTL_DIR=/x`.
+        let l = later(facts(Some("/x"), Some("/root"), true, NOTHING));
+        assert_eq!(l.usual, PathBuf::from(SYSTEM_DIR));
+        assert_eq!(l.env, Some(PathBuf::from("/x")));
+        let l = later(facts(Some("/x"), Some("/home/kei"), false, NOTHING));
+        assert_eq!(l.usual, PathBuf::from("/home/kei/featherpost"));
+        // Empty is not set.
+        let l = later(facts(Some(""), Some("/root"), true, NOTHING));
+        assert_eq!(l.env, None);
     }
 
     #[test]

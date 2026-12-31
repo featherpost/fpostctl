@@ -1,5 +1,7 @@
 use super::*;
+use crate::address::{Addresses, OldAddress, OldRole, with_redirects};
 use crate::commands::testutil::{Rig, deployment};
+use crate::envfile::EnvFile;
 use crate::runner::{HttpResp, Out};
 use crate::state::CtlFile;
 use crate::ui::Mode;
@@ -339,6 +341,56 @@ fn update_keeps_the_docker_network() {
         compose.ends_with("  fpostctl-shared:\n    name: proxy\n    external: true\n"),
         "{compose}"
     );
+}
+
+/// The new Caddyfile comes with the redirects of the old names, except one the portfolio has.
+#[test]
+fn update_keeps_the_redirects() {
+    let caddyfile = crate::templates::embedded_caddyfile(crate::types::DeployMode::Split);
+    let new_file = |rig: &Rig| {
+        rig.fake.on_http(
+            &format!("{RAW}/v0.4.3/deploy/Caddyfile.split"),
+            resp(200, caddyfile),
+        )
+    };
+    let s = setup_with(&[HEALTHY], new_file);
+    let env = format!("{}PORTFOLIO_HOST=me.example\n", old_env(&s.dir));
+    std::fs::write(s.dir.join(".env"), env).unwrap();
+    let mut file = CtlFile::load(&s.dir).unwrap().unwrap();
+    file.old_addresses = [
+        ("blog.example", OldRole::Single),
+        ("old.example", OldRole::Blog),
+        ("me.example", OldRole::Blog),
+    ]
+    .map(|(host, role)| OldAddress {
+        host: host.into(),
+        role,
+    })
+    .to_vec();
+    file.save(&s.dir).unwrap();
+    let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+    let got = go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap();
+    assert_eq!(got, UpdateOutcome::Updated("0.4.3".into()));
+    let text = std::fs::read_to_string(s.dir.join("Caddyfile.split")).unwrap();
+    for want in [
+        "\t\tredir https://pages.example{uri} 302 #",
+        "\tredir /admin* https://admin.example{uri} 302 #",
+        "\nold.example { #",
+        "\tredir https://blog.example{uri} 302 #",
+    ] {
+        assert!(text.contains(want), "{want}\n{text}");
+    }
+    assert!(!text.contains("me.example"), "{text}");
+    assert!(cap.out().contains("+old.example {"), "{}", cap.out());
+    let after = CtlFile::load(&s.dir).unwrap().unwrap();
+    assert_eq!(after.old_addresses, file.old_addresses);
+
+    // Without old names the file is the release's, byte for byte.
+    let s = setup_with(&[HEALTHY], new_file);
+    let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+    go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap();
+    let text = std::fs::read_to_string(s.dir.join("Caddyfile.split")).unwrap();
+    assert_eq!(text, caddyfile);
 }
 
 #[test]
@@ -938,6 +990,24 @@ fn failed_preflight_runs_nothing() {
     assert_eq!(state(&s.dir).version, "0.4.2");
 }
 
+/// Caddy is down because of the typo; the update would fail for it and be rolled back.
+#[test]
+fn a_line_caddy_cannot_read_stops_the_update() {
+    use crate::commands::testutil::CADDY_TYPO;
+    let restarting = "{\"Service\":\"caddy\",\"State\":\"restarting\",\"Health\":\"\"}\n";
+    let s = setup_with(&[HEALTHY], |rig| {
+        rig.on("caddy validate", fail(CADDY_TYPO));
+        rig.on("--format json caddy", ok(restarting));
+    });
+    let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+    let err = go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap_err();
+    let m = err.to_string();
+    assert!(m.contains("custom.caddy:1: unrecognized directive"), "{m}");
+    assert!(m.contains("nothing was changed"), "{m}");
+    assert!(!s.rig.labels().contains(&"tar files"));
+    assert_eq!(state(&s.dir).version, "0.4.2");
+}
+
 const IMAGE_COMPOSE: &str = "services:\n  featherpost:\n    image: ${FEATHERPOST_IMAGE:-ghcr.io/featherpost/featherpost}:${FEATHERPOST_VERSION}\n";
 
 #[test]
@@ -1079,5 +1149,291 @@ fn image_sets_image_and_version_and_skips_templates() {
         .unwrap_err();
         assert!(matches!(err, CtlError::Usage(_)), "{bad}: {err}");
         assert!(s.rig.events().is_empty(), "{bad}");
+    }
+}
+
+/// Both ways back, only the configuration and the whole snapshot, end with the addresses and
+/// the redirects from before the update.
+#[test]
+fn a_failed_update_ends_with_the_address_it_had() {
+    for up_fails in [true, false] {
+        let s = setup(if up_fails {
+            &[HEALTHY]
+        } else {
+            &[UNHEALTHY, HEALTHY]
+        });
+        if up_fails {
+            s.rig.on(" up -d", fail("port is already allocated"));
+            s.rig.on(" up -d", ok(""));
+        }
+        let mut file = CtlFile::load(&s.dir).unwrap().unwrap();
+        file.old_addresses = vec![OldAddress {
+            host: "was.example".into(),
+            role: OldRole::Blog,
+        }];
+        file.save(&s.dir).unwrap();
+        let now = Addresses::from_env(&EnvFile::parse(&old_env(&s.dir)), file.mode);
+        let caddyfile = s.dir.join("Caddyfile.split");
+        let clean = std::fs::read_to_string(&caddyfile).unwrap();
+        let before = with_redirects(&clean, &now, &file.old_addresses).unwrap();
+        std::fs::write(&caddyfile, &before).unwrap();
+        let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+        go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&caddyfile).unwrap(), before);
+        assert_eq!(
+            std::fs::read_to_string(s.dir.join(".env")).unwrap(),
+            old_env(&s.dir)
+        );
+        assert!(!cap.out().contains("current addresses"), "{}", cap.out());
+        let unpacked = s.rig.labels().contains(&"unpack");
+        assert_eq!(unpacked, !up_fails);
+        let after = CtlFile::load(&s.dir).unwrap().unwrap();
+        assert_eq!(after.old_addresses, file.old_addresses);
+    }
+}
+
+/// The update has replaced the Caddyfile when it fails: the owner's own comes back as it was,
+/// also when fpostctl cannot take its redirects out of it or add them.
+#[test]
+fn a_failed_update_brings_back_the_owners_caddyfile() {
+    let shared = b"{$PUBLIC_HOST}, {$ADMIN_HOST} {\n\timport /etc/caddy/custom/*.caddy\n}\n";
+    // A line of the owner inside a block that fpostctl wrote.
+    let edited = b"a.test { # fpostctl redirects\n\tlog\n} # fpostctl redirects\n\
+        import /etc/caddy/custom/*.caddy\n";
+    let single = OldAddress {
+        host: "blog.example".into(),
+        role: OldRole::Single,
+    };
+    let cases: [(&[u8], Vec<OldAddress>); 3] = [
+        (shared, vec![single.clone()]),
+        (edited, vec![single]),
+        (edited, Vec::new()),
+    ];
+    for (mine, old) in cases {
+        for up_fails in [true, false] {
+            let health: &[&str] = if up_fails {
+                &[HEALTHY]
+            } else {
+                &[UNHEALTHY, HEALTHY]
+            };
+            let s = setup_with(health, |rig| {
+                rig.fake.on_http(
+                    &format!("{RAW}/v0.4.3/deploy/Caddyfile.split"),
+                    resp(200, "{$PUBLIC_HOST} {\n}\n"),
+                );
+            });
+            if up_fails {
+                s.rig.on(" up -d", fail("port is already allocated"));
+                s.rig.on(" up -d", ok(""));
+            }
+            let mut file = CtlFile::load(&s.dir).unwrap().unwrap();
+            file.old_addresses = old.clone();
+            file.save(&s.dir).unwrap();
+            let caddyfile = s.dir.join("Caddyfile.split");
+            std::fs::write(&caddyfile, mine).unwrap();
+            let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+            go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap_err();
+            assert_eq!(s.rig.labels().contains(&"unpack"), !up_fails);
+            assert_eq!(std::fs::read(&caddyfile).unwrap(), mine, "{old:?}");
+            let warned = cap.out().contains("put back without the redirects");
+            assert_eq!(warned, !old.is_empty(), "{}", cap.out());
+        }
+    }
+}
+
+#[test]
+fn update_speaks_vietnamese() {
+    crate::i18n::set(crate::i18n::Lang::Vi);
+    let s = setup(&[HEALTHY]);
+    let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+    let mut question = String::new();
+    go(&s, &mut ui, false, &args(false, None, None), &mut |_, q| {
+        question = q.to_string();
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(question, "Cập nhật lên 0.4.3 ngay bây giờ?");
+    let out = cap.out();
+    assert!(
+        out.contains("Đã cập nhật xong: 0.4.3 đang chạy · /healthz 200 (14 ms)"),
+        "{out}"
+    );
+    // The release notes are GitHub's own words.
+    assert!(out.contains("\n  Fixes the feed.\n"), "{out}");
+}
+
+#[test]
+fn a_failed_update_is_explained_in_vietnamese() {
+    crate::i18n::set(crate::i18n::Lang::Vi);
+    let s = setup(&[HEALTHY]);
+    s.rig.on("docker pull ", fail("manifest unknown"));
+    let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+    let err = go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "không tải được ghcr.io/featherpost/featherpost:0.4.3 (mã thoát 1: manifest unknown); \
+         chưa có gì thay đổi: 0.4.2 vẫn đang chạy"
+    );
+
+    // The reason comes from another module: it is in the same language.
+    let s = setup(&[UNHEALTHY, HEALTHY]);
+    let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+    let err = go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("(featherpost đang gặp lỗi)."), "{msg}");
+    assert!(!msg.contains("failed"), "{msg}");
+    // The app's own log lines stay as they are.
+    assert!(cap.out().contains("log line 2: migration failed"));
+}
+
+/// The error of an update to 0.4.3 that fails, in Vietnamese; everything is answered with yes.
+fn failure_in_vietnamese(s: &Setup, to: Option<&str>) -> (String, String) {
+    crate::i18n::set(crate::i18n::Lang::Vi);
+    let (mut ui, cap) = Ui::capture(Mode::Plain, true);
+    let err = go(s, &mut ui, false, &args(false, to, None), &mut yes).unwrap_err();
+    (err.to_string(), cap.out())
+}
+
+#[test]
+fn an_automatic_rollback_says_in_vietnamese_what_runs_now() {
+    let s = setup(&[UNHEALTHY, HEALTHY]);
+    let (msg, out) = failure_in_vietnamese(&s, None);
+    assert!(
+        msg.starts_with("cập nhật lên 0.4.3 không thành công (featherpost đang gặp lỗi). "),
+        "{msg}"
+    );
+    assert!(
+        msg.ends_with(&format!(
+            "Đã quay lại bản trước: 0.4.2 đã chạy trở lại với dữ liệu và cấu hình của bản sao lưu \
+             {SNAP}."
+        )),
+        "{msg}"
+    );
+    assert!(
+        out.contains(&format!(
+            "Đang tự động quay lại bản 0.4.2 bằng bản sao lưu {SNAP} vừa tạo ít giây trước."
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_rollback_with_a_silent_host_does_not_say_in_vietnamese_that_the_blog_is_back() {
+    let s = setup(&[HEALTHY]);
+    s.rig
+        .fake
+        .on_http("https://blog.example/healthz", resp(502, ""));
+    let (msg, _) = failure_in_vietnamese(&s, None);
+    assert_eq!(
+        msg,
+        format!(
+            "cập nhật lên 0.4.3 không thành công (kiểm tra blog không đạt: blog.example không trả \
+             lời: 502 (14 ms)). Đã quay lại dữ liệu và cấu hình của bản sao lưu {SNAP}: app đã \
+             chạy tốt trở lại, nhưng blog.example không trả lời: 502 (14 ms)."
+        )
+    );
+}
+
+#[test]
+fn a_failed_automatic_rollback_says_in_vietnamese_what_to_do() {
+    let s = setup(&[UNHEALTHY]);
+    s.rig.on("tar -xzpf", fail("no space left on device"));
+    let (msg, _) = failure_in_vietnamese(&s, None);
+    assert!(
+        msg.contains(
+            "và cũng không tự động quay lại bản trước được, nên blog có thể đang không vào được: \
+             khôi phục không thành công khi giải nén bản sao lưu: lệnh giải nén bị lỗi (mã thoát \
+             1): no space left on device\nKhông có gì bị xóa. Dữ liệu trước đó nằm trong "
+        ),
+        "{msg}"
+    );
+    assert!(
+        msg.contains(". App đang dừng và chưa được bật lại.\nBản sao lưu"),
+        "{msg}"
+    );
+    assert!(
+        msg.ends_with(&format!(
+            "\nBản sao lưu của 0.4.2 nằm trong {}. Hãy chạy `fpostctl rollback` để thử lại; xem \
+             bản nào đang chạy bằng `fpostctl status`.",
+            s.dir.join("snapshots").join(SNAP).display()
+        )),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_failed_snapshot_reads_well_in_the_vietnamese_of_update() {
+    let s = setup(&[HEALTHY]);
+    s.rig.on(" start featherpost", fail("boom"));
+    let (msg, _) = failure_in_vietnamese(&s, None);
+    assert_eq!(
+        msg,
+        "không tạo được bản sao lưu: đã chép xong cơ sở dữ liệu nhưng app không bật lại được: \
+         lệnh docker compose start featherpost bị lỗi (mã thoát 1): boom; chưa cập nhật gì"
+    );
+}
+
+#[test]
+fn an_update_left_unfinished_says_in_vietnamese_what_would_be_lost() {
+    let s = interrupted(&[UNHEALTHY]);
+    let (msg, _) = failure_in_vietnamese(&s, Some("0.4.3"));
+    assert!(
+        msg.starts_with("Lần cập nhật lên 0.4.3 chưa xong và bản mới không chạy tốt: featherpost đang gặp lỗi. Chưa"),
+        "{msg}"
+    );
+    assert!(
+        msg.ends_with(&format!(
+            "Chưa có gì được đưa lại như cũ. Muốn quay lại 0.4.2, hãy chạy `fpostctl rollback`: \
+             lệnh này khôi phục bản sao lưu {FIRST} tạo lúc 2026-12-14 09:00:00 UTC; mọi thứ \
+             thêm hoặc sửa từ lúc đó đến nay sẽ mất."
+        )),
+        "{msg}"
+    );
+}
+
+#[test]
+fn json_is_the_same_in_both_languages() {
+    let json = |lang, dry_run, check| {
+        crate::i18n::set(lang);
+        let s = setup(&[HEALTHY]);
+        let (mut ui, cap) = Ui::capture(Mode::Json, true);
+        go(&s, &mut ui, dry_run, &args(check, None, None), &mut never).unwrap();
+        assert_eq!(crate::i18n::lang(), lang);
+        // The data folder is a new temporary one each time.
+        let out = cap.out().replace(&s.dir.display().to_string(), "DIR");
+        (out, cap.err())
+    };
+    use crate::i18n::Lang::{En, Vi};
+    for (dry_run, check) in [(true, false), (false, true)] {
+        assert_eq!(json(En, dry_run, check).0, json(Vi, dry_run, check).0);
+    }
+    let (out, shown) = json(Vi, true, false);
+    assert!(
+        out.contains("on failure: roll back to the snapshot"),
+        "{out}"
+    );
+    assert!(shown.contains("nếu lỗi: quay lại bản trước"), "{shown}");
+}
+
+#[test]
+fn a_caddyfile_that_is_not_text_is_not_called_missing() {
+    for (lang, want) in [
+        (
+            crate::i18n::Lang::En,
+            "Caddyfile.split: cannot be read: stream did not contain valid UTF-8",
+        ),
+        (
+            crate::i18n::Lang::Vi,
+            "Caddyfile.split: không đọc được: stream did not contain valid UTF-8",
+        ),
+    ] {
+        crate::i18n::set(lang);
+        let s = setup(&[HEALTHY]);
+        std::fs::write(s.dir.join("Caddyfile.split"), b"# caf\xff\n").unwrap();
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+        let err = go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(want), "{msg}");
+        assert!(!msg.contains("fpostctl init"), "{msg}");
     }
 }

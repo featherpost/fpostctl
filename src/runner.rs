@@ -1,10 +1,13 @@
 //! Every effect on the outside world (processes, HTTP, DNS, the clock) goes through `Runner`,
 //! so flows are tested with a scripted fake and never need Docker or the network.
 
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 /// A program and its arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +63,9 @@ pub trait Runner {
         url: &str,
         host_header: Option<&str>,
     ) -> std::result::Result<HttpResp, String>;
+    /// GET over HTTPS as [`Runner::http_get`] does, but from this machine, whatever the name's
+    /// DNS says. The certificate is checked for the name all the same.
+    fn http_get_here(&self, url: &str) -> std::result::Result<HttpResp, String>;
     /// The bytes at an HTTPS URL, at most `max` of them; any answer but 200 is an error.
     fn download(&self, url: &str, max: u64) -> std::result::Result<Vec<u8>, String>;
     /// Resolve a host name to addresses (empty when it does not resolve).
@@ -91,6 +97,14 @@ const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn agent(verify: bool, https_only: bool, timeout: Duration) -> ureq::Agent {
+    config(verify, https_only, timeout).build().into()
+}
+
+fn config(
+    verify: bool,
+    https_only: bool,
+    timeout: Duration,
+) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let tls = ureq::tls::TlsConfig::builder()
@@ -103,8 +117,54 @@ fn agent(verify: bool, https_only: bool, timeout: Duration) -> ureq::Agent {
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .user_agent(concat!("fpostctl/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into()
+}
+
+/// Leads every name to this machine.
+#[derive(Debug)]
+struct Here;
+
+impl Resolver for Here {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        _: &ureq::config::Config,
+        _: NextTimeout,
+    ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+        let port = uri.port_u16().unwrap_or(443);
+        let mut found = self.empty();
+        found.push((Ipv4Addr::LOCALHOST, port).into());
+        Ok(found)
+    }
+}
+
+/// Why there was no answer, in words for the person.
+fn no_answer(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::Timeout(_) => t!(
+            en: "no answer within {} seconds",
+            vi: "không trả lời trong {} giây",
+            PAGE_TIMEOUT.as_secs()
+        ),
+        other => other.to_string(),
+    }
+}
+
+/// Sends `req`, which started at `started`.
+fn answer(
+    req: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+    started: Instant,
+) -> std::result::Result<HttpResp, String> {
+    let mut resp = req.call().map_err(|e| no_answer(&e))?;
+    let status = resp.status().as_u16();
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| no_answer(&e))?;
+    Ok(HttpResp {
+        status,
+        body,
+        millis: started.elapsed().as_millis() as u64,
+    })
 }
 
 impl Runner for SystemRunner {
@@ -135,17 +195,20 @@ impl Runner for SystemRunner {
         if let Some(h) = host_header {
             req = req.header("Host", h);
         }
-        let mut resp = req.call().map_err(|e| e.to_string())?;
-        let status = resp.status().as_u16();
-        let body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| e.to_string())?;
-        Ok(HttpResp {
-            status,
-            body,
-            millis: started.elapsed().as_millis() as u64,
-        })
+        answer(req, started)
+    }
+
+    fn http_get_here(&self, url: &str) -> std::result::Result<HttpResp, String> {
+        let started = Instant::now();
+        let agent = ureq::Agent::with_parts(
+            // A proxy would look the name up itself.
+            config(!local_https(url), true, PAGE_TIMEOUT)
+                .proxy(None)
+                .build(),
+            DefaultConnector::default(),
+            Here,
+        );
+        answer(agent.get(url), started)
     }
 
     fn download(&self, url: &str, max: u64) -> std::result::Result<Vec<u8>, String> {
@@ -154,7 +217,11 @@ impl Runner for SystemRunner {
             .call()
             .map_err(|e| e.to_string())?;
         if resp.status().as_u16() != 200 {
-            return Err(format!("HTTP {}", resp.status().as_u16()));
+            return Err(t!(
+                en: "HTTP {}",
+                vi: "máy chủ trả lời HTTP {}",
+                resp.status().as_u16()
+            ));
         }
         resp.body_mut()
             .with_config()
@@ -191,11 +258,13 @@ pub mod fake {
     pub struct FakeRunner {
         scripts: RefCell<Vec<(String, Vec<Out>)>>,
         http: RefCell<Vec<HttpScript>>,
-        dns: RefCell<HashMap<String, Vec<IpAddr>>>,
+        dns: RefCell<HashMap<String, Vec<Vec<IpAddr>>>>,
         calls: RefCell<Vec<String>>,
         clock: RefCell<jiff::Timestamp>,
         /// Docker runs where the host folders are not shared (a VM): helpers write nothing here.
         unshared: std::cell::Cell<bool>,
+        /// Programs that are not on this machine.
+        absent: RefCell<Vec<String>>,
     }
 
     impl Default for FakeRunner {
@@ -213,6 +282,7 @@ pub mod fake {
                 calls: RefCell::new(Vec::new()),
                 clock: RefCell::new("2026-12-14T11:45:00Z".parse().unwrap()),
                 unshared: std::cell::Cell::new(false),
+                absent: RefCell::new(Vec::new()),
             }
         }
 
@@ -236,13 +306,23 @@ pub mod fake {
         }
 
         pub fn on_resolve(&self, host: &str, ips: Vec<IpAddr>) {
-            self.dns.borrow_mut().insert(host.to_string(), ips);
+            self.on_resolve_then(host, vec![ips]);
+        }
+
+        /// The addresses of `host`, one answer after the other; the last one repeats.
+        pub fn on_resolve_then(&self, host: &str, answers: Vec<Vec<IpAddr>>) {
+            self.dns.borrow_mut().insert(host.to_string(), answers);
         }
 
         /// Docker in a VM that does not share the host folders: a helper's `mv /out/…` leaves
         /// nothing in the mounted folder.
         pub fn unshared(&self) {
             self.unshared.set(true);
+        }
+
+        /// Running `program` fails as it does when no such file is in `PATH`.
+        pub fn absent(&self, program: &str) {
+            self.absent.borrow_mut().push(program.to_string());
         }
 
         /// Every call so far, one line each.
@@ -293,6 +373,9 @@ pub mod fake {
         fn run(&self, cmd: &Cmd) -> std::io::Result<Out> {
             let line = cmd.line();
             self.calls.borrow_mut().push(line.clone());
+            if self.absent.borrow().contains(&cmd.program) {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
             let out = next(&mut self.scripts.borrow_mut(), &line).unwrap_or(Out {
                 code: 127,
                 stdout: String::new(),
@@ -322,13 +405,24 @@ pub mod fake {
                 .unwrap_or_else(|| Err(format!("fake: no script for {url}")))
         }
 
+        /// Scripted as `here URL`.
+        fn http_get_here(&self, url: &str) -> std::result::Result<HttpResp, String> {
+            self.calls.borrow_mut().push(format!("GET {url} (here)"));
+            next(&mut self.http.borrow_mut(), &format!("here {url}"))
+                .unwrap_or_else(|| Err(format!("fake: no script for here {url}")))
+        }
+
         fn download(&self, url: &str, _max: u64) -> std::result::Result<Vec<u8>, String> {
             self.http_get(url, None).map(|r| r.body.into_bytes())
         }
 
         fn resolve(&self, host: &str) -> Vec<IpAddr> {
             self.calls.borrow_mut().push(format!("resolve {host}"));
-            self.dns.borrow().get(host).cloned().unwrap_or_default()
+            match self.dns.borrow_mut().get_mut(host) {
+                Some(answers) if answers.len() > 1 => answers.remove(0),
+                Some(answers) => answers.first().cloned().unwrap_or_default(),
+                None => Vec::new(),
+            }
         }
 
         fn now(&self) -> jiff::Timestamp {

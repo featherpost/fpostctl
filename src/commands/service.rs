@@ -4,7 +4,7 @@
 
 use serde_json::json;
 
-use super::{Ctx, data_path, human_bytes, read_env};
+use super::{Ctx, data_path, human_bytes, read_env, refuse_unreadable_env};
 use crate::docker::{APP, Compose};
 use crate::error::{CtlError, Result};
 use crate::snapshot;
@@ -21,12 +21,17 @@ const RECREATE: &[&str] = &["up", "-d", "--force-recreate"];
 const MANUAL: &str = "manual";
 
 fn load(ctx: &Ctx) -> Result<CtlFile> {
-    state::require(&ctx.dir)
+    let file = state::require(&ctx.dir)?;
+    refuse_unreadable_env(&ctx.dir)?;
+    Ok(file)
 }
 
 /// Print the commands a dry run would execute.
 fn plan(ctx: &mut Ctx, lines: &[String]) {
-    ctx.ui.info("dry run: nothing is changed. Would run:");
+    ctx.ui.info(&t!(
+        en: "dry run: nothing is changed. Would run:",
+        vi: "chạy thử: không có gì thay đổi. Khi chạy thật sẽ làm:"
+    ));
     for l in lines {
         ctx.ui.info(&format!("  {l}"));
     }
@@ -35,11 +40,17 @@ fn plan(ctx: &mut Ctx, lines: &[String]) {
 fn restart_plan(c: &Compose, verb: &[&str]) -> Vec<String> {
     let mut rest = verb.to_vec();
     rest.push(APP);
-    vec![c.cmd(&rest).line(), format!("wait until {APP} is healthy")]
+    vec![
+        c.cmd(&rest).line(),
+        t!(en: "wait until {APP} is healthy", vi: "chờ {APP} chạy tốt"),
+    ]
 }
 
 pub fn start(ctx: &mut Ctx) -> Result<()> {
     load(ctx)?;
+    if let Some(w) = state::unfinished_change(&ctx.dir) {
+        ctx.ui.warn(&w);
+    }
     let c = Compose::new(ctx.r, &ctx.dir);
     if ctx.dry_run {
         plan(ctx, &restart_plan(&c, &["up", "-d"]));
@@ -47,7 +58,8 @@ pub fn start(ctx: &mut Ctx) -> Result<()> {
     }
     c.up_service(APP)?;
     c.wait_healthy(APP, ctx.ui)?;
-    ctx.ui.outro_ok("The server is running");
+    ctx.ui
+        .outro_ok(&t!(en: "The server is running", vi: "App đang chạy"));
     Ok(())
 }
 
@@ -58,20 +70,26 @@ pub fn stop(ctx: &mut Ctx) -> Result<()> {
         plan(ctx, &[c.cmd(&["stop", APP]).line()]);
         return Ok(());
     }
-    if !ctx
-        .ui
-        .confirm("Stop the server? The blog goes offline.", false)?
-    {
-        ctx.ui.info("Nothing stopped.");
+    let question = t!(
+        en: "Stop the server? The blog goes offline.",
+        vi: "Dừng app? Sẽ không ai vào được blog."
+    );
+    if !ctx.ui.confirm(&question, false)? {
+        ctx.ui
+            .info(&t!(en: "Nothing stopped.", vi: "Chưa dừng gì cả."));
         return Ok(());
     }
     c.stop(APP)?;
-    ctx.ui.outro_ok("The server is stopped");
+    ctx.ui
+        .outro_ok(&t!(en: "The server is stopped", vi: "App đã dừng"));
     Ok(())
 }
 
 pub fn restart(ctx: &mut Ctx) -> Result<()> {
     load(ctx)?;
+    if let Some(w) = state::unfinished_change(&ctx.dir) {
+        ctx.ui.warn(&w);
+    }
     let c = Compose::new(ctx.r, &ctx.dir);
     if ctx.dry_run {
         plan(ctx, &restart_plan(&c, RECREATE));
@@ -79,7 +97,8 @@ pub fn restart(ctx: &mut Ctx) -> Result<()> {
     }
     c.recreate(APP)?;
     c.wait_healthy(APP, ctx.ui)?;
-    ctx.ui.outro_ok("The server is running");
+    ctx.ui
+        .outro_ok(&t!(en: "The server is running", vi: "App đang chạy"));
     Ok(())
 }
 
@@ -89,11 +108,13 @@ pub fn logs(
     errors: bool,
     since: Option<&str>,
     caddy: bool,
+    all: bool,
 ) -> Result<()> {
     if errors && follow {
-        return Err(CtlError::Usage(
-            "--errors cannot be combined with --follow".into(),
-        ));
+        return Err(CtlError::Usage(t!(
+            en: "--errors cannot be combined with --follow",
+            vi: "không dùng được --errors cùng với --follow"
+        )));
     }
     load(ctx)?;
     let mut args: Vec<String> = Vec::new();
@@ -108,7 +129,7 @@ pub fn logs(
         args.push(s.to_string());
     }
     args.push("--tail".into());
-    args.push(LOG_TAIL.into());
+    args.push(if all { "all" } else { LOG_TAIL }.into());
     args.push(if caddy { "caddy" } else { APP }.into());
 
     let c = Compose::new(ctx.r, &ctx.dir);
@@ -118,8 +139,9 @@ pub fn logs(
         return if code == 0 || (follow && matches!(code, -1 | 130)) {
             Ok(())
         } else {
-            Err(CtlError::Failed(format!(
-                "docker compose logs failed (exit {code})"
+            Err(CtlError::Failed(t!(
+                en: "docker compose logs failed (exit {code})",
+                vi: "lệnh docker compose logs bị lỗi (mã thoát {code})"
             )))
         };
     }
@@ -127,8 +149,9 @@ pub fn logs(
     rest.extend(args.iter().map(String::as_str));
     let out = ctx.r.run(&c.cmd(&rest))?;
     if out.code != 0 {
-        return Err(CtlError::Failed(format!(
-            "docker compose logs failed (exit {}): {}",
+        return Err(CtlError::Failed(t!(
+            en: "docker compose logs failed (exit {}): {}",
+            vi: "lệnh docker compose logs bị lỗi (mã thoát {}): {}",
             out.code,
             out.stderr.trim()
         )));
@@ -163,15 +186,20 @@ pub fn snapshot(ctx: &mut Ctx) -> Result<()> {
         plan(
             ctx,
             &[
-                format!(
-                    "copy the media, pages and themes of {} to snapshots/",
+                t!(
+                    en: "copy the media, pages and themes of {} to snapshots/",
+                    vi: "chép media, pages và themes trong {} vào snapshots/",
                     data.display()
                 ),
                 c.cmd(&["stop", APP]).line(),
-                "copy the database".to_string(),
+                t!(en: "copy the database", vi: "chép cơ sở dữ liệu"),
                 c.cmd(&["start", APP]).line(),
-                "copy the configuration".to_string(),
-                format!("remove snapshots beyond the newest {}", file.keep_snapshots),
+                t!(en: "copy the configuration", vi: "chép cấu hình"),
+                t!(
+                    en: "remove snapshots beyond the newest {}",
+                    vi: "chỉ giữ {} bản sao lưu mới nhất, xóa các bản cũ hơn",
+                    file.keep_snapshots
+                ),
             ],
         );
         return Ok(());
@@ -179,8 +207,9 @@ pub fn snapshot(ctx: &mut Ctx) -> Result<()> {
     let need = snapshot::bytes_to_copy(ctx.r, &data)?;
     let free = snapshot::free_bytes(ctx.r, &ctx.dir)?;
     if free < need + SNAPSHOT_HEADROOM {
-        return Err(CtlError::Failed(format!(
-            "not enough free disk space: {} free, a snapshot needs {} plus 1.0 GiB",
+        return Err(CtlError::Failed(t!(
+            en: "not enough free disk space: {} free, a snapshot needs {} plus 1.0 GiB",
+            vi: "ổ đĩa không đủ chỗ: còn trống {}, một bản sao lưu cần {} cộng thêm 1.0 GiB",
             human_bytes(free),
             human_bytes(need)
         )));
@@ -200,10 +229,14 @@ pub fn snapshot(ctx: &mut Ctx) -> Result<()> {
         return Ok(());
     }
     for name in &removed {
-        ctx.ui.info(&format!("Removed old snapshot {name}"));
+        ctx.ui.info(&t!(
+            en: "Removed old snapshot {name}",
+            vi: "Đã xóa bản sao lưu cũ {name}"
+        ));
     }
-    ctx.ui.outro_ok(&format!(
-        "Snapshot {} ({})",
+    ctx.ui.outro_ok(&t!(
+        en: "Snapshot {} ({})",
+        vi: "Đã tạo bản sao lưu {} ({})",
         snap.name,
         human_bytes(snap.bytes)
     ));
@@ -228,7 +261,8 @@ pub fn snapshots(ctx: &mut Ctx, remove_aside: bool) -> Result<()> {
         return Ok(());
     }
     if list.is_empty() {
-        ctx.ui.info("No snapshots yet.");
+        ctx.ui
+            .info(&t!(en: "No snapshots yet.", vi: "Chưa có bản sao lưu nào."));
     }
     for s in &list {
         ctx.ui
@@ -245,24 +279,32 @@ fn remove_moved_aside(ctx: &mut Ctx) -> Result<()> {
         if ctx.ui.mode == Mode::Json {
             ctx.ui.json(&json!({ "removed": [] }));
         } else {
-            ctx.ui.info("No data moved aside: nothing to remove.");
+            ctx.ui.info(&t!(
+                en: "No data moved aside: nothing to remove.",
+                vi: "Không có dữ liệu cũ nào được cất riêng: không có gì để xóa."
+            ));
         }
         return Ok(());
     }
     if ctx.dry_run {
-        ctx.ui.info("dry run: nothing is changed. Would remove:");
+        ctx.ui.info(&t!(
+            en: "dry run: nothing is changed. Would remove:",
+            vi: "chạy thử: không có gì thay đổi. Khi chạy thật sẽ xóa:"
+        ));
         for n in &names {
             ctx.ui.info(&format!("  {n}"));
         }
         return Ok(());
     }
-    let question = format!(
-        "Remove {} folder(s) of data a restore moved aside? It cannot be brought back:\n  {}",
+    let question = t!(
+        en: "Remove {} folder(s) of data a restore moved aside? It cannot be brought back:\n  {}",
+        vi: "Xóa {} thư mục dữ liệu cũ đã cất riêng khi khôi phục? Xóa rồi không lấy lại được:\n  {}",
         aside.len(),
         names.join("\n  ")
     );
     if !ctx.ui.confirm(&question, false)? {
-        ctx.ui.info("Nothing removed.");
+        ctx.ui
+            .info(&t!(en: "Nothing removed.", vi: "Chưa xóa gì cả."));
         return Ok(());
     }
     let mut removed = Vec::new();
@@ -274,7 +316,7 @@ fn remove_moved_aside(ctx: &mut Ctx) -> Result<()> {
         ctx.ui.json(&json!({ "removed": removed }));
     } else {
         ctx.ui
-            .outro_ok(&format!("Removed {} folder(s)", removed.len()));
+            .outro_ok(&t!(en: "Removed {} folder(s)", vi: "Đã xóa {} thư mục", removed.len()));
     }
     Ok(())
 }
@@ -282,7 +324,7 @@ fn remove_moved_aside(ctx: &mut Ctx) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::testutil::deployment;
+    use crate::commands::testutil::{deployment, same_json};
     use crate::runner::Out;
     use crate::runner::fake::FakeRunner;
     use crate::ui::{Mode, Ui};
@@ -353,6 +395,7 @@ mod tests {
             true,
             None,
             false,
+            false,
         )
         .unwrap_err();
         assert!(matches!(err, CtlError::Usage(_)), "{err}");
@@ -376,6 +419,7 @@ mod tests {
             false,
             Some("1h"),
             true,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -385,6 +429,22 @@ mod tests {
                 dir.display()
             )]
         );
+    }
+
+    #[test]
+    fn all_logs_have_no_limit() {
+        let (_t, dir) = deployment(5);
+        let r = FakeRunner::new();
+        r.on("docker", ok(""));
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+        let ctx = &mut Ctx {
+            dir,
+            r: &r,
+            ui: &mut ui,
+            dry_run: false,
+        };
+        logs(ctx, false, false, None, false, true).unwrap();
+        assert!(r.calls()[0].ends_with("logs --tail all featherpost"));
     }
 
     fn followed(code: i32) -> Result<()> {
@@ -409,6 +469,7 @@ mod tests {
             true,
             false,
             None,
+            false,
             false,
         )
     }
@@ -437,6 +498,7 @@ mod tests {
             false,
             true,
             None,
+            false,
             false,
         )
         .unwrap();
@@ -724,5 +786,94 @@ mod tests {
             "{calls:?}"
         );
         assert!(cap.out().contains("Removed 1 folder(s)"), "{}", cap.out());
+    }
+
+    /// Docker with room for a snapshot.
+    fn roomy() -> FakeRunner {
+        let r = FakeRunner::new();
+        r.on("docker run", ok("1024\n"));
+        r.on("docker run", ok("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 1 1 41943040 1% /s\n"));
+        r.on("docker run", ok(""));
+        r.on("docker compose", ok(""));
+        r
+    }
+
+    #[test]
+    fn json_is_the_same_in_both_languages() {
+        let json = |dir: &std::path::Path, command: &dyn Fn(&mut Ctx) -> Result<()>| {
+            let r = roomy();
+            let (mut ui, cap) = Ui::capture(Mode::Json, true);
+            command(&mut Ctx {
+                dir: dir.to_path_buf(),
+                r: &r,
+                ui: &mut ui,
+                dry_run: false,
+            })
+            .unwrap();
+            cap.out()
+        };
+        let out = same_json(|| {
+            let (_t, dir) = deployment(1);
+            make_snapshot(&dir, "20261201-000000-manual");
+            make_snapshot(&dir, "20261202-000000-manual");
+            json(&dir, &snapshot)
+        });
+        assert!(
+            out.contains("\"removed\":[\"20261201-000000-manual\"]"),
+            "{out}"
+        );
+
+        let (_t, dir) = deployment(5);
+        let empty = same_json(|| json(&dir, &|ctx| snapshots(ctx, false)));
+        assert_eq!(empty, "[]\n");
+        let empty = same_json(|| json(&dir, &|ctx| snapshots(ctx, true)));
+        assert_eq!(empty, "{\"removed\":[]}\n");
+        make_snapshot(&dir, "20261201-000000-manual");
+        std::fs::create_dir_all(dir.join("snapshots/20261202-000000-before-restore/data")).unwrap();
+        let out = same_json(|| json(&dir, &|ctx| snapshots(ctx, false)));
+        assert!(out.contains("\"reason\":\"manual\""), "{out}");
+        let out = same_json(|| json(&dir, &|ctx| snapshots(ctx, true)));
+        assert!(out.contains("20261202-000000-before-restore"), "{out}");
+    }
+
+    #[test]
+    fn the_everyday_commands_speak_vietnamese() {
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        let (_t, dir) = deployment(1);
+        make_snapshot(&dir, "20261201-000000-manual");
+        make_snapshot(&dir, "20261202-000000-manual");
+        let said = |dry_run: bool, r: &FakeRunner, command: &dyn Fn(&mut Ctx) -> Result<()>| {
+            let (mut ui, cap) = Ui::capture(Mode::Plain, true);
+            command(&mut Ctx {
+                dir: dir.clone(),
+                r,
+                ui: &mut ui,
+                dry_run,
+            })
+            .unwrap();
+            cap.out()
+        };
+        let healthy = FakeRunner::new();
+        healthy.on("docker", ok(HEALTHY));
+        assert!(said(false, &healthy, &start).ends_with("ok: App đang chạy\n"));
+        assert!(said(false, &healthy, &restart).ends_with("ok: App đang chạy\n"));
+        assert_eq!(said(false, &healthy, &stop), "ok: App đã dừng\n");
+        let plan = said(true, &healthy, &snapshot);
+        for want in [
+            "chạy thử: không có gì thay đổi. Khi chạy thật sẽ làm:\n",
+            "chép cơ sở dữ liệu\n",
+            "chỉ giữ 1 bản sao lưu mới nhất, xóa các bản cũ hơn\n",
+        ] {
+            assert!(plan.contains(want), "{plan}");
+        }
+        let out = said(false, &roomy(), &snapshot);
+        assert!(
+            out.contains("Đã xóa bản sao lưu cũ 20261201-000000-manual\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("ok: Đã tạo bản sao lưu 20261214-114500-manual ("),
+            "{out}"
+        );
     }
 }

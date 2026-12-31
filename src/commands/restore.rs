@@ -2,12 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Ctx, data_path, read_env, rollback};
+use super::{Ctx, data_path, read_env, refuse_unreadable_env, rollback};
 use crate::docker::{APP, Compose};
 use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
 use crate::runner::Cmd;
-use crate::snapshot::{self, Snapshot};
+use crate::shown;
+use crate::snapshot::{self, Fallback, Snapshot};
 use crate::state;
 use crate::ui::Ui;
 
@@ -42,15 +43,18 @@ pub fn run(
     let given = [snapshot.is_some(), file.is_some(), from.is_some()];
     // `--from` with `--file` would be two sources; a snapshot name excludes both.
     if given[0] && (given[1] || given[2]) || given[1] && given[2] {
-        return Err(CtlError::Usage(
-            "give one of a snapshot name, --file or --from".into(),
-        ));
+        return Err(CtlError::Usage(t!(
+            en: "give one of a snapshot name, --file or --from",
+            vi: "chỉ dùng một trong ba: tên bản sao lưu, --file hoặc --from"
+        )));
     }
     if let Some(f) = &from {
         check_from(f)?;
     }
     let file = file.map(|f| existing_file(&f)).transpose()?;
     state::require(&ctx.dir)?;
+    refuse_unreadable_env(&ctx.dir)?;
+    state::refuse_unfinished_change(&ctx.dir)?;
 
     let source = match (snapshot, file, from) {
         (Some(name), _, _) => Source::Snapshot(find_snapshot(&ctx.dir, &name)?),
@@ -68,8 +72,9 @@ fn check_from(from: &str) -> Result<()> {
     if OFFSITE.contains(&from) {
         Ok(())
     } else {
-        Err(CtlError::Usage(format!(
-            "--from must be drive or s3, not {from}"
+        Err(CtlError::Usage(t!(
+            en: "--from must be drive or s3, not {from}",
+            vi: "--from phải là drive hoặc s3, không phải {from}"
         )))
     }
 }
@@ -77,7 +82,11 @@ fn check_from(from: &str) -> Result<()> {
 /// An absolute path to a file that exists.
 fn existing_file(path: &Path) -> Result<PathBuf> {
     if !path.is_file() {
-        return Err(CtlError::Usage(format!("{} is not a file", path.display())));
+        return Err(CtlError::Usage(t!(
+            en: "{} is not a file",
+            vi: "{} không phải là tệp",
+            path.display()
+        )));
     }
     std::path::absolute(path).map_err(CtlError::from)
 }
@@ -87,8 +96,10 @@ fn find_snapshot(dir: &Path, name: &str) -> Result<Snapshot> {
         .into_iter()
         .find(|s| s.name == name)
         .ok_or_else(|| {
-            CtlError::Failed(format!(
-                "no snapshot named {name}; `fpostctl snapshots` lists them"
+            CtlError::Failed(t!(
+                en: "no snapshot named {name}; `{snapshots}` lists them",
+                vi: "không có bản sao lưu tên {name}; xem danh sách bằng `{snapshots}`",
+                snapshots = shown::command("snapshots")
             ))
         })
 }
@@ -100,27 +111,43 @@ fn choose(ctx: &mut Ctx) -> Result<Source> {
         .map(|s| {
             (
                 Choice::Snapshot(s.name.clone()),
-                format!("Snapshot {}", pretty_time(&s.name)),
+                t!(en: "Snapshot {}", vi: "Bản sao lưu {}", pretty_time(&s.name)),
             )
         })
         .collect();
-    items.push((Choice::Offsite, "An off-site backup (Drive or S3)".into()));
-    items.push((Choice::Zip, "An export zip".into()));
-    match ctx.ui.select("Restore from", &items)? {
+    items.push((
+        Choice::Offsite,
+        t!(
+            en: "An off-site backup (Drive or S3)",
+            vi: "Bản sao lưu ở nơi khác (Drive hoặc S3)"
+        ),
+    ));
+    items.push((
+        Choice::Zip,
+        t!(en: "An export zip", vi: "Tệp zip đã xuất từ blog"),
+    ));
+    let prompt = t!(en: "Restore from", vi: "Khôi phục từ");
+    match ctx.ui.select(&prompt, &items)? {
         Choice::Snapshot(name) => Ok(Source::Snapshot(find_snapshot(&ctx.dir, &name)?)),
         Choice::Offsite => {
             let places: Vec<(String, String)> = [("drive", "Google Drive"), ("s3", "S3")]
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
-            Ok(Source::Offsite(
-                ctx.ui.select("Which off-site backup", &places)?,
-            ))
+            let prompt = t!(
+                en: "Which off-site backup",
+                vi: "Bản sao lưu nằm ở đâu"
+            );
+            Ok(Source::Offsite(ctx.ui.select(&prompt, &places)?))
         }
         Choice::Zip => {
-            let path = ctx.ui.input("Path of the export zip", None, |s| {
+            let prompt = t!(
+                en: "Path of the export zip",
+                vi: "Đường dẫn tới tệp zip đã xuất từ blog"
+            );
+            let path = ctx.ui.input(&prompt, None, |s| {
                 if s.trim().is_empty() {
-                    Err("enter a path".into())
+                    Err(t!(en: "enter a path", vi: "hãy nhập đường dẫn"))
                 } else {
                     Ok(())
                 }
@@ -164,9 +191,13 @@ fn local_with(
 ) -> Result<()> {
     if ctx.dry_run {
         let data = data_path(&read_env(&ctx.dir)?, &ctx.dir);
-        ctx.ui.info("dry run: nothing is changed. Would run:");
+        let mode = state::require(&ctx.dir)?.mode;
+        ctx.ui.info(&t!(
+            en: "dry run: nothing is changed. Would run:",
+            vi: "chạy thử: không có gì thay đổi. Khi chạy thật sẽ làm:"
+        ));
         let c = Compose::new(ctx.r, &ctx.dir);
-        for l in rollback::put_back_plan(&c, &data, &snap.name) {
+        for l in rollback::put_back_plan(&c, &data, snap, &ctx.dir, mode)? {
             ctx.ui.info(&format!("  {l}"));
         }
         return Ok(());
@@ -177,23 +208,41 @@ fn local_with(
     let time = pretty_time(&snap.name);
     let time = time.split_once(" (").map_or(time.as_str(), |(t, _)| t);
     let label = version.clone().unwrap_or_else(|| snap.name.clone());
-    let question = format!(
-        "Restore the snapshot of {time}? .env, docker-compose.yml and the Caddyfile go back to \
-         how they were at {time}{}. Everything written since then (posts, images, settings) \
-         will be lost.",
-        version
-            .map(|v| format!(" (version {v})"))
-            .unwrap_or_default()
+    let then = match version {
+        Some(v) => t!(en: "{time} (version {v})", vi: "{time} (bản {v})"),
+        None => time.to_string(),
+    };
+    let question = t!(
+        en: "Restore the snapshot of {time}? .env, docker-compose.yml and the Caddyfile go back to \
+             how they were at {then}. Everything written since then (posts, images, settings) \
+             will be lost.",
+        vi: "Khôi phục bản sao lưu tạo lúc {time}? .env, docker-compose.yml và Caddyfile sẽ trở lại \
+             như lúc {then}. Mọi thứ thêm hoặc sửa từ lúc đó đến nay (bài viết, ảnh, cài đặt) sẽ mất."
     );
+    let question = question + &rollback::addresses_stay(ctx, snap, state::require(&ctx.dir)?.mode)?;
     if !confirm(ctx.ui, &question)? {
-        ctx.ui.info("Nothing restored.");
+        ctx.ui
+            .info(&t!(en: "Nothing restored.", vi: "Chưa khôi phục gì."));
         return Ok(());
     }
-    let bad = rollback::put_back_snapshot(ctx, snap, &label, rollback::After::Restore)?;
+    let bad = rollback::put_back_snapshot(
+        ctx,
+        snap,
+        &label,
+        rollback::After::Restore,
+        Fallback::Current,
+    )?;
     if let Some(bad) = bad {
-        ctx.ui.warn(&format!("the app is healthy again, but {bad}"));
+        ctx.ui.warn(&t!(
+            en: "the app is healthy again, but {bad}",
+            vi: "app đã chạy tốt trở lại, nhưng {bad}"
+        ));
     }
-    ctx.ui.outro_ok(&format!("Restored snapshot {}", snap.name));
+    ctx.ui.outro_ok(&t!(
+        en: "Restored snapshot {}",
+        vi: "Đã khôi phục bản sao lưu {}",
+        snap.name
+    ));
     Ok(())
 }
 
@@ -235,7 +284,10 @@ fn restore_cmd(c: &Compose, mount: &Option<PathBuf>, flags: &[&str], src: &[Stri
 fn remote(ctx: &mut Ctx, source: &Source) -> Result<()> {
     remote_with(ctx, source, &mut |ui| {
         ui.confirm(
-            "This replaces the blog's data with the backup. The current data is kept in pre-restore-<time> inside the data folder.",
+            &t!(
+                en: "This replaces the blog's data with the backup. The current data is kept in pre-restore-<time> inside the data folder.",
+                vi: "Việc này thay dữ liệu của blog bằng dữ liệu trong bản sao lưu. Dữ liệu hiện tại được giữ trong pre-restore-<time> ở thư mục dữ liệu."
+            ),
             false,
         )
     })
@@ -252,13 +304,16 @@ fn remote_with(
     let check = restore_cmd(&c, &mount, &["--check"], &src);
     let real = restore_cmd(&c, &mount, &["--force"], &src);
     if ctx.dry_run {
-        ctx.ui.info("dry run: nothing is changed. Would run:");
+        ctx.ui.info(&t!(
+            en: "dry run: nothing is changed. Would run:",
+            vi: "chạy thử: không có gì thay đổi. Khi chạy thật sẽ làm:"
+        ));
         for l in [
             c.cmd(&["stop", APP]).line(),
             check.line(),
             real.line(),
             c.cmd(&["start", APP]).line(),
-            format!("wait until {APP} is healthy"),
+            t!(en: "wait until {APP} is healthy", vi: "chờ {APP} chạy tốt"),
         ] {
             ctx.ui.info(&format!("  {l}"));
         }
@@ -269,36 +324,49 @@ fn remote_with(
     ctx.ui.require_confirmable()?;
 
     if let Err(e) = c.stop(APP) {
-        let state = match c.start(APP) {
-            Ok(()) => "the server is running".to_string(),
-            Err(_) => "the server may be stopped".to_string(),
-        };
-        return Err(CtlError::Failed(format!(
-            "could not stop the server: {e}; {state}"
-        )));
+        return Err(CtlError::Failed(match c.start(APP) {
+            Ok(()) => t!(
+                en: "could not stop the server: {e}; the server is running",
+                vi: "không dừng được app: {e}; app đang chạy"
+            ),
+            Err(_) => t!(
+                en: "could not stop the server: {e}; the server may be stopped",
+                vi: "không dừng được app: {e}; app có thể đang dừng"
+            ),
+        }));
     }
     // The server is down from here; every way out starts it again.
     let again = |c: &Compose| {
         c.start(APP)
             .err()
-            .map(|e| format!(" The server could not be started again: {e}"))
+            .map(|e| {
+                t!(
+                    en: " The server could not be started again: {e}",
+                    vi: " Không bật lại được app: {e}"
+                )
+            })
             .unwrap_or_default()
     };
 
-    ctx.ui.info("Checking the backup...");
+    ctx.ui.info(&t!(
+        en: "Checking the backup...",
+        vi: "Đang kiểm tra bản sao lưu..."
+    ));
     let code = match c.r.run_attached(&check) {
         Ok(code) => code,
         Err(e) => {
             let extra = again(&c);
-            return Err(CtlError::Failed(format!(
-                "cannot run the check: {e}.{extra}"
+            return Err(CtlError::Failed(t!(
+                en: "cannot run the check: {e}.{extra}",
+                vi: "không chạy được bước kiểm tra: {e}.{extra}"
             )));
         }
     };
     if code != 0 {
         let extra = again(&c);
-        return Err(CtlError::Failed(format!(
-            "the backup check failed (exit {code}); nothing was changed.{extra}"
+        return Err(CtlError::Failed(t!(
+            en: "the backup check failed (exit {code}); nothing was changed.{extra}",
+            vi: "kiểm tra bản sao lưu không đạt (mã thoát {code}); chưa có gì thay đổi.{extra}"
         )));
     }
 
@@ -308,19 +376,22 @@ fn remote_with(
         Ok(false) => {
             return match c.start(APP) {
                 Ok(()) => {
-                    ctx.ui.info("Nothing restored.");
+                    ctx.ui
+                        .info(&t!(en: "Nothing restored.", vi: "Chưa khôi phục gì."));
                     Ok(())
                 }
-                Err(e) => Err(CtlError::Failed(format!(
-                    "Nothing restored. The server is stopped: could not start it again: {e}"
+                Err(e) => Err(CtlError::Failed(t!(
+                    en: "Nothing restored. The server is stopped: could not start it again: {e}",
+                    vi: "Chưa khôi phục gì. App đang dừng: không bật lại được: {e}"
                 ))),
             };
         }
         Err(e) => {
             return Err(match c.start(APP) {
                 Ok(()) => e,
-                Err(s) => CtlError::Failed(format!(
-                    "{e}. The server is stopped: could not start it again: {s}"
+                Err(s) => CtlError::Failed(t!(
+                    en: "{e}. The server is stopped: could not start it again: {s}",
+                    vi: "{e}. App đang dừng: không bật lại được: {s}"
                 )),
             });
         }
@@ -331,23 +402,29 @@ fn remote_with(
         Ok(0) => {}
         other => {
             let said = match other {
-                Ok(code) => format!("exit {code}"),
+                Ok(code) => t!(en: "exit {code}", vi: "mã thoát {code}"),
                 Err(e) => e.to_string(),
             };
             let extra = again(&c);
-            return Err(CtlError::Failed(format!(
-                "the restore failed ({said}); the data may be partly restored. \
-                 pre-restore-* in the data folder holds the previous data.{extra}"
+            return Err(CtlError::Failed(t!(
+                en: "the restore failed ({said}); the data may be partly restored. \
+                     pre-restore-* in the data folder holds the previous data.{extra}",
+                vi: "khôi phục không thành công ({said}); có thể chỉ một phần dữ liệu đã được khôi \
+                     phục. Dữ liệu trước đó nằm trong pre-restore-* ở thư mục dữ liệu.{extra}"
             )));
         }
     }
     if let Err(e) = c.start(APP) {
-        return Err(CtlError::Failed(format!(
-            "Restored, but the server could not be started: {e}"
+        return Err(CtlError::Failed(t!(
+            en: "Restored, but the server could not be started: {e}",
+            vi: "Đã khôi phục xong, nhưng không bật được app: {e}"
         )));
     }
     c.wait_healthy(APP, ctx.ui)?;
-    ctx.ui.outro_ok("Restored; the server is running");
+    ctx.ui.outro_ok(&t!(
+        en: "Restored; the server is running",
+        vi: "Đã khôi phục xong; app đang chạy"
+    ));
     Ok(())
 }
 
@@ -553,6 +630,48 @@ mod tests {
         assert_eq!(st.version, "0.4.1");
         assert_eq!(st.previous_version, None);
         assert_eq!(st.pending_version, None);
+    }
+
+    #[test]
+    fn the_question_says_that_todays_addresses_stay_when_they_differ() {
+        let ask = |dir: &Path| {
+            let mut question = String::new();
+            local_go(dir, &rig(dir), &mut |_, q| {
+                question = q.to_string();
+                Ok(false)
+            })
+            .unwrap();
+            question
+        };
+        let (_t, dir) = deployment(5);
+        versioned_snapshot(&dir);
+        assert!(!ask(&dir).contains("addresses"), "{}", ask(&dir));
+        let env = std::fs::read_to_string(dir.join(".env")).unwrap();
+        std::fs::write(
+            dir.join(".env"),
+            env.replace("=blog.example", "=new.example"),
+        )
+        .unwrap();
+        let want = "The blog's addresses stay as they are today.";
+        assert!(ask(&dir).contains(want), "{}", ask(&dir));
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        let want = "Các tên miền của blog vẫn giữ như hiện nay.";
+        assert!(ask(&dir).contains(want), "{}", ask(&dir));
+    }
+
+    #[test]
+    fn a_typo_for_caddy_does_not_stop_a_restore() {
+        let (_t, dir) = deployment(5);
+        let fail = Out {
+            code: 1,
+            stdout: String::new(),
+            stderr: crate::commands::testutil::CADDY_TYPO.into(),
+        };
+        versioned_snapshot(&dir);
+        let r = rig(&dir);
+        r.on("caddy validate", fail);
+        local_go(&dir, &r, &mut |_, _| Ok(true)).unwrap();
+        assert!(!r.events().iter().any(|e| e.contains("caddy validate")));
     }
 
     #[test]
@@ -880,5 +999,74 @@ mod tests {
                 .contains("Restored, but the server could not be started"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn the_restore_question_says_what_is_lost_in_vietnamese() {
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        let (_t, dir) = deployment(5);
+        versioned_snapshot(&dir);
+        let r = rig(&dir);
+        let mut question = String::new();
+        local_go(&dir, &r, &mut |_, q| {
+            question = q.to_string();
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(
+            question,
+            "Khôi phục bản sao lưu tạo lúc 2026-12-01 09:30:00 UTC? .env, docker-compose.yml và \
+             Caddyfile sẽ trở lại như lúc 2026-12-01 09:30:00 UTC (bản 0.4.1). Mọi thứ thêm \
+             hoặc sửa từ lúc đó đến nay (bài viết, ảnh, cài đặt) sẽ mất."
+        );
+    }
+
+    #[test]
+    fn a_failed_zip_restore_says_in_vietnamese_what_happened_to_the_data() {
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        let (_, res) = zip_run(&[1]);
+        assert_eq!(
+            res.unwrap_err().to_string(),
+            "kiểm tra bản sao lưu không đạt (mã thoát 1); chưa có gì thay đổi."
+        );
+        let (_, res) = zip_run(&[0, 1]);
+        assert_eq!(
+            res.unwrap_err().to_string(),
+            "khôi phục không thành công (mã thoát 1); có thể chỉ một phần dữ liệu đã được khôi \
+             phục. Dữ liệu trước đó nằm trong pre-restore-* ở thư mục dữ liệu."
+        );
+
+        // Declined or failed, with an app that does not start again.
+        let (_t, dir) = deployment(5);
+        let src = zip_source(&dir);
+        for (code, answer, want) in [
+            (
+                0,
+                false,
+                "Chưa khôi phục gì. App đang dừng: không bật lại được: ",
+            ),
+            (
+                1,
+                true,
+                "kiểm tra bản sao lưu không đạt (mã thoát 1); chưa có gì thay đổi. Không bật lại \
+                 được app: ",
+            ),
+        ] {
+            let r = healthy_runner(&dir);
+            fail_verb(&r, &dir, "start");
+            r.on(
+                &format!("docker compose --project-directory {} run", dir.display()),
+                Out { code, ..ok("") },
+            );
+            r.on("docker", ok(""));
+            let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+            let err = remote_with(&mut ctx(&dir, &r, &mut ui), &src, &mut |_| Ok(answer))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                err,
+                format!("{want}lệnh docker compose start featherpost bị lỗi (mã thoát 1): boom")
+            );
+        }
     }
 }

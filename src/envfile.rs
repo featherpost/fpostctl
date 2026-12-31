@@ -54,7 +54,8 @@ pub enum Level {
     Warning,
 }
 
-/// One problem found by `check`. The message never holds a secret value.
+/// One problem found by `check`. The message, in the current language, never holds a secret
+/// value.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Finding {
     pub level: Level,
@@ -70,8 +71,8 @@ pub fn mask_value(key: &str, value: &str) -> String {
     if let Some(i) = value.find("://") {
         let start = i + 3;
         let rest = &value[start..];
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if let Some(at) = authority.rfind('@') {
+        // The last `@` of all: a password may hold a `/`, `?` or `#` that should be escaped.
+        if let Some(at) = rest.rfind('@') {
             return format!(
                 "{}\u{2022}\u{2022}\u{2022}\u{2022}{}",
                 &value[..start],
@@ -237,6 +238,12 @@ impl EnvFile {
         }
     }
 
+    /// Take away every line of `key`, so that it is not set.
+    pub fn remove(&mut self, key: &str) {
+        self.lines
+            .retain(|l| !matches!(l, Line::Entry { key: k, .. } if k == key));
+    }
+
     /// Append every key of `example` that is missing here, with the comment
     /// lines right above it and a `# added by fpostctl` line. Existing
     /// entries are never touched.
@@ -289,9 +296,17 @@ impl EnvFile {
     /// Keys whose value must never be printed.
     pub fn is_secret(key: &str) -> bool {
         let k = key.to_ascii_uppercase();
-        ["SECRET", "PASSPHRASE", "KEY", "TOKEN", "PASSWORD"]
-            .iter()
-            .any(|w| k.contains(w))
+        // Whoever knows the heartbeat address can report in the blog's name.
+        [
+            "SECRET",
+            "PASSPHRASE",
+            "KEY",
+            "TOKEN",
+            "PASSWORD",
+            "HEARTBEAT",
+        ]
+        .iter()
+        .any(|w| k.contains(w))
     }
 
     /// Every entry with its value, secrets shown as `set` or `missing`.
@@ -329,9 +344,11 @@ impl EnvFile {
             || !host.split('.').all(label)
             || last.bytes().all(|b| b.is_ascii_digit())
         {
-            return Err(format!(
-                "`{name}` is not a domain such as me.example.com (no https://, port or path; \
-                 other letters than a-z as xn--...)"
+            return Err(t!(
+                en: "`{name}` is not a domain such as me.example.com (no https://, port or path; \
+                     other letters than a-z as xn--...)",
+                vi: "`{name}` không phải tên miền như me.example.com (không kèm https://, cổng hay \
+                     đường dẫn; chữ có dấu phải viết dạng xn--...)"
             ));
         }
         let keys: &[&str] = match mode {
@@ -342,8 +359,9 @@ impl EnvFile {
             .iter()
             .find(|k| self.get(k).is_some_and(|h| h.eq_ignore_ascii_case(&host)))
         {
-            Some(key) => Err(format!(
-                "`{host}` is already {key}: the portfolio needs its own"
+            Some(key) => Err(t!(
+                en: "`{host}` is already {key}: the portfolio needs its own",
+                vi: "`{host}` đang là {key}: portfolio cần tên miền riêng"
             )),
             None => Ok(host),
         }
@@ -359,6 +377,7 @@ impl EnvFile {
                 message,
             });
         };
+        let missing = || t!(en: "is missing", vi: "chưa được đặt");
         let val = |k: &str| self.get(k).filter(|v| !v.is_empty());
 
         let want = match mode {
@@ -370,14 +389,20 @@ impl EnvFile {
             Some("split" | "single") => add(
                 Level::Error,
                 "DEPLOY_MODE",
-                format!("is not `{want}`, the mode being deployed"),
+                t!(
+                    en: "is not `{want}`, the mode being deployed",
+                    vi: "phải là `{want}`, đúng với chế độ của blog này"
+                ),
             ),
             Some(_) => add(
                 Level::Error,
                 "DEPLOY_MODE",
-                "must be `split` or `single`".into(),
+                t!(
+                    en: "must be `split` or `single`",
+                    vi: "phải là `split` hoặc `single`"
+                ),
             ),
-            None => add(Level::Error, "DEPLOY_MODE", "is missing".into()),
+            None => add(Level::Error, "DEPLOY_MODE", missing()),
         }
 
         let host_keys: &[&str] = match mode {
@@ -387,22 +412,24 @@ impl EnvFile {
         let mut seen: Vec<(String, &str)> = Vec::new();
         for key in host_keys {
             let Some(h) = val(key) else {
-                add(Level::Error, key, "is missing".into());
+                add(Level::Error, key, missing());
                 continue;
             };
-            let valid = h
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-'))
-                && !h.starts_with(['.', '-'])
-                && !h.ends_with(['.', '-']);
-            if !valid {
+            if !is_host_name(&h) {
                 add(
                     Level::Error,
                     key,
-                    "must be a lowercase host name, without scheme, port or path".into(),
+                    t!(
+                        en: "must be a lowercase host name, without scheme, port or path",
+                        vi: "phải là tên miền viết thường, không kèm https://, cổng hay đường dẫn"
+                    ),
                 );
             } else if let Some((_, other)) = seen.iter().find(|(s, _)| *s == h) {
-                add(Level::Error, key, format!("must differ from {other}"));
+                add(
+                    Level::Error,
+                    key,
+                    t!(en: "must differ from {other}", vi: "phải khác {other}"),
+                );
             }
             seen.push((h, key));
         }
@@ -413,7 +440,10 @@ impl EnvFile {
             add(
                 Level::Error,
                 PORTFOLIO_HOST,
-                format!("{why}: the app does not start with it"),
+                t!(
+                    en: "{why}: the app does not start with it",
+                    vi: "{why}: để như vậy thì app không chạy được"
+                ),
             );
         }
 
@@ -421,12 +451,15 @@ impl EnvFile {
             (Some(s), _) if s.len() < 32 => add(
                 Level::Error,
                 "SESSION_SECRET",
-                "is shorter than 32 bytes".into(),
+                t!(en: "is shorter than 32 bytes", vi: "ngắn hơn 32 byte"),
             ),
             (None, None) => add(
                 Level::Error,
                 "SESSION_SECRET",
-                "is missing (or set SESSION_SECRET_FILE)".into(),
+                t!(
+                    en: "is missing (or set SESSION_SECRET_FILE)",
+                    vi: "chưa được đặt (hoặc đặt SESSION_SECRET_FILE)"
+                ),
             ),
             _ => {}
         }
@@ -435,29 +468,36 @@ impl EnvFile {
             add(
                 Level::Error,
                 "ACME_EMAIL",
-                "must be an email address when the proxy is caddy".into(),
+                t!(
+                    en: "must be an email address when the proxy is caddy",
+                    vi: "phải là một địa chỉ email khi dùng Caddy kèm sẵn"
+                ),
             );
         }
 
         // `update --image` records a custom image's tag here: any Docker tag is a version of it.
         let custom = val("FEATHERPOST_IMAGE").filter(|i| i != OFFICIAL_IMAGE);
         match val("FEATHERPOST_VERSION") {
-            None => add(Level::Error, "FEATHERPOST_VERSION", "is missing".into()),
+            None => add(Level::Error, "FEATHERPOST_VERSION", missing()),
             Some(v) if custom.is_some() && version_kind(&v) != VersionKind::Exact => {
                 let image = custom.unwrap_or_default();
                 if docker_tag(&v) {
                     add(
                         Level::Warning,
                         "FEATHERPOST_VERSION",
-                        format!(
-                            "`{v}` is a tag of your own image {image}, so it can change on its own"
+                        t!(
+                            en: "`{v}` is a tag of your own image {image}, so it can change on its own",
+                            vi: "`{v}` là tag của image riêng {image}, nên có thể tự thay đổi"
                         ),
                     );
                 } else {
                     add(
                         Level::Error,
                         "FEATHERPOST_VERSION",
-                        format!("`{v}` is not a Docker tag of {image}"),
+                        t!(
+                            en: "`{v}` is not a Docker tag of {image}",
+                            vi: "`{v}` không phải tag Docker của {image}"
+                        ),
                     );
                 }
             }
@@ -466,21 +506,40 @@ impl EnvFile {
                 VersionKind::Floating => add(
                     Level::Warning,
                     "FEATHERPOST_VERSION",
-                    format!("`{v}` is not an exact version, so it can change on its own"),
+                    t!(
+                        en: "`{v}` is not an exact version, so it can change on its own",
+                        vi: "`{v}` không phải phiên bản cụ thể, nên có thể tự thay đổi"
+                    ),
                 ),
                 VersionKind::Invalid => add(
                     Level::Error,
                     "FEATHERPOST_VERSION",
-                    format!("`{v}` is not a version"),
+                    t!(en: "`{v}` is not a version", vi: "`{v}` không phải là phiên bản"),
                 ),
             },
         }
 
         if !val("DATA_PATH").is_some_and(|p| p.starts_with('/')) {
-            add(Level::Error, "DATA_PATH", "must be an absolute path".into());
+            add(
+                Level::Error,
+                "DATA_PATH",
+                t!(
+                    en: "must be an absolute path",
+                    vi: "phải là đường dẫn đầy đủ, bắt đầu bằng /"
+                ),
+            );
         }
         out
     }
+}
+
+/// Whether `h` is a lowercase host name, without scheme, port or path.
+pub(crate) fn is_host_name(h: &str) -> bool {
+    !h.is_empty()
+        && h.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-'))
+        && !h.starts_with(['.', '-'])
+        && !h.ends_with(['.', '-'])
 }
 
 /// The key of the portfolio's own domain.
@@ -547,21 +606,7 @@ fn version_kind(v: &str) -> VersionKind {
 
 /// Write a file only its owner can read (mode 600), through a temporary file.
 pub fn write_private(path: &Path, text: &str) -> crate::error::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    f.write_all(text.as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::files::replace(path, text.as_bytes(), Some(0o600))
 }
 
 #[cfg(test)]
@@ -713,6 +758,14 @@ mod tests {
     fn mask_value_hides_secrets_and_url_userinfo() {
         assert_eq!(mask_value("SESSION_SECRET", "abc"), "set");
         assert_eq!(mask_value("SESSION_SECRET", ""), "missing");
+        assert_eq!(mask_value("HEARTBEAT_URL", "https://hc.example/id"), "set");
+        for password in ["a/b", "a?b", "a#b", "a@b"] {
+            let shown = mask_value("SMTP_URL", &format!("smtps://me:{password}@mail.example"));
+            assert_eq!(
+                shown,
+                "smtps://\u{2022}\u{2022}\u{2022}\u{2022}@mail.example"
+            );
+        }
         assert_eq!(
             mask_value("SMTP_URL", "smtps://user:password@smtp.example.com:465"),
             "smtps://\u{2022}\u{2022}\u{2022}\u{2022}@smtp.example.com:465"
@@ -845,5 +898,38 @@ mod tests {
         assert_eq!(errors(&f), vec!["ACME_EMAIL", "DATA_PATH"]);
         let f = env.check(DeployMode::Split, Proxy::None);
         assert_eq!(errors(&f), vec!["DATA_PATH"]);
+    }
+
+    #[test]
+    fn findings_are_in_the_current_language() {
+        let env = EnvFile::parse(
+            "DEPLOY_MODE=local\nPUBLIC_HOST=https://a.test\nADMIN_HOST=b.test\nPAGES_HOST=b.test\n\
+             SESSION_SECRET=short\nPORTFOLIO_HOST=me\nFEATHERPOST_VERSION=latest\nDATA_PATH=data\n",
+        );
+        let check = || -> Vec<String> {
+            env.check(DeployMode::Split, Proxy::Caddy)
+                .into_iter()
+                .map(|f| format!("{}: {}", f.key, f.message))
+                .collect()
+        };
+        let english = check();
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        let vietnamese = check();
+        assert_eq!(english.len(), 8, "{english:?}");
+        assert_eq!(
+            vietnamese,
+            [
+                "DEPLOY_MODE: phải là `split` hoặc `single`",
+                "PUBLIC_HOST: phải là tên miền viết thường, không kèm https://, cổng hay đường dẫn",
+                "PAGES_HOST: phải khác ADMIN_HOST",
+                "PORTFOLIO_HOST: `me` không phải tên miền như me.example.com (không kèm https://, \
+                 cổng hay đường dẫn; chữ có dấu phải viết dạng xn--...): để như vậy thì app không \
+                 chạy được",
+                "SESSION_SECRET: ngắn hơn 32 byte",
+                "ACME_EMAIL: phải là một địa chỉ email khi dùng Caddy kèm sẵn",
+                "FEATHERPOST_VERSION: `latest` không phải phiên bản cụ thể, nên có thể tự thay đổi",
+                "DATA_PATH: phải là đường dẫn đầy đủ, bắt đầu bằng /",
+            ]
+        );
     }
 }

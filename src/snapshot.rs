@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::address::{self, Addresses};
+use crate::address;
 use crate::docker::{APP, Compose};
 use crate::envfile::{EnvFile, PORTFOLIO_HOST};
 use crate::error::{CtlError, Result};
@@ -570,10 +570,26 @@ impl PutBack {
     }
 }
 
+/// Which Caddyfile the blog gets when the saved one cannot take the redirects.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Fallback {
+    /// The one in the deployment folder: it has today's redirects.
+    Current,
+    /// The saved one, unchanged: an update that failed has replaced the one in the folder, and
+    /// the saved one was live just before it.
+    Saved,
+}
+
 /// Put the configuration saved under `src` (a snapshot's `config/`) back into `dir`, but keep
 /// today's addresses: `fpostctl.toml` (`file`) holds the mode and the old names, and no
-/// snapshot brings those back. The bundled Caddy's file gets today's redirects.
-pub(crate) fn put_back_config_here(src: &Path, dir: &Path, file: &CtlFile) -> Result<PutBack> {
+/// snapshot brings those back. The bundled Caddy's file gets today's redirects, or what
+/// `fallback` says.
+pub(crate) fn put_back_config_here(
+    src: &Path,
+    dir: &Path,
+    file: &CtlFile,
+    fallback: Fallback,
+) -> Result<PutBack> {
     let mut done = PutBack::default();
     // Everything is worked out before the first file is written.
     let mut instead = Vec::new();
@@ -582,43 +598,67 @@ pub(crate) fn put_back_config_here(src: &Path, dir: &Path, file: &CtlFile) -> Re
         return Ok(done);
     };
     let today = EnvFile::parse(&today);
-    if let Some(saved) = read_if_there(&src.join(".env"))? {
-        let mut env = EnvFile::parse(&saved);
-        if keep_addresses(&mut env, &today, file.mode) {
-            done.kept_addresses = true;
-            instead.push((PathBuf::from(".env"), Some(env.to_string())));
-        }
+    if let Some(env) = env_with_current_addresses(src, &today, file.mode)? {
+        done.kept_addresses = true;
+        instead.push((PathBuf::from(".env"), Some(env)));
     }
     if file.proxy == Proxy::Caddy
         && let Some(rel) = inside(&caddyfile_in(&today))
         && src.join(&rel).is_file()
     {
-        match redirected(&src.join(&rel), &today, file) {
+        let saved = src.join(&rel);
+        let text = fs::read_to_string(&saved)
+            .map_err(CtlError::from)
+            .and_then(|t| {
+                address::with_current_redirects(&t, &today, file.mode, &file.old_addresses)
+            });
+        match text {
             Ok(text) => instead.push((rel, Some(text))),
+            // Nothing to redirect: the saved file is as good as it was.
+            Err(_) if address::old_in_use(&file.old_addresses, &today).is_empty() => {}
+            // Without any Caddyfile the proxy would not start at all.
+            Err(err) if fallback == Fallback::Current && dir.join(&rel).is_file() => {
+                let (name, saved) = (rel.display(), saved.display());
+                done.warning = Some(t!(
+                    en: "the snapshot's {name} cannot take the redirects from the old addresses, so the current {name} stays: {err}. The snapshot's file is {saved}",
+                    vi: "{name} trong snapshot không nhận được phần chuyển hướng từ địa chỉ cũ, nên giữ {name} hiện tại: {err}. File của snapshot ở {saved}"
+                ));
+                instead.push((rel, None));
+            }
             Err(err) => {
-                let (name, saved) = (rel.display(), src.join(&rel));
-                let saved = saved.display();
-                // Without any Caddyfile the proxy would not start at all.
-                let keep = dir.join(&rel).is_file();
-                done.warning = Some(if keep {
-                    t!(
-                        en: "the snapshot's {name} cannot take the redirects from the old addresses, so the current {name} stays: {err}. The snapshot's file is {saved}",
-                        vi: "{name} trong snapshot không nhận được phần chuyển hướng từ địa chỉ cũ, nên giữ {name} hiện tại: {err}. File của snapshot ở {saved}"
-                    )
-                } else {
-                    t!(
-                        en: "the snapshot's {name} was put back without the redirects from the old addresses: {err}",
-                        vi: "{name} trong snapshot được đưa trở lại nhưng thiếu phần chuyển hướng từ địa chỉ cũ: {err}"
-                    )
-                });
-                if keep {
-                    instead.push((rel, None));
-                }
+                let name = rel.display();
+                done.warning = Some(t!(
+                    en: "the snapshot's {name} was put back without the redirects from the old addresses: {err}",
+                    vi: "{name} trong snapshot được đưa trở lại nhưng thiếu phần chuyển hướng từ địa chỉ cũ: {err}"
+                ));
             }
         }
     }
     put_back_config(src, dir, Path::new(""), &instead)?;
     Ok(done)
+}
+
+/// Whether [`put_back_config_here`] would keep addresses that differ from the saved ones.
+pub(crate) fn keeps_addresses(src: &Path, dir: &Path, mode: DeployMode) -> Result<bool> {
+    let Some(today) = read_if_there(&dir.join(".env"))? else {
+        return Ok(false);
+    };
+    let env = env_with_current_addresses(src, &EnvFile::parse(&today), mode)?;
+    Ok(env.is_some())
+}
+
+/// The `.env` saved under `src` with the addresses of `today`; `None` when it has them already
+/// or there is none.
+fn env_with_current_addresses(
+    src: &Path,
+    today: &EnvFile,
+    mode: DeployMode,
+) -> Result<Option<String>> {
+    let Some(saved) = read_if_there(&src.join(".env"))? else {
+        return Ok(None);
+    };
+    let mut env = EnvFile::parse(&saved);
+    Ok(keep_addresses(&mut env, today, mode).then(|| env.to_string()))
 }
 
 /// The text of a file, or `None` when there is none.
@@ -658,15 +698,6 @@ fn keep_addresses(env: &mut EnvFile, today: &EnvFile, mode: DeployMode) -> bool 
         changed = true;
     }
     changed
-}
-
-/// The Caddyfile at `path` with the redirects from the old names to those in `today`.
-fn redirected(path: &Path, today: &EnvFile, file: &CtlFile) -> Result<String> {
-    // Caddy does not start with a name twice, and the portfolio's has a block already.
-    let portfolio = today.get(PORTFOLIO_HOST).unwrap_or_default();
-    let old = address::without(&file.old_addresses, portfolio.trim());
-    let now = Addresses::from_env(today, file.mode);
-    address::with_redirects(&fs::read_to_string(path)?, &now, &old)
 }
 
 /// Copy the files under `config/` back to the deployment folder (write then rename): `.env`,
@@ -1246,7 +1277,7 @@ mod tests {
         fs::write(cfg.join(".env"), saved).unwrap();
         let file = CtlFile::load(&dir).unwrap().unwrap();
         let caddyfile = fs::read(dir.join("Caddyfile.split")).unwrap();
-        let done = put_back_config_here(&cfg, &dir, &file).unwrap();
+        let done = put_back_config_here(&cfg, &dir, &file, Fallback::Current).unwrap();
         // The snapshot holds no Caddyfile: today's is not touched.
         assert!(done.warning.is_none());
         assert_eq!(fs::read(dir.join("Caddyfile.split")).unwrap(), caddyfile);
@@ -1279,15 +1310,35 @@ mod tests {
         assert_eq!(put_back_env(toml, &today, saved), (saved.into(), false));
     }
 
+    /// After a failed update the file in the folder is the new release's.
+    #[test]
+    fn a_saved_caddyfile_that_is_not_text_comes_back_byte_for_byte() {
+        for fallback in [Fallback::Saved, Fallback::Current] {
+            let (_tmp, dir, _data) = deployment();
+            let cfg = dir.join("saved");
+            fs::create_dir_all(&cfg).unwrap();
+            fs::write(cfg.join("Caddyfile.split"), b"# caf\xff\n").unwrap();
+            let file = CtlFile::load(&dir).unwrap().unwrap();
+            let done = put_back_config_here(&cfg, &dir, &file, fallback).unwrap();
+            assert!(done.warning.is_none());
+            let now = fs::read(dir.join("Caddyfile.split")).unwrap();
+            assert_eq!(now, b"# caf\xff\n");
+        }
+    }
+
     #[test]
     fn a_missing_caddyfile_comes_back_even_without_redirects() {
         let (_tmp, dir, _data) = deployment();
         let cfg = dir.join("saved");
         fs::create_dir_all(&cfg).unwrap();
         fs::write(cfg.join("Caddyfile.split"), b"\xff").unwrap();
-        let file = CtlFile::load(&dir).unwrap().unwrap();
+        let mut file = CtlFile::load(&dir).unwrap().unwrap();
+        file.old_addresses = vec![address::OldAddress {
+            host: "old.test".into(),
+            role: address::OldRole::Blog,
+        }];
         fs::remove_file(dir.join("Caddyfile.split")).unwrap();
-        let done = put_back_config_here(&cfg, &dir, &file).unwrap();
+        let done = put_back_config_here(&cfg, &dir, &file, Fallback::Current).unwrap();
         assert!(done.warning.unwrap().contains("put back without"));
         assert_eq!(fs::read(dir.join("Caddyfile.split")).unwrap(), b"\xff");
     }

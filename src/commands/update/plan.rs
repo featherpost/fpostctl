@@ -3,10 +3,10 @@
 use semver::Version;
 
 use super::Args;
-use crate::address::{self, Addresses};
+use crate::address::with_current_redirects;
 use crate::commands::Ctx;
 use crate::commands::rollback::OFFICIAL_IMAGE;
-use crate::envfile::{EnvFile, PORTFOLIO_HOST};
+use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
 use crate::release::{self, Release};
 use crate::state::CtlFile;
@@ -118,13 +118,9 @@ pub(super) fn target(
 /// Writes the redirects from the old addresses into the planned Caddyfile, if there is one.
 fn keep_redirects(plan: &mut FilePlan, file: &CtlFile, env: &str) -> Result<()> {
     let env = EnvFile::parse(env);
-    let now = Addresses::from_env(&env, file.mode);
-    // `.env` may have been edited by hand: Caddy does not start with a name twice.
-    let portfolio = env.get(PORTFOLIO_HOST).unwrap_or_default();
-    let old = address::without(&file.old_addresses, &portfolio);
     for f in &mut plan.files {
         if f.path.to_string_lossy().starts_with("Caddyfile") {
-            f.content = address::with_redirects(&f.content, &now, &old)?;
+            f.content = with_current_redirects(&f.content, &env, file.mode, &file.old_addresses)?;
         }
     }
     Ok(())

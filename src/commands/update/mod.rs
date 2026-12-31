@@ -16,7 +16,7 @@ use crate::envfile::{self, EnvFile, Level};
 use crate::error::{CtlError, Result};
 use crate::release;
 use crate::runner::Cmd;
-use crate::snapshot::{self, PutBack, Snapshot};
+use crate::snapshot::{self, Fallback, PutBack, Snapshot};
 use crate::state::{self, CtlFile, RunState};
 use crate::templates;
 use crate::types::{Channel, Proxy};
@@ -536,7 +536,8 @@ fn put_back_config_only(
     let msg = err.to_string();
     let reason = msg.lines().next().unwrap_or_default();
     let step = ctx.ui.step_start("Putting back the configuration");
-    let put_back = snapshot::put_back_config_here(&snap.path.join("config"), &ctx.dir, &file);
+    let put_back =
+        snapshot::put_back_config_here(&snap.path.join("config"), &ctx.dir, &file, Fallback::Saved);
     let (done, back) = match put_back {
         Ok(done) => (done, if up_ran { c.up() } else { Ok(()) }),
         Err(e) => (PutBack::default(), Err(e)),

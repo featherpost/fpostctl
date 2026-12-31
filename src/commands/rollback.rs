@@ -6,9 +6,10 @@ use super::restore::pretty_time;
 use super::{Ctx, data_path, hosts, read_env, wait_for_hosts};
 use crate::docker::{APP, Compose};
 use crate::error::{CtlError, Result};
-use crate::snapshot::{self, PutBack, Snapshot};
+use crate::snapshot::{self, Fallback, PutBack, Snapshot};
 use crate::state;
 use crate::templates;
+use crate::types::DeployMode;
 use crate::ui::Ui;
 
 pub(crate) use crate::envfile::OFFICIAL_IMAGE;
@@ -72,7 +73,7 @@ fn restore_last_with(ctx: &mut Ctx, auto: bool, confirm: &mut Confirm) -> Result
         let c = Compose::new(ctx.r, &ctx.dir);
         if ctx.dry_run {
             ctx.ui.info("dry run: nothing is changed. Would run:");
-            for l in put_back_plan(&c, &data, &name) {
+            for l in put_back_plan(&c, &data, &snap, &ctx.dir, file.mode)? {
                 ctx.ui.info(&format!("  {l}"));
             }
             return Ok(None);
@@ -93,7 +94,13 @@ fn restore_last_with(ctx: &mut Ctx, auto: bool, confirm: &mut Confirm) -> Result
         }
     }
 
-    match put_back_snapshot(ctx, &snap, &prev, After::Rollback(prev.clone()))? {
+    let fallback = if auto {
+        Fallback::Saved
+    } else {
+        Fallback::Current
+    };
+    let after = After::Rollback(prev.clone());
+    match put_back_snapshot(ctx, &snap, &prev, after, fallback)? {
         None => {
             ctx.ui.outro_ok(&format!(
                 "Rolled back to {prev} (snapshot {name}): {prev} is running again"
@@ -110,9 +117,24 @@ fn restore_last_with(ctx: &mut Ctx, auto: bool, confirm: &mut Confirm) -> Result
 }
 
 /// What [`put_back_snapshot`] runs, for a dry run.
-pub(crate) fn put_back_plan(c: &Compose, data: &Path, name: &str) -> Vec<String> {
-    vec![
-        format!("put back .env, docker-compose.yml and the Caddyfile saved in snapshot {name}"),
+pub(crate) fn put_back_plan(
+    c: &Compose,
+    data: &Path,
+    snap: &Snapshot,
+    dir: &Path,
+    mode: DeployMode,
+) -> Result<Vec<String>> {
+    let name = &snap.name;
+    let mut plan = vec![format!(
+        "put back .env, docker-compose.yml and the Caddyfile saved in snapshot {name}"
+    )];
+    if snapshot::keeps_addresses(&snap.path.join("config"), dir, mode)? {
+        plan.push(t!(
+            en: "keep the current addresses: the older ones in the snapshot are not brought back",
+            vi: "giữ các địa chỉ hiện tại: địa chỉ cũ trong snapshot không được đưa trở lại"
+        ));
+    }
+    plan.extend([
         c.cmd(&["up", "--no-start", APP]).line(),
         c.cmd(&["stop", APP]).line(),
         format!(
@@ -124,7 +146,8 @@ pub(crate) fn put_back_plan(c: &Compose, data: &Path, name: &str) -> Vec<String>
         c.cmd(&["up", "-d"]).line(),
         "check /healthz on every host".to_string(),
         "record the version in fpostctl.toml".to_string(),
-    ]
+    ]);
+    Ok(plan)
 }
 
 /// How the state changes once a snapshot is back.
@@ -166,12 +189,14 @@ fn recreate(ctx: &Ctx, c: &Compose) -> Result<()> {
 /// recreated from them, stopped, so the image of the moment never starts on the restored data; the data swapped
 /// and the app started and waited for; `docker compose up -d` for the other services; the
 /// hosts' `/healthz`; then the state. `label` names what comes back in messages (`0.4.2`).
+/// `fallback` is for a saved Caddyfile that cannot take today's redirects.
 /// `Ok(Some(problem))` when the app is healthy but a host does not answer.
 pub(crate) fn put_back_snapshot(
     ctx: &mut Ctx,
     snap: &Snapshot,
     label: &str,
     after: After,
+    fallback: Fallback,
 ) -> Result<Option<String>> {
     let what = match after {
         After::Rollback(_) => "rollback",
@@ -183,7 +208,8 @@ pub(crate) fn put_back_snapshot(
     let step = ctx
         .ui
         .step_start(&format!("Recreating the app container for {label}"));
-    let put_back = snapshot::put_back_config_here(&snap.path.join("config"), &ctx.dir, &file);
+    let put_back =
+        snapshot::put_back_config_here(&snap.path.join("config"), &ctx.dir, &file, fallback);
     let (done, recreated) = match put_back {
         Ok(done) => (done, recreate(ctx, &c)),
         Err(err) => (PutBack::default(), Err(err)),
@@ -256,7 +282,6 @@ mod tests {
     use crate::i18n::Lang;
     use crate::runner::Out;
     use crate::state::CtlFile;
-    use crate::types::DeployMode;
     use crate::ui::Mode;
     use std::path::Path;
 
@@ -778,6 +803,54 @@ mod tests {
             assert!(out.contains(said), "{out}");
             let st = CtlFile::load(&dir).unwrap().unwrap().state.unwrap();
             assert_eq!(st.version, "0.4.2");
+        }
+    }
+
+    #[test]
+    fn without_old_names_any_saved_caddyfile_comes_back() {
+        let (_t, dir) = deployment(5);
+        set_state(&dir, "0.4.3", Some("0.4.2"), Some(NAME));
+        // The only old name is the portfolio's today, so there is nothing to redirect.
+        set_old(&dir, &[old("me.example", OldRole::Blog)]);
+        let env = std::fs::read_to_string(dir.join(".env")).unwrap();
+        std::fs::write(dir.join(".env"), env + "PORTFOLIO_HOST=me.example\n").unwrap();
+        make_snapshot(&dir);
+        let cfg = dir.join("snapshots").join(NAME).join("config");
+        std::fs::write(cfg.join("Caddyfile.split"), b"# caf\xff\n").unwrap();
+        std::fs::write(dir.join("Caddyfile.split"), "today\n").unwrap();
+        let out = roll_back(&dir, &rig(&dir));
+        let now = std::fs::read(dir.join("Caddyfile.split")).unwrap();
+        assert_eq!(now, b"# caf\xff\n");
+        assert!(!out.contains("warning"), "{out}");
+    }
+
+    #[test]
+    fn a_dry_run_says_when_the_current_addresses_stay() {
+        for (lang, said) in [
+            (Lang::En, "keep the current addresses"),
+            (Lang::Vi, "giữ các địa chỉ hiện tại"),
+        ] {
+            crate::i18n::set(lang);
+            for host in ["blog.example", "new.example"] {
+                let (_t, dir) = deployment(5);
+                set_state(&dir, "0.4.3", Some("0.4.2"), Some(NAME));
+                make_snapshot(&dir);
+                let env = std::fs::read_to_string(dir.join(".env")).unwrap();
+                let env = env.replace("blog.example", host);
+                std::fs::write(dir.join(".env"), &env).unwrap();
+                let r = rig(&dir);
+                let (mut ui, cap) = Ui::capture(Mode::Plain, true);
+                let mut ctx = Ctx {
+                    dir: dir.clone(),
+                    r: &r,
+                    ui: &mut ui,
+                    dry_run: true,
+                };
+                restore_last_with(&mut ctx, false, &mut never).unwrap();
+                let out = cap.out();
+                assert_eq!(out.contains(said), host == "new.example", "{out}");
+                assert_eq!(std::fs::read_to_string(dir.join(".env")).unwrap(), env);
+            }
         }
     }
 }

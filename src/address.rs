@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::envfile::{EnvFile, is_host_name};
+use crate::envfile::{EnvFile, PORTFOLIO_HOST, is_host_name};
 use crate::error::{CtlError, Result};
 use crate::types::DeployMode;
 
@@ -142,6 +142,23 @@ pub fn without(old: &[OldAddress], host: &str) -> Vec<OldAddress> {
         .collect()
 }
 
+/// The names in `old` that can redirect today: not the one `.env` gives the portfolio, which
+/// may have been edited by hand. Caddy does not start with a name twice.
+pub fn old_in_use(old: &[OldAddress], env: &EnvFile) -> Vec<OldAddress> {
+    without(old, env.get(PORTFOLIO_HOST).unwrap_or_default().trim())
+}
+
+/// [`with_redirects`] to the addresses in `env`, from the names of [`old_in_use`].
+pub fn with_current_redirects(
+    caddyfile: &str,
+    env: &EnvFile,
+    mode: DeployMode,
+    old: &[OldAddress],
+) -> Result<String> {
+    let now = Addresses::from_env(env, mode);
+    with_redirects(caddyfile, &now, &old_in_use(old, env))
+}
+
 /// Today's names as the targets of redirects, all present and safe to write.
 enum Targets<'a> {
     Single {
@@ -249,7 +266,10 @@ fn opens_public(line: &str) -> bool {
 /// The first name in the address list `list` that is the admin's or the HTML posts'.
 fn other_site<'a>(list: &'a str, admin: &str, pages: &str) -> Option<&'a str> {
     names_in(list).find(|name| {
-        let bare = name.split_once("://").map_or(*name, |(_, rest)| rest);
+        let bare = ["https://", "http://"]
+            .iter()
+            .find_map(|scheme| name.strip_prefix(scheme))
+            .unwrap_or(name);
         let host = bare.split(':').next().unwrap_or_default();
         [("ADMIN_HOST", admin), ("PAGES_HOST", pages)]
             .iter()
@@ -613,6 +633,8 @@ mod tests {
         for names in [
             "{$PUBLIC_HOST}, {$ADMIN_HOST}",
             "{$PAGES_HOST:pages.test} {$PUBLIC_HOST}",
+            "{$PUBLIC_HOST}, {$ADMIN_HOST:http://x}",
+            "{$PUBLIC_HOST}, https://{$PAGES_HOST:x}",
             "{$PUBLIC_HOST}, Admin.test",
             "{$PUBLIC_HOST}, https://pages.test:443",
             "{$ADMIN_HOST},\n{$PUBLIC_HOST}",

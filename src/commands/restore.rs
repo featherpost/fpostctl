@@ -7,7 +7,7 @@ use crate::docker::{APP, Compose};
 use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
 use crate::runner::Cmd;
-use crate::snapshot::{self, Snapshot};
+use crate::snapshot::{self, Fallback, Snapshot};
 use crate::state;
 use crate::ui::Ui;
 
@@ -164,9 +164,10 @@ fn local_with(
 ) -> Result<()> {
     if ctx.dry_run {
         let data = data_path(&read_env(&ctx.dir)?, &ctx.dir);
+        let mode = state::require(&ctx.dir)?.mode;
         ctx.ui.info("dry run: nothing is changed. Would run:");
         let c = Compose::new(ctx.r, &ctx.dir);
-        for l in rollback::put_back_plan(&c, &data, &snap.name) {
+        for l in rollback::put_back_plan(&c, &data, snap, &ctx.dir, mode)? {
             ctx.ui.info(&format!("  {l}"));
         }
         return Ok(());
@@ -189,7 +190,13 @@ fn local_with(
         ctx.ui.info("Nothing restored.");
         return Ok(());
     }
-    let bad = rollback::put_back_snapshot(ctx, snap, &label, rollback::After::Restore)?;
+    let bad = rollback::put_back_snapshot(
+        ctx,
+        snap,
+        &label,
+        rollback::After::Restore,
+        Fallback::Current,
+    )?;
     if let Some(bad) = bad {
         ctx.ui.warn(&format!("the app is healthy again, but {bad}"));
     }

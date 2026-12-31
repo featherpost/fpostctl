@@ -1172,3 +1172,52 @@ fn a_failed_update_ends_with_the_address_it_had() {
         assert_eq!(after.old_addresses, file.old_addresses);
     }
 }
+
+/// The update has replaced the Caddyfile when it fails: the owner's own comes back as it was,
+/// also when fpostctl cannot take its redirects out of it or add them.
+#[test]
+fn a_failed_update_brings_back_the_owners_caddyfile() {
+    let shared = b"{$PUBLIC_HOST}, {$ADMIN_HOST} {\n\timport /etc/caddy/custom/*.caddy\n}\n";
+    // A line of the owner inside a block that fpostctl wrote.
+    let edited = b"a.test { # fpostctl redirects\n\tlog\n} # fpostctl redirects\n\
+        import /etc/caddy/custom/*.caddy\n";
+    let single = OldAddress {
+        host: "blog.example".into(),
+        role: OldRole::Single,
+    };
+    let cases: [(&[u8], Vec<OldAddress>); 3] = [
+        (shared, vec![single.clone()]),
+        (edited, vec![single]),
+        (edited, Vec::new()),
+    ];
+    for (mine, old) in cases {
+        for up_fails in [true, false] {
+            let health: &[&str] = if up_fails {
+                &[HEALTHY]
+            } else {
+                &[UNHEALTHY, HEALTHY]
+            };
+            let s = setup_with(health, |rig| {
+                rig.fake.on_http(
+                    &format!("{RAW}/v0.4.3/deploy/Caddyfile.split"),
+                    resp(200, "{$PUBLIC_HOST} {\n}\n"),
+                );
+            });
+            if up_fails {
+                s.rig.on(" up -d", fail("port is already allocated"));
+                s.rig.on(" up -d", ok(""));
+            }
+            let mut file = CtlFile::load(&s.dir).unwrap().unwrap();
+            file.old_addresses = old.clone();
+            file.save(&s.dir).unwrap();
+            let caddyfile = s.dir.join("Caddyfile.split");
+            std::fs::write(&caddyfile, mine).unwrap();
+            let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+            go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap_err();
+            assert_eq!(s.rig.labels().contains(&"unpack"), !up_fails);
+            assert_eq!(std::fs::read(&caddyfile).unwrap(), mine, "{old:?}");
+            let warned = cap.out().contains("put back without the redirects");
+            assert_eq!(warned, !old.is_empty(), "{}", cap.out());
+        }
+    }
+}

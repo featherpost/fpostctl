@@ -195,14 +195,17 @@ pub(crate) fn put_back_snapshot(
     ctx.ui.step_ok(step, "");
 
     if let Err(err) = snapshot::restore(&c, &ctx.dir, &data, snap, ctx.ui) {
-        let msg = err.to_string();
-        let said_stopped = msg.contains("left stopped") || msg.contains("did not start");
-        let extra = if said_stopped {
-            ""
-        } else {
-            " The app container was recreated and may be stopped."
-        };
-        return Err(CtlError::Failed(format!("{msg}{extra}")));
+        return Err(match err {
+            // Its text already says so.
+            CtlError::AppStopped(_) => err,
+            _ => {
+                let recreated = t!(
+                    en: " The app container was recreated and may be stopped.",
+                    vi: " Container của app đã được tạo lại và có thể đang dừng."
+                );
+                CtlError::Failed(format!("{err}{recreated}"))
+            }
+        });
     }
 
     // Bring the other services (the proxy) in line with the restored configuration.
@@ -241,6 +244,7 @@ pub(crate) fn put_back_snapshot(
 mod tests {
     use super::*;
     use crate::commands::testutil::{Rig, deployment};
+    use crate::i18n::Lang;
     use crate::runner::Out;
     use crate::state::CtlFile;
     use crate::ui::Mode;
@@ -544,6 +548,55 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("left stopped"), "{msg}");
         assert!(!msg.contains(RECREATED), "{msg}");
+    }
+
+    #[test]
+    fn a_stopped_app_is_said_once_in_either_language() {
+        for (lang, recreated) in [
+            (Lang::En, "may be stopped."),
+            (Lang::Vi, "có thể đang dừng"),
+        ] {
+            crate::i18n::set(lang);
+            let (_t, dir) = deployment(5);
+            set_state(&dir, "0.4.3", Some("0.4.2"), Some(NAME));
+            make_snapshot(&dir);
+            let r = rig(&dir);
+            r.on(
+                "tar -xzpf",
+                Out {
+                    code: 1,
+                    stdout: String::new(),
+                    stderr: "disk full".into(),
+                },
+            );
+            let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+            let err = go(&dir, &r, &mut ui, false, &mut |_, _| Ok(true)).unwrap_err();
+            assert!(matches!(err, CtlError::AppStopped(_)), "{err:?}");
+            let msg = err.to_string();
+            assert!(msg.ends_with("The app is left stopped."), "{msg}");
+            assert!(!msg.contains(recreated), "{msg}");
+        }
+    }
+
+    #[test]
+    fn the_recreated_container_is_said_in_vietnamese() {
+        crate::i18n::set(Lang::Vi);
+        let (_t, dir) = deployment(5);
+        set_state(&dir, "0.4.3", Some("0.4.2"), Some(NAME));
+        make_snapshot(&dir);
+        let r = rig(&dir);
+        r.replace(
+            " ps --all --format json featherpost",
+            ok("{\"Service\":\"featherpost\",\"State\":\"running\",\"Health\":\"unhealthy\"}\n"),
+        );
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+        let err = go(&dir, &r, &mut ui, false, &mut |_, _| Ok(true)).unwrap_err();
+        assert!(matches!(err, CtlError::Failed(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.ends_with(" Container của app đã được tạo lại và có thể đang dừng."),
+            "{msg}"
+        );
     }
 
     #[test]

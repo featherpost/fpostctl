@@ -489,19 +489,20 @@ pub fn restore(
         } else {
             String::new()
         };
-        CtlError::Failed(format!(
+        format!(
             "restore failed while {doing}: {err}\nNothing was deleted. The data that was in \
              place is in {}{partial}; the snapshot is in {}.{tail}",
             aside.display(),
             snap_path.display(),
-        ))
+        )
     };
 
     let step = ui.step_start("Moving the current data aside");
     let args = ["sh", "-c", MOVE_SCRIPT, "sh", &src, &dst];
     if let Err(err) = helper(c.r, &move_mounts, &args, "moving") {
         ui.step_fail(step, "");
-        return Err(recover("moving the current data aside", err, true, STOPPED));
+        let msg = recover("moving the current data aside", err, true, STOPPED);
+        return Err(CtlError::AppStopped(msg));
     }
     ui.step_ok(step, &aside.display().to_string());
 
@@ -509,7 +510,8 @@ pub fn restore(
     let args = ["sh", "-c", UNPACK_SCRIPT];
     if let Err(err) = helper(c.r, &unpack_mounts, &args, "unpacking") {
         ui.step_fail(step, "");
-        return Err(recover("unpacking the snapshot", err, false, STOPPED));
+        let msg = recover("unpacking the snapshot", err, false, STOPPED);
+        return Err(CtlError::AppStopped(msg));
     }
     ui.step_ok(step, "");
 
@@ -517,11 +519,12 @@ pub fn restore(
     if let Err(err) = c.start(APP) {
         ui.step_fail(step, "");
         let tail = " The app did not start; the blog is probably down.";
-        return Err(recover("starting the app", err, false, tail));
+        let msg = recover("starting the app", err, false, tail);
+        return Err(CtlError::AppStopped(msg));
     }
     ui.step_ok(step, "");
     c.wait_healthy(APP, ui)
-        .map_err(|err| recover("waiting for the app", err, false, ""))
+        .map_err(|err| CtlError::Failed(recover("waiting for the app", err, false, "")))
 }
 
 /// The owner's own Caddy snippets: copied into a snapshot, never put back.
@@ -1135,7 +1138,7 @@ mod tests {
         let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
         let err = restore(&Compose::new(&r, &dir), &dir, &data, &snap, &mut ui).unwrap_err();
 
-        assert!(matches!(err, CtlError::Failed(_)));
+        assert!(matches!(err, CtlError::AppStopped(_)), "{err:?}");
         let msg = err.to_string();
         names_both(&msg, &dir, &snap);
         assert!(msg.contains("invalid magic"), "{msg}");
@@ -1164,6 +1167,7 @@ mod tests {
         let err = restore(&Compose::new(&r, &dir), &dir, &data, &snap, &mut ui).unwrap_err();
 
         assert_eq!(labels(&r), vec!["stop", "move aside"]);
+        assert!(matches!(err, CtlError::AppStopped(_)), "{err:?}");
         let msg = err.to_string();
         names_both(&msg, &dir, &snap);
         assert!(msg.contains("not empty"), "{msg}");
@@ -1189,6 +1193,7 @@ mod tests {
         let err = restore(&Compose::new(&r, &dir), &dir, &data, &snap, &mut ui).unwrap_err();
 
         assert_eq!(labels(&r), vec!["stop", "move aside", "unpack", "start"]);
+        assert!(matches!(err, CtlError::AppStopped(_)), "{err:?}");
         let msg = err.to_string();
         assert!(msg.contains("port is already allocated"), "{msg}");
         assert!(
@@ -1217,6 +1222,8 @@ mod tests {
             labels(&r),
             vec!["stop", "move aside", "unpack", "start", "ps"]
         );
+        // Started but unhealthy: the text does not say it is stopped.
+        assert!(matches!(err, CtlError::Failed(_)), "{err:?}");
         let msg = err.to_string();
         assert!(msg.contains("waiting for the app"), "{msg}");
         assert!(msg.contains("schema too new"), "{msg}");

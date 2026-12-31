@@ -221,7 +221,11 @@ fn go_with(
 ) -> (Result<()>, Captured, PathBuf) {
     let (mut ui, cap) = Ui::capture(Mode::Plain, false);
     let mut c = ctx(dir, r, &mut ui);
-    let res = flow(&mut c, force, ask_lang, search, s, &SERVER, dir);
+    let later = Later {
+        usual: dir.into(),
+        env: None,
+    };
+    let res = flow(&mut c, force, ask_lang, search, s, &SERVER, &later);
     let ended = c.dir;
     (res, cap, ended)
 }
@@ -2480,8 +2484,7 @@ fn the_folder_is_named_in_the_commands_when_it_is_not_the_usual_one() {
 
 #[test]
 fn the_dir_option_is_quoted_when_needed() {
-    let usual = Path::new("/srv/featherpost");
-    let option = |dir: &str| dir_option(Path::new(dir), usual);
+    let option = |dir: &str| dir_option(Path::new(dir), &srv(None));
     assert_eq!(option("/srv/featherpost"), "");
     assert_eq!(option("/srv/featherpost/"), "");
     assert_eq!(
@@ -2492,13 +2495,33 @@ fn the_dir_option_is_quoted_when_needed() {
     assert_eq!(option("/home/kei/$x;'y"), " --dir '/home/kei/$x;'\\''y'");
 }
 
+#[test]
+fn the_dir_option_stays_when_the_variable_names_another_folder() {
+    let option = |dir: &str, env: &str| dir_option(Path::new(dir), &srv(Some(env)));
+    assert_eq!(
+        option("/srv/featherpost", "/other"),
+        " --dir /srv/featherpost"
+    );
+    assert_eq!(option("/srv/featherpost", "/srv/featherpost/"), "");
+    // Named by the variable, which may have been set for `init` alone.
+    assert_eq!(option("/other", "/other"), " --dir /other");
+}
+
+/// A server whose usual folder is `/srv/featherpost`, with `FPOSTCTL_DIR` as given.
+fn srv(env: Option<&str>) -> Later {
+    Later {
+        usual: "/srv/featherpost".into(),
+        env: env.map(Into::into),
+    }
+}
+
 /// The finish screen of an init whose folder is not the usual one.
 fn finish_screen(dir: &Path, r: &FakeRunner, answers: &[&'static str], mode: Mode) -> String {
     let (mut ui, cap) = Ui::capture(mode, false);
     let mut c = ctx(dir, r, &mut ui);
     let search = Search::new(r, dir, true, None, dir);
-    let (mut s, usual) = (script(answers), Path::new("/srv/featherpost"));
-    flow(&mut c, false, false, &search, &mut s, &SERVER, usual).unwrap();
+    let (mut s, later) = (script(answers), srv(None));
+    flow(&mut c, false, false, &search, &mut s, &SERVER, &later).unwrap();
     let out = cap.out();
     let (_, screen) = out.split_once("to be healthy").unwrap();
     screen.to_string()

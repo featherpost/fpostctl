@@ -59,10 +59,22 @@ pub fn resolve(flag: Option<PathBuf>, facts: &Facts) -> (PathBuf, Source) {
     }
 }
 
-/// The folder without `--dir` and without `FPOSTCTL_DIR`, which may be set for one command
-/// only.
-fn usual(facts: Facts) -> PathBuf {
-    resolve(None, &Facts { env: None, ..facts }).0
+/// What a later command without `--dir` may work on.
+pub(crate) struct Later {
+    /// The folder picked without `FPOSTCTL_DIR`, which may be set for one command only.
+    pub usual: PathBuf,
+    /// The folder `FPOSTCTL_DIR` names, which may be set for good.
+    pub env: Option<PathBuf>,
+}
+
+fn later(facts: Facts) -> Later {
+    let env = facts
+        .env
+        .clone()
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let usual = resolve(None, &Facts { env: None, ..facts }).0;
+    Later { usual, env }
 }
 
 /// This machine.
@@ -80,9 +92,9 @@ pub fn resolve_here(flag: Option<PathBuf>) -> (PathBuf, Source) {
     resolve(flag, &facts_here())
 }
 
-/// [`usual`] on this machine.
-pub(crate) fn usual_here() -> PathBuf {
-    usual(facts_here())
+/// [`later`] on this machine.
+pub(crate) fn later_here() -> Later {
+    later(facts_here())
 }
 
 /// Whether this process runs as root.
@@ -153,12 +165,16 @@ mod tests {
     }
 
     #[test]
-    fn the_usual_folder_ignores_the_variable() {
-        // `FPOSTCTL_DIR=/x fpostctl init`: the next command does not have it.
-        let f = facts(Some("/x"), Some("/root"), true, NOTHING);
-        assert_eq!(usual(f), PathBuf::from(SYSTEM_DIR));
-        let f = facts(Some("/x"), Some("/home/kei"), false, NOTHING);
-        assert_eq!(usual(f), PathBuf::from("/home/kei/featherpost"));
+    fn a_later_command_may_or_may_not_have_the_variable() {
+        // `FPOSTCTL_DIR=/x fpostctl init`, or `export FPOSTCTL_DIR=/x`.
+        let l = later(facts(Some("/x"), Some("/root"), true, NOTHING));
+        assert_eq!(l.usual, PathBuf::from(SYSTEM_DIR));
+        assert_eq!(l.env, Some(PathBuf::from("/x")));
+        let l = later(facts(Some("/x"), Some("/home/kei"), false, NOTHING));
+        assert_eq!(l.usual, PathBuf::from("/home/kei/featherpost"));
+        // Empty is not set.
+        let l = later(facts(Some(""), Some("/root"), true, NOTHING));
+        assert_eq!(l.env, None);
     }
 
     #[test]

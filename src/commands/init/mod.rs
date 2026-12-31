@@ -19,7 +19,7 @@ use self::existing::{Search, in_docker, refusal, refuse_if_done, same_folder};
 use self::files::{data_folder, write_files};
 use self::probe::checks;
 use super::{Ask, Ctx, Terminal, hosts, remote, wait_for_hosts_within};
-use crate::dir::SYSTEM_DIR;
+use crate::dir::{Later, SYSTEM_DIR};
 use crate::dns::{self, DnsOutcome};
 use crate::docker::{APP, Compose};
 use crate::envfile::EnvFile;
@@ -88,12 +88,12 @@ pub fn run(ctx: &mut Ctx, force: bool, explicit_dir: bool) -> Result<()> {
         &search,
         &mut Terminal,
         &Machine::here(),
-        &crate::dir::usual_here(),
+        &crate::dir::later_here(),
     )
 }
 
 /// `ask_lang`: `FPOSTCTL_LANG` does not give the language, so the chosen folder or the person
-/// does. `usual_dir`: the folder a later command works on without `--dir`.
+/// does. `later`: what a later command without `--dir` may work on.
 fn flow(
     ctx: &mut Ctx,
     force: bool,
@@ -101,7 +101,7 @@ fn flow(
     search: &Search,
     ask: &mut dyn Ask,
     machine: &Machine,
-    usual_dir: &Path,
+    later: &Later,
 ) -> Result<()> {
     if ask_lang {
         match saved_language(&ctx.dir) {
@@ -254,7 +254,7 @@ fn flow(
     });
     // Before the hosts are asked: the containers run, whether or not they answer.
     file.save(&ctx.dir)?;
-    let at = dir_option(&ctx.dir, usual_dir);
+    let at = dir_option(&ctx.dir, later);
     let reached = match answers.proxy {
         Proxy::Caddy => reached_through_caddy(ctx, &hosts(&env, answers.mode), &at),
         Proxy::None => app_answers(ctx, &hosts(&env, answers.mode), &at),
@@ -417,8 +417,9 @@ fn finish_step(ui: &mut Ui, step: crate::ui::StepId, res: Result<()>) -> Result<
 }
 
 /// ` --dir <folder>` for the commands shown, or nothing when they work on `dir` anyway.
-fn dir_option(dir: &Path, usual: &Path) -> String {
-    if same_folder(dir, usual) {
+fn dir_option(dir: &Path, later: &Later) -> String {
+    let env_agrees = later.env.as_ref().is_none_or(|env| same_folder(dir, env));
+    if env_agrees && same_folder(dir, &later.usual) {
         return String::new();
     }
     let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());

@@ -11,6 +11,35 @@ and every other key that looks like a secret shows as `set` or `missing`.
 
 ## Install
 
+On a Linux server (x86_64 or aarch64), paste this into a terminal:
+
+```bash
+curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh | sudo sh
+```
+
+It downloads the newest release for your machine, checks it against
+`SHA256SUMS`, puts `fpostctl` in `/usr/local/bin` and starts `fpostctl init`,
+which asks everything else. Until there is a stable release, the newest is a
+pre-release. Running it again is safe: an installed version that is equal or
+newer stays, and `init` does not install over a blog that is already there.
+
+To read the script before you run it:
+
+```bash
+curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh -o install.sh
+less install.sh
+sudo sh install.sh
+```
+
+To install a version you choose, name it after `sudo`, which does not pass on
+variables set before it:
+
+```bash
+curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh | sudo FPOSTCTL_VERSION=0.1.0-rc.15 sh
+```
+
+### By hand
+
 Download the file for your machine from the
 [releases](https://github.com/featherpost/fpostctl/releases), check it against `SHA256SUMS`, and unpack it:
 
@@ -33,8 +62,9 @@ there is no Mac download):
 cargo install --locked --path .
 ```
 
-The server needs Docker with the Compose plugin. The Linux binaries are
-static, so they run on any distribution.
+The blog runs in Docker with the Compose plugin. Docker does not have to be
+there first: on Linux, `sudo fpostctl init` offers to install it. The Linux
+binaries are static, so they run on any distribution.
 
 ### Upgrade fpostctl
 
@@ -342,7 +372,7 @@ builds the binaries and the GitHub release:
 3. The release workflow stops unless the tag matches `Cargo.toml` and every
    check passes, then builds each target on a machine of its own kind, runs
    `fpostctl --version` from each archive, and publishes the archives,
-   `SHA256SUMS` and the changelog section. A tag with a dash, such as
+   `install.sh`, `SHA256SUMS` and the changelog section. A tag with a dash, such as
    `v0.2.0-rc.1`, makes a pre-release. Only the two Linux targets are built.
 
 0.1.0-rc.1 was built in the featherpost repository; its release has been

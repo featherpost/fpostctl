@@ -10,6 +10,11 @@ changes ship in 0.1.0-rc.6.
 
 ### Added
 
+- `install.sh` installs `fpostctl` on a Linux server with one command and starts `init`:
+  `curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh | sudo sh`. It
+  checks the download against `SHA256SUMS`, keeps an installed version that is equal or
+  newer, and speaks Vietnamese and English. `FPOSTCTL_VERSION` picks a version. Every
+  release has the script too.
 - `fpostctl change-host` gives a running blog other host names, or moves it between one
   address (`single`) and three (`split`). It asks, or takes `--mode`, `--public-host`,
   `--admin-host` and `--pages-host`; shows what changes and what is left to do; waits until

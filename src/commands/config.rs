@@ -12,7 +12,8 @@ use crate::health::check_hosts;
 use crate::i18n::{self, LANG_ENV, Lang};
 use crate::release;
 use crate::shown;
-use crate::state::{self, CtlFile};
+use crate::snapshot::caddyfile_in;
+use crate::state::{self, CtlFile, FILE_NAME};
 use crate::templates::{
     EMBEDDED_NO_PROXY, compose_project, diff, has_custom_import, proxy_requirements, proxy_target,
     valid_publish_list_with, valid_trusted_list, with_published,
@@ -640,22 +641,29 @@ fn cannot_read(name: &str, err: &std::io::Error) -> CtlError {
 
 /// The files of the deployment that must read `PORTFOLIO_HOST` and do not: they are from a
 /// server without the portfolio's domain.
-fn without_portfolio(dir: &std::path::Path, file: &CtlFile) -> Result<Vec<&'static str>> {
-    let mut files = vec!["docker-compose.yml"];
+fn without_portfolio(
+    dir: &std::path::Path,
+    file: &CtlFile,
+    env: &crate::envfile::EnvFile,
+) -> Result<Vec<String>> {
+    let mut files = vec!["docker-compose.yml".to_string()];
     if file.proxy == Proxy::Caddy {
-        files.push(match file.mode {
-            DeployMode::Split => "Caddyfile.split",
-            DeployMode::Single => "Caddyfile.single",
-        });
+        files.push(caddyfile_name(env));
     }
     let mut out = Vec::new();
     for name in files {
-        let text = std::fs::read_to_string(dir.join(name)).map_err(|e| cannot_read(name, &e))?;
+        let text = std::fs::read_to_string(dir.join(&name)).map_err(|e| cannot_read(&name, &e))?;
         if !text.contains(PORTFOLIO_HOST) {
             out.push(name);
         }
     }
     Ok(out)
+}
+
+/// The Caddyfile in use, for paths and messages.
+fn caddyfile_name(env: &crate::envfile::EnvFile) -> String {
+    let path = caddyfile_in(env);
+    path.strip_prefix("./").unwrap_or(&path).to_string()
 }
 
 /// What is left to do outside this server for the portfolio's domain `host`.
@@ -700,7 +708,7 @@ fn new_caddyfile(
     file: &CtlFile,
     env: &crate::envfile::EnvFile,
 ) -> Result<NewCaddyfile> {
-    let name = format!("Caddyfile.{}", file.mode.as_str());
+    let name = caddyfile_name(env);
     let before = std::fs::read_to_string(dir.join(&name)).map_err(|e| cannot_read(&name, &e))?;
     let now = Addresses::from_env(env, file.mode);
     let after = with_redirects(&before, &now, &file.old_addresses)?;
@@ -756,7 +764,7 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
         .map(|d| env.portfolio_host(d, file.mode).map_err(CtlError::Usage))
         .transpose()?;
     if new.is_some() {
-        let old = without_portfolio(&ctx.dir, &file)?;
+        let old = without_portfolio(&ctx.dir, &file, &env)?;
         if !old.is_empty() {
             return Err(CtlError::Failed(t!(
                 en: "{} does not read {PORTFOLIO_HOST}: this server is from before the portfolio \
@@ -879,6 +887,7 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
             .outro_ok(&t!(en: "Nothing was changed", vi: "Chưa có gì thay đổi"));
         return Ok(());
     }
+    let state_before = std::fs::read(ctx.dir.join(FILE_NAME))?;
     // `.env` last: when this stops half way, the same command does the rest.
     if let Some(c) = &caddyfile {
         files::replace(&ctx.dir.join(&c.name), c.after.as_bytes(), None)?;
@@ -892,7 +901,17 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
     c.wait_healthy(APP, ctx.ui)?;
     if caddy {
         // Its configuration reads the name from its environment.
-        c.recreate("caddy")?;
+        let runs = c
+            .recreate("caddy")
+            .and_then(|()| c.wait_running("caddy", ctx.ui));
+        if let Err(err) = runs {
+            let old = BeforePortfolio {
+                env: &before,
+                state: was_old.then_some(&state_before),
+                caddyfile: caddyfile.as_ref(),
+            };
+            return Err(old.put_back(ctx, &err));
+        }
     }
     if ctx.ui.mode == Mode::Json {
         ctx.ui.json(&result(true));
@@ -915,6 +934,53 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
         },
     });
     Ok(())
+}
+
+/// The files as they were before `config portfolio` wrote them.
+struct BeforePortfolio<'a> {
+    env: &'a str,
+    /// `fpostctl.toml`, when it was written.
+    state: Option<&'a Vec<u8>>,
+    caddyfile: Option<&'a NewCaddyfile>,
+}
+
+impl BeforePortfolio<'_> {
+    /// Puts the files back, because Caddy does not run with the new ones (`err`), and starts
+    /// new containers from them. The value is the error to end with.
+    fn put_back(&self, ctx: &mut Ctx, err: &CtlError) -> CtlError {
+        ctx.ui.warn(&err.to_string());
+        let first_line =
+            |e: &CtlError| e.to_string().lines().next().unwrap_or_default().to_string();
+        let reason = first_line(err);
+        let logs = shown::command("logs");
+        CtlError::Failed(match self.try_put_back(ctx).map_err(|e| first_line(&e)) {
+            Ok(()) => t!(
+                en: "Caddy does not run with this change ({reason}). Everything was put back: the portfolio's domain is as it was",
+                vi: "Caddy không chạy được với thay đổi này ({reason}). Mọi thứ đã được đưa lại như cũ: tên miền của portfolio vẫn như trước"
+            ),
+            Err(e) => t!(
+                en: "Caddy does not run with this change ({reason}). The old files could not all be put back, or Caddy does not run with them either: {e}. `{logs} --caddy` shows Caddy's logs",
+                vi: "Caddy không chạy được với thay đổi này ({reason}). Chưa đưa lại như cũ được hết, hoặc Caddy vẫn không chạy với các tệp cũ: {e}. Xem log của Caddy bằng `{logs} --caddy`"
+            ),
+        })
+    }
+
+    /// `.env` first: when this stops half way, the same command makes the whole change again.
+    fn try_put_back(&self, ctx: &mut Ctx) -> Result<()> {
+        write_private(&ctx.dir.join(".env"), self.env)?;
+        if let Some(state) = self.state {
+            files::replace(&ctx.dir.join(FILE_NAME), state, None)?;
+        }
+        if let Some(c) = self.caddyfile {
+            files::replace(&ctx.dir.join(&c.name), c.before.as_bytes(), None)?;
+        }
+        let c = Compose::new(ctx.r, &ctx.dir);
+        let app = c.recreate(APP).and_then(|()| c.wait_healthy(APP, ctx.ui));
+        // Also when the app is not well: Caddy must not keep the new name.
+        c.recreate("caddy")?;
+        c.wait_running("caddy", ctx.ui)?;
+        app
+    }
 }
 
 pub fn print_proxy_config(ctx: &mut Ctx) -> Result<()> {
@@ -1650,12 +1716,13 @@ mod tests {
 
     const CADDY_COMPOSE: &str = include_str!("../../deploy/docker-compose.yml");
     const SPLIT: &str = include_str!("../../deploy/Caddyfile.split");
-    const HEALTHY: &str =
-        "{\"Service\":\"featherpost\",\"State\":\"running\",\"Health\":\"healthy\"}\n";
+    const HEALTHY: &str = "\
+        {\"Service\":\"featherpost\",\"State\":\"running\",\"Health\":\"healthy\"}\n\
+        {\"Service\":\"caddy\",\"State\":\"running\",\"Health\":\"\"}\n";
 
     fn portfolio_run(
         dir: &std::path::Path,
-        r: &FakeRunner,
+        r: &dyn crate::runner::Runner,
         domain: Option<&str>,
         (mode, yes, dry_run): (Mode, bool, bool),
     ) -> (Result<()>, crate::ui::Captured) {
@@ -1832,6 +1899,96 @@ mod tests {
         assert_eq!(read(), "theirs\n");
         let saved = CtlFile::load(&dir).unwrap().unwrap();
         assert_eq!(saved.old_addresses, []);
+    }
+
+    const CADDY_STATE: &str = "ps --all --format json caddy";
+
+    fn caddy_is(state: &str) -> Out {
+        let line = format!("{{\"Service\":\"caddy\",\"State\":\"{state}\",\"Health\":\"\"}}\n");
+        out(0, &line, "")
+    }
+
+    /// A deployment whose Caddyfile is the one `CADDYFILE` names, with a redirect from
+    /// me.example.
+    fn with_own_caddyfile(dir: &std::path::Path) -> std::path::PathBuf {
+        use crate::address::{Addresses, OldAddress, OldRole, with_redirects};
+        with_caddy(dir);
+        let mut env = env_of(dir);
+        env.push_str("CADDYFILE=./mine/Caddyfile\n");
+        std::fs::write(dir.join(".env"), &env).unwrap();
+        let mut file = CtlFile::load(dir).unwrap().unwrap();
+        file.old_addresses = vec![OldAddress {
+            host: "me.example".into(),
+            role: OldRole::Blog,
+        }];
+        file.save(dir).unwrap();
+        let now = Addresses::from_env(&crate::envfile::EnvFile::parse(&env), DeployMode::Split);
+        let path = dir.join("mine/Caddyfile");
+        std::fs::create_dir(dir.join("mine")).unwrap();
+        std::fs::write(
+            &path,
+            with_redirects(SPLIT, &now, &file.old_addresses).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("Caddyfile.split"), "# not in use\n").unwrap();
+        path
+    }
+
+    #[test]
+    fn portfolio_edits_the_caddyfile_in_use() {
+        let (_t, dir) = deployment(5);
+        let used = with_own_caddyfile(&dir);
+        let r = FakeRunner::new();
+        r.on(&format!("{P} "), out(0, HEALTHY, ""));
+        portfolio_run(&dir, &r, Some("me.example"), PLAIN)
+            .0
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&used).unwrap(), SPLIT);
+        let other = std::fs::read_to_string(dir.join("Caddyfile.split")).unwrap();
+        assert_eq!(other, "# not in use\n");
+    }
+
+    #[test]
+    fn a_caddy_that_does_not_run_with_the_portfolios_name_puts_the_files_back() {
+        use crate::commands::testutil::Rig;
+        for (lang, back) in [
+            (crate::i18n::Lang::En, "put back"),
+            (crate::i18n::Lang::Vi, "đưa lại như cũ"),
+        ] {
+            crate::i18n::set(lang);
+            // It stops at start, cannot be started, or stays down after putting back too.
+            for (caddy, recreate, still_down) in [
+                (&["running", "restarting", "running"][..], &[0][..], false),
+                (&["running"], &[1, 0], false),
+                (&["exited"], &[0], true),
+            ] {
+                let (_t, dir) = deployment(5);
+                let used = with_own_caddyfile(&dir);
+                let toml = dir.join("fpostctl.toml");
+                let files = || [&used, &toml, &dir.join(".env")].map(|p| std::fs::read(p).unwrap());
+                let before = files();
+                let r = Rig::new(&dir);
+                r.fake.on(&format!("{P} "), out(0, HEALTHY, ""));
+                for state in caddy {
+                    r.on(CADDY_STATE, caddy_is(state));
+                }
+                for code in recreate {
+                    r.on("--force-recreate caddy", out(*code, "", "no such image"));
+                }
+                let (res, cap) = portfolio_run(&dir, &r, Some("me.example"), PLAIN);
+                let m = res.unwrap_err().to_string();
+                assert!(m.contains(back) && m.contains("addy"), "{m}");
+                assert_eq!(m.contains("`fpostctl logs --caddy`"), still_down, "{m}");
+                assert!(!cap.out().contains("DNS:"), "{}", cap.out());
+                assert_eq!(files(), before);
+                let started: Vec<String> = r
+                    .events()
+                    .iter()
+                    .filter_map(|c| c.split_once("--force-recreate ").map(|(_, s)| s.into()))
+                    .collect();
+                assert_eq!(started, ["featherpost", "caddy", "featherpost", "caddy"]);
+            }
+        }
     }
 
     #[test]

@@ -1904,7 +1904,7 @@ fn the_language_is_asked_first_and_saved() {
     let out = cap.out();
     assert!(
         out.contains(
-            "Blog và trang admin dùng chung một địa chỉ. Muốn tách riêng cho an toàn hơn, sau \
+            "Blog và trang admin dùng chung một tên miền. Muốn tách riêng cho an toàn hơn, sau \
              này chạy: fpostctl change-host"
         ),
         "{out}"

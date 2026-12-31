@@ -133,16 +133,23 @@ pub fn require(dir: &Path) -> Result<CtlFile> {
     Ok(file)
 }
 
-/// A usage error while a change of address is unfinished: its files are half old and half new,
+/// What to say while a change of address is unfinished: its files are half old and half new,
 /// and `change-host` puts back the old ones.
+pub(crate) fn unfinished_change(dir: &Path) -> Option<String> {
+    dir.join(CHANGE_DIR).exists().then(|| {
+        t!(
+            en: "a change of the blog's address did not finish: run `fpostctl change-host` first, it puts the old addresses back",
+            vi: "lần đổi tên miền trước chưa xong: hãy chạy `fpostctl change-host` trước, lệnh này đưa lại các tên miền cũ"
+        )
+    })
+}
+
+/// A usage error while a change of address is unfinished.
 pub fn refuse_unfinished_change(dir: &Path) -> Result<()> {
-    if !dir.join(CHANGE_DIR).exists() {
-        return Ok(());
+    match unfinished_change(dir) {
+        Some(why) => Err(CtlError::Usage(why)),
+        None => Ok(()),
     }
-    Err(CtlError::Usage(t!(
-        en: "a change of the blog's address did not finish: run `fpostctl change-host` first, it puts the old addresses back",
-        vi: "lần đổi tên miền trước chưa xong: hãy chạy `fpostctl change-host` trước, lệnh này đưa lại các địa chỉ cũ"
-    )))
 }
 
 #[cfg(test)]

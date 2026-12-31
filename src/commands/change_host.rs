@@ -118,8 +118,12 @@ fn flow(
         if ctx.dry_run {
             ctx.ui.info(&t!(
                 en: "dry run: nothing is changed. Without --dry-run, the old addresses are put back first",
-                vi: "chạy thử: không có gì thay đổi. Khi chạy thật, các địa chỉ cũ được đưa lại trước"
+                vi: "chạy thử: không có gì thay đổi. Khi chạy thật, các tên miền cũ được đưa lại trước"
             ));
+            if ctx.ui.mode == Mode::Json {
+                let value = json!({ "changed": false, "dry_run": true, "unfinished": true });
+                ctx.ui.json(&value);
+            }
             return Ok(());
         }
         continue_putting_back(ctx)?;
@@ -149,7 +153,7 @@ fn flow(
         return Ok(());
     }
     ctx.ui
-        .intro(&t!(en: "Change the blog's address", vi: "Đổi địa chỉ của blog"));
+        .intro(&t!(en: "Change the blog's address", vi: "Đổi tên miền"));
     let can_ask = ask.is_some();
     let Some(plan) = plan(ctx, a, &file, &env, before, after, can_ask, confirm)? else {
         nothing_changed(ctx, &file, &env);
@@ -249,7 +253,7 @@ fn nothing_to_change(ctx: &mut Ctx, now: &Addresses, old: &[OldAddress]) {
     }
     ctx.ui.outro_ok(&t!(
         en: "The blog has these addresses already: nothing to change",
-        vi: "Blog đã dùng đúng các địa chỉ này: không cần đổi gì"
+        vi: "Blog đã dùng đúng các tên miền này: không cần đổi gì"
     ));
 }
 
@@ -292,6 +296,8 @@ struct Wanted<'a> {
     /// Offered when there is none today.
     suggestion: Option<String>,
     prompt: String,
+    /// What has this name, for a message.
+    what: String,
 }
 
 /// The new addresses: from the flags, with today's for those that are not given, or from the
@@ -311,7 +317,7 @@ fn choose(
         (None, None) => {
             return Err(CtlError::Usage(t!(
                 en: "without a terminal, say what to change with --mode, --public-host, --admin-host or --pages-host: an address that is not given stays as it is",
-                vi: "khi không có terminal, hãy ghi rõ cần đổi gì bằng --mode, --public-host, --admin-host hoặc --pages-host: địa chỉ nào không ghi thì giữ nguyên"
+                vi: "khi không có terminal, hãy ghi rõ cần đổi gì bằng --mode, --public-host, --admin-host hoặc --pages-host: tên miền nào không ghi thì giữ nguyên"
             )));
         }
     };
@@ -334,7 +340,7 @@ fn choose(
     let mut find = |ui: &mut Ui, wanted: Wanted| -> Result<String> {
         let host = one_host(ui, by_flags, reborrow(&mut ask), &wanted, &taken, env)?;
         match &host {
-            Some(host) => taken.push(host.clone()),
+            Some(host) => taken.push((wanted.what, host.clone())),
             None => missing.push(wanted.flag),
         }
         Ok(host.unwrap_or_default())
@@ -347,6 +353,7 @@ fn choose(
             today: Some(&before.public),
             suggestion: None,
             prompt: t!(en: "Public host name (the blog)", vi: "Tên miền của blog"),
+            what: t!(en: "the blog", vi: "blog"),
         },
     )?;
     let (mut admin, mut pages) = (None, None);
@@ -359,6 +366,7 @@ fn choose(
                 today: before.admin.as_deref(),
                 suggestion: Some(suggested("admin", &public)),
                 prompt: t!(en: "Admin host name", vi: "Tên miền của trang admin"),
+                what: t!(en: "the admin", vi: "trang admin"),
             },
         )?);
         pages = Some(find(
@@ -369,6 +377,7 @@ fn choose(
                 today: before.pages.as_deref(),
                 suggestion: Some(suggested("pages", &public)),
                 prompt: t!(en: "HTML pages host name", vi: "Tên miền của các trang HTML"),
+                what: t!(en: "the HTML pages", vi: "trang HTML"),
             },
         )?);
     }
@@ -407,19 +416,19 @@ fn ask_mode(ui: &mut Ui, ask: &mut dyn Ask, today: DeployMode) -> Result<DeployM
             label
         });
     }
-    let question = t!(en: "How is the blog reached?", vi: "Mở blog bằng địa chỉ nào?");
+    let question = t!(en: "How is the blog reached?", vi: "Blog dùng mấy tên miền?");
     let refs: Vec<&str> = shown.iter().map(String::as_str).collect();
     Ok(modes[ask.choose(ui, &question, &refs)?])
 }
 
-/// A host name that differs from those `taken`; `None` when it is missing and nobody can be
-/// asked.
+/// A host name that differs from those `taken` (what has it, and the name); `None` when it is
+/// missing and nobody can be asked.
 fn one_host(
     ui: &mut Ui,
     by_flags: bool,
     ask: Option<&mut dyn Ask>,
     wanted: &Wanted,
-    taken: &[String],
+    taken: &[(String, String)],
     env: &EnvFile,
 ) -> Result<Option<String>> {
     let flag = wanted.flag;
@@ -432,7 +441,9 @@ fn one_host(
         None => None,
     };
     if let Some(host) = known {
-        return match clash(&host, taken, env) {
+        return match clash(&host, &wanted.what, taken, env) {
+            // A name of today can clash with a new one: no flag to blame then.
+            Some(why) if wanted.given.is_none() => Err(CtlError::Usage(why)),
             Some(why) => Err(CtlError::Usage(format!("{flag}: {why}"))),
             None => Ok(Some(host)),
         };
@@ -441,24 +452,24 @@ fn one_host(
     let suggestion = wanted
         .suggestion
         .as_deref()
-        .filter(|s| clash(s, taken, env).is_none());
+        .filter(|s| clash(s, &wanted.what, taken, env).is_none());
     loop {
         let default = wanted.today.or(suggestion);
         let host = ask_host(ui, ask, &wanted.prompt, default, valid_host)?;
-        match clash(&host, taken, env) {
+        match clash(&host, &wanted.what, taken, env) {
             Some(why) => ui.warn(&why),
             None => return Ok(Some(host)),
         }
     }
 }
 
-/// Why `host` cannot be one of the blog's names.
-fn clash(host: &str, taken: &[String], env: &EnvFile) -> Option<String> {
+/// Why `host` cannot be the name of `what`.
+fn clash(host: &str, what: &str, taken: &[(String, String)], env: &EnvFile) -> Option<String> {
     let portfolio = env.get(PORTFOLIO_HOST).unwrap_or_default();
-    if taken.iter().any(|t| t == host) {
+    if let Some((other, _)) = taken.iter().find(|(_, name)| name == host) {
         Some(t!(
-            en: "{host} is already used: each host name must differ",
-            vi: "{host} đã được dùng: mỗi tên miền phải khác nhau"
+            en: "{other} and {what} would both be at {host}: each host name must differ",
+            vi: "{other} và {what} cùng dùng {host}: mỗi tên miền phải khác nhau"
         ))
     } else if portfolio.trim().eq_ignore_ascii_case(host) {
         Some(t!(
@@ -744,13 +755,13 @@ fn show(ctx: &mut Ctx, a: &Args, plan: &Plan, env: &EnvFile) -> Result<()> {
     if admin != admin_host(before) {
         ui.info(&t!(
             en: "Everyone has to sign in again, because the admin's address changes.",
-            vi: "Mọi người phải đăng nhập lại, vì địa chỉ trang admin thay đổi."
+            vi: "Mọi người phải đăng nhập lại, vì tên miền của trang admin thay đổi."
         ));
     }
     if to_single {
         ui.warn(&t!(
             en: "the admin loses its own address, and with it one layer of protection",
-            vi: "trang admin không còn địa chỉ riêng, nên bớt đi một lớp bảo vệ"
+            vi: "trang admin không còn tên miền riêng, nên bớt đi một lớp bảo vệ"
         ));
     }
     if admin != admin_host(before) && is_set("GOOGLE_CLIENT_ID") {
@@ -781,14 +792,14 @@ fn show(ctx: &mut Ctx, a: &Args, plan: &Plan, env: &EnvFile) -> Result<()> {
             let list = gone.join(", ");
             ui.warn(&t!(
                 en: "old links that start with {list} no longer lead to their new address",
-                vi: "các link cũ bắt đầu bằng {list} sẽ không còn dẫn tới địa chỉ mới"
+                vi: "các link cũ bắt đầu bằng {list} sẽ không còn dẫn tới tên miền mới"
             ));
         }
     } else if !given_up.is_empty() {
         let list = given_up.join(", ");
         ui.info(&t!(
             en: "Keep the DNS records of {list}: links people saved go through them to the new address.",
-            vi: "Giữ bản ghi DNS của {list}: các link người đọc đã lưu cần chúng để tới địa chỉ mới."
+            vi: "Giữ bản ghi DNS của {list}: các link người đọc đã lưu cần chúng để tới tên miền mới."
         ));
     }
     if let (Some((now, _)), Some(then)) = (&plan.caddyfile, &plan.unused) {
@@ -809,7 +820,7 @@ fn show_proxy_work(ctx: &mut Ctx, plan: &Plan) -> Result<()> {
     let compose = std::fs::read_to_string(ctx.dir.join("docker-compose.yml"))?;
     ctx.ui.info(&t!(
         en: "Your reverse proxy must send the new addresses to the blog:",
-        vi: "Reverse proxy của bạn phải chuyển các địa chỉ mới tới blog:"
+        vi: "Reverse proxy của bạn phải chuyển các tên miền mới tới blog:"
     ));
     let needs = proxy_requirements(
         &compose,
@@ -838,7 +849,7 @@ fn show_proxy_work(ctx: &mut Ctx, plan: &Plan) -> Result<()> {
 fn switch(ctx: &mut Ctx, plan: &Plan) -> Result<Vec<String>> {
     let step = ctx.ui.step_start(&t!(
         en: "Writing the new addresses",
-        vi: "Đang ghi các địa chỉ mới"
+        vi: "Đang ghi các tên miền mới"
     ));
     let written = plan.write(&ctx.dir);
     finish_step(ctx.ui, step, written)?;
@@ -905,37 +916,58 @@ fn finish(ctx: &mut Ctx, plan: &Plan, unknown: &[String]) -> Result<()> {
         let folder = ctx.dir.join(CHANGE_DIR);
         let folder = folder.display();
         CtlError::Failed(t!(
-            en: "the blog has its new addresses, but {folder} could not be removed: {e}. Delete that folder by hand, or the next `fpostctl change-host` puts the old addresses back",
-            vi: "blog đã dùng địa chỉ mới, nhưng không xóa được {folder}: {e}. Hãy tự xóa thư mục đó, nếu không lần chạy `fpostctl change-host` sau sẽ đưa lại các địa chỉ cũ"
+            en: "the change is done, but {folder} could not be removed: {e}. Delete that folder by hand, or the next `fpostctl change-host` puts the old addresses back",
+            vi: "đã đổi xong, nhưng không xóa được {folder}: {e}. Hãy tự xóa thư mục đó, nếu không lần chạy `fpostctl change-host` sau sẽ đưa lại các tên miền cũ"
         ))
     })?;
     if ctx.ui.mode == Mode::Json {
         let value = result(&plan.after, &plan.file.old_addresses, true, unknown);
         ctx.ui.json(&value);
     }
-    let [blog, admin, _] = places(&plan.after);
+    let [blog, admin, pages] = places(&plan.after);
+    // `--forget-redirects` alone.
+    let same = plan.after == plan.before;
     ctx.ui.info(&t!(en: "Blog: {blog}", vi: "Blog: {blog}"));
     ctx.ui
         .info(&t!(en: "Admin: {admin}", vi: "Trang admin: {admin}"));
+    ctx.ui
+        .info(&t!(en: "HTML pages: {pages}", vi: "Trang HTML: {pages}"));
     if !unknown.is_empty() {
         let list = unknown.join(", ");
         ctx.ui.warn(&t!(
             en: "it could not be confirmed that {list} can be reached: as far as can be told from here, it does not point to this machine. Correct its DNS record; behind Cloudflare's proxy, open it in a browser to see",
-            vi: "chưa xác nhận được là vào được {list}: theo những gì máy này thấy, tên này chưa trỏ về máy này. Hãy sửa bản ghi DNS của nó; nếu dùng proxy của Cloudflare, hãy mở bằng trình duyệt để xem"
+            vi: "chưa kiểm tra được {list} có mở được hay không: theo những gì máy này thấy, tên này chưa trỏ về máy này. Hãy sửa bản ghi DNS của nó; nếu dùng proxy của Cloudflare, hãy mở bằng trình duyệt để xem"
         ));
-        ctx.ui.outro(&t!(
-            en: "The new addresses are set up, but not all of them could be checked",
-            vi: "Đã đặt địa chỉ mới, nhưng chưa kiểm tra được hết"
+        ctx.ui.outro(&if same {
+            t!(
+                en: "The old addresses no longer lead to the blog, but not all of today's could be checked",
+                vi: "Tên miền cũ không còn dẫn tới blog, nhưng chưa kiểm tra được hết các tên miền hiện tại"
+            )
+        } else {
+            t!(
+                en: "The new addresses are set up, but not all of them could be checked",
+                vi: "Đã đặt tên miền mới, nhưng chưa kiểm tra được hết"
+            )
+        });
+    } else if same && plan.file.proxy == Proxy::None {
+        ctx.ui.outro_ok(&t!(
+            en: "The old addresses are forgotten. If your reverse proxy still redirects them, remove those redirects there",
+            vi: "Đã bỏ các tên miền cũ. Nếu reverse proxy của bạn còn chuyển hướng chúng, hãy xóa các chuyển hướng đó"
+        ));
+    } else if same {
+        ctx.ui.outro_ok(&t!(
+            en: "The old addresses no longer lead to the blog",
+            vi: "Tên miền cũ không còn dẫn tới blog"
         ));
     } else if plan.file.proxy == Proxy::None {
         ctx.ui.outro_ok(&t!(
             en: "The blog's addresses are changed. Now change your reverse proxy as shown above",
-            vi: "Đã đổi địa chỉ của blog. Bây giờ hãy sửa reverse proxy của bạn như hướng dẫn ở trên"
+            vi: "Đã đổi tên miền của blog. Bây giờ hãy sửa reverse proxy của bạn như hướng dẫn ở trên"
         ));
     } else {
         ctx.ui.outro_ok(&t!(
             en: "The blog's addresses are changed",
-            vi: "Đã đổi địa chỉ của blog"
+            vi: "Đã đổi tên miền của blog"
         ));
     }
     Ok(())
@@ -950,23 +982,23 @@ fn first_line(err: &CtlError) -> String {
 fn undo_change(ctx: &mut Ctx, err: &CtlError) -> CtlError {
     ctx.ui.warn(&t!(
         en: "the change failed: {err}",
-        vi: "đổi địa chỉ không thành công: {err}"
+        vi: "đổi tên miền không thành công: {err}"
     ));
     let reason = first_line(err);
     CtlError::Failed(match put_back(ctx) {
         Ok(None) => t!(
             en: "the addresses were not changed ({reason}). Everything was put back: the blog has its old addresses again",
-            vi: "chưa đổi được địa chỉ ({reason}). Mọi thứ đã được đưa lại như cũ: blog dùng lại các địa chỉ cũ"
+            vi: "chưa đổi được tên miền ({reason}). Mọi thứ đã được đưa lại như cũ: blog dùng lại các tên miền cũ"
         ),
         Ok(Some(bad)) => t!(
             en: "the addresses were not changed ({reason}). Everything was put back, but {bad}. `fpostctl status` shows how the blog is doing",
-            vi: "chưa đổi được địa chỉ ({reason}). Mọi thứ đã được đưa lại như cũ, nhưng {bad}. Xem tình trạng blog bằng `fpostctl status`"
+            vi: "chưa đổi được tên miền ({reason}). Mọi thứ đã được đưa lại như cũ, nhưng {bad}. Xem tình trạng blog bằng `fpostctl status`"
         ),
         Err(e) => {
             let left = still_unfinished(ctx, &e);
             t!(
                 en: "the addresses could not be changed ({reason}). {left}",
-                vi: "chưa đổi được địa chỉ ({reason}). {left}"
+                vi: "chưa đổi được tên miền ({reason}). {left}"
             )
         }
     })
@@ -978,7 +1010,7 @@ fn still_unfinished(ctx: &Ctx, err: &CtlError) -> String {
     let folder = folder.display();
     t!(
         en: "Putting the old addresses back failed: {err}\nThe blog may be offline. The old files are safe in {folder}. Once the problem is solved, run `fpostctl change-host` again: it goes on putting them back",
-        vi: "Đưa lại các địa chỉ cũ không thành công: {err}\nBlog có thể đang không vào được. Các tệp cũ vẫn còn trong {folder}. Khi đã xử lý xong lỗi, hãy chạy lại `fpostctl change-host`: lệnh sẽ tiếp tục đưa chúng trở lại"
+        vi: "Đưa lại các tên miền cũ không thành công: {err}\nBlog có thể đang không vào được. Các tệp cũ vẫn còn trong {folder}. Khi đã xử lý xong lỗi, hãy chạy lại `fpostctl change-host`: lệnh sẽ tiếp tục đưa chúng trở lại"
     )
 }
 
@@ -988,7 +1020,7 @@ fn continue_putting_back(ctx: &mut Ctx) -> Result<()> {
         Ok(problem) => {
             ctx.ui.info(&t!(
                 en: "The blog has its old addresses again",
-                vi: "Blog đã dùng lại các địa chỉ cũ"
+                vi: "Blog đã dùng lại các tên miền cũ"
             ));
             if let Some(bad) = problem {
                 ctx.ui.warn(&bad);

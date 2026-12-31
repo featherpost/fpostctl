@@ -266,6 +266,7 @@ touched.
 - If a run is cut off, `.change-host/` stays in the deployment folder, and
   `update`, `rollback`, `restore` and the `config` commands that write refuse.
   Run `fpostctl change-host` again: it puts the old addresses back first.
+  `status` and `restart` warn about it.
 
 ## Update and rollback
 

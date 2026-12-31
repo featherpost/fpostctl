@@ -132,7 +132,7 @@ pub(crate) fn put_back_plan(
     if snapshot::keeps_addresses(&snap.path.join("config"), dir, mode)? {
         plan.push(t!(
             en: "keep the current addresses: the older ones in the snapshot are not brought back",
-            vi: "giữ các địa chỉ hiện tại: địa chỉ cũ trong snapshot không được đưa trở lại"
+            vi: "giữ các tên miền hiện tại: tên miền cũ trong snapshot không được đưa trở lại"
         ));
     }
     plan.extend([
@@ -689,7 +689,7 @@ mod tests {
     fn a_snapshot_from_before_change_host_keeps_todays_address() {
         for (lang, kept) in [
             (Lang::En, KEPT),
-            (Lang::Vi, "Blog giữ các địa chỉ hiện tại"),
+            (Lang::Vi, "Blog giữ các tên miền hiện tại"),
         ] {
             crate::i18n::set(lang);
             let (_t, dir) = deployment(5);
@@ -829,7 +829,7 @@ mod tests {
     fn a_dry_run_says_when_the_current_addresses_stay() {
         for (lang, said) in [
             (Lang::En, "keep the current addresses"),
-            (Lang::Vi, "giữ các địa chỉ hiện tại"),
+            (Lang::Vi, "giữ các tên miền hiện tại"),
         ] {
             crate::i18n::set(lang);
             for host in ["blog.example", "new.example"] {

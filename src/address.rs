@@ -192,7 +192,7 @@ fn checked<'a>(host: &'a str, from: &str) -> Result<&'a str> {
     }
     Err(CtlError::Failed(t!(
         en: "{from}: `{host}` is not a lowercase host name such as blog.example.com, so the redirects from the old addresses cannot be written",
-        vi: "{from}: `{host}` không phải tên miền viết thường như blog.example.com, nên không ghi được phần chuyển hướng từ địa chỉ cũ"
+        vi: "{from}: `{host}` không phải tên miền viết thường như blog.example.com, nên không ghi được phần chuyển hướng từ tên miền cũ"
     )))
 }
 

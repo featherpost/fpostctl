@@ -16,7 +16,8 @@ changes ship in 0.1.0-rc.6.
   the new names point to the server; and puts everything back when the blog does not answer.
   The bundled Caddy redirects the old addresses (302) until `--forget-redirects`. While a
   change is unfinished, `update`, `rollback`, `restore`, `config portfolio` and
-  `config publish` refuse until `change-host` has put the old addresses back.
+  `config publish` refuse until `change-host` has put the old addresses back, and `status`
+  (with `address_change_unfinished` in `--json`) and `restart` say so.
 
 ## [0.1.0-rc.15] - 2026-12-30
 

@@ -561,7 +561,7 @@ impl PutBack {
         if self.kept_addresses {
             ui.info(&t!(
                 en: "The blog keeps its current addresses: the older ones in the snapshot were not brought back.",
-                vi: "Blog giữ các địa chỉ hiện tại: địa chỉ cũ trong snapshot không được đưa trở lại."
+                vi: "Blog giữ các tên miền hiện tại: tên miền cũ trong snapshot không được đưa trở lại."
             ));
         }
         if let Some(warning) = &self.warning {
@@ -621,7 +621,7 @@ pub(crate) fn put_back_config_here(
                 let (name, saved) = (rel.display(), saved.display());
                 done.warning = Some(t!(
                     en: "the snapshot's {name} cannot take the redirects from the old addresses, so the current {name} stays: {err}. The snapshot's file is {saved}",
-                    vi: "{name} trong snapshot không nhận được phần chuyển hướng từ địa chỉ cũ, nên giữ {name} hiện tại: {err}. File của snapshot ở {saved}"
+                    vi: "{name} trong snapshot không nhận được phần chuyển hướng từ tên miền cũ, nên giữ {name} hiện tại: {err}. File của snapshot ở {saved}"
                 ));
                 instead.push((rel, None));
             }
@@ -629,7 +629,7 @@ pub(crate) fn put_back_config_here(
                 let name = rel.display();
                 done.warning = Some(t!(
                     en: "the snapshot's {name} was put back without the redirects from the old addresses: {err}",
-                    vi: "{name} trong snapshot được đưa trở lại nhưng thiếu phần chuyển hướng từ địa chỉ cũ: {err}"
+                    vi: "{name} trong snapshot được đưa trở lại nhưng thiếu phần chuyển hướng từ tên miền cũ: {err}"
                 ));
             }
         }

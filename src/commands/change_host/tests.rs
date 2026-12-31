@@ -5,10 +5,10 @@ use super::*;
 use crate::address::Addresses;
 use crate::address::{OldAddress, OldRole, with_redirects};
 use crate::commands::testutil::{Rig, deployment};
-use crate::commands::{Validate, config, restore, rollback, update};
+use crate::commands::{Validate, config, restore, rollback, service, status, update};
 use crate::envfile::EnvFile;
 use crate::i18n::{Lang, set};
-use crate::runner::{HttpResp, Out};
+use crate::runner::{Cmd, HttpResp, Out, Runner};
 use crate::state::CtlFile;
 use crate::templates::embedded_caddyfile;
 use crate::types::Proxy;
@@ -75,16 +75,7 @@ fn blog(mode: DeployMode, proxy: Proxy) -> (tempfile::TempDir, PathBuf) {
 
 /// Docker, GitHub and DNS all work, every `.test` name points here and answers.
 fn rig(dir: &Path) -> Rig {
-    let r = Rig::new(dir);
-    r.fake.on(
-        "ip -j addr",
-        out(
-            0,
-            &format!("[{{\"addr_info\":[{{\"local\":\"{HERE}\"}}]}}]"),
-            "",
-        ),
-    );
-    r.fake.on("docker compose", out(0, HEALTHY, ""));
+    let r = rig_without(dir, &[]);
     for mode in [DeployMode::Split, DeployMode::Single] {
         let url = format!(
             "https://raw.githubusercontent.com/featherpost/featherpost/v0.4.2/deploy/Caddyfile.{}",
@@ -94,11 +85,6 @@ fn rig(dir: &Path) -> Rig {
     }
     r.fake
         .on_http("http://127.0.0.1:3000/healthz", http(200, ""));
-    for host in ["blog", "admin", "pages", "new"] {
-        points_here(&r, &format!("{host}.test"));
-        r.fake
-            .on_http(&format!("https://{host}.test/healthz"), http(200, ""));
-    }
     r
 }
 
@@ -106,33 +92,59 @@ fn points_here(r: &Rig, host: &str) {
     r.fake.on_resolve(host, vec![HERE.parse().unwrap()]);
 }
 
-/// [`rig`] where these hosts do not answer.
+/// [`rig`] without GitHub, where these hosts do not answer.
 fn rig_without(dir: &Path, silent: &[&str]) -> Rig {
-    let r = rig(dir);
-    let quiet = Rig::new(dir);
-    quiet.fake.on(
-        "ip -j addr",
-        out(
-            0,
-            &format!("[{{\"addr_info\":[{{\"local\":\"{HERE}\"}}]}}]"),
-            "",
-        ),
-    );
-    quiet.fake.on("docker compose", out(0, HEALTHY, ""));
-    for host in ["blog", "admin", "pages", "new"] {
-        let host = format!("{host}.test");
-        points_here(&quiet, &host);
-        let status = if silent.contains(&host.as_str()) {
-            502
-        } else {
-            200
-        };
-        quiet
-            .fake
+    let r = Rig::new(dir);
+    let addr = format!("[{{\"addr_info\":[{{\"local\":\"{HERE}\"}}]}}]");
+    r.fake.on("ip -j addr", out(0, &addr, ""));
+    r.fake.on("docker compose", out(0, HEALTHY, ""));
+    for host in ["blog.test", "admin.test", "pages.test", "new.test"] {
+        points_here(&r, host);
+        let status = if silent.contains(&host) { 502 } else { 200 };
+        r.fake
             .on_http(&format!("https://{host}/healthz"), http(status, ""));
     }
-    drop(r);
-    quiet
+    r
+}
+
+/// Does something just before a command whose line contains `at`.
+struct Hooked<'a> {
+    r: &'a Rig,
+    at: &'a str,
+    act: &'a dyn Fn(),
+}
+
+impl Runner for Hooked<'_> {
+    fn run(&self, cmd: &Cmd) -> std::io::Result<Out> {
+        if cmd.line().contains(self.at) {
+            (self.act)();
+        }
+        self.r.run(cmd)
+    }
+
+    fn run_attached(&self, cmd: &Cmd) -> std::io::Result<i32> {
+        self.r.run_attached(cmd)
+    }
+
+    fn http_get(&self, url: &str, host: Option<&str>) -> std::result::Result<HttpResp, String> {
+        self.r.http_get(url, host)
+    }
+
+    fn download(&self, url: &str, max: u64) -> std::result::Result<Vec<u8>, String> {
+        self.r.download(url, max)
+    }
+
+    fn resolve(&self, host: &str) -> Vec<std::net::IpAddr> {
+        self.r.resolve(host)
+    }
+
+    fn now(&self) -> jiff::Timestamp {
+        self.r.now()
+    }
+
+    fn sleep(&self, d: std::time::Duration) {
+        self.r.sleep(d)
+    }
 }
 
 /// Every file under the folder with its bytes, without `data/`.
@@ -199,7 +211,13 @@ fn script(answers: &[&'static str]) -> Script {
 }
 
 /// Without a terminal, with `--yes`.
-fn go_with(dir: &Path, r: &Rig, a: &Args, mode: Mode, dry_run: bool) -> (Result<()>, Captured) {
+fn go_with(
+    dir: &Path,
+    r: &dyn Runner,
+    a: &Args,
+    mode: Mode,
+    dry_run: bool,
+) -> (Result<()>, Captured) {
     let (mut ui, cap) = Ui::capture(mode, true);
     let mut ctx = Ctx {
         dir: dir.to_path_buf(),
@@ -211,7 +229,7 @@ fn go_with(dir: &Path, r: &Rig, a: &Args, mode: Mode, dry_run: bool) -> (Result<
     (res, cap)
 }
 
-fn go(dir: &Path, r: &Rig, a: &Args) -> (Result<()>, Captured) {
+fn go(dir: &Path, r: &dyn Runner, a: &Args) -> (Result<()>, Captured) {
     go_with(dir, r, a, Mode::Plain, false)
 }
 
@@ -353,7 +371,8 @@ fn one_to_three_writes_env_state_and_caddyfile() {
     assert!(caddyfile.contains("redir /admin* https://admin.test{uri} 302"));
     assert_eq!(started(&r), ["featherpost", "caddy"]);
     let out = cap.out();
-    assert!(out.contains("https://admin.test"), "{out}");
+    assert!(out.contains("Admin: https://admin.test\n"), "{out}");
+    assert!(out.contains("HTML pages: https://pages.test\n"), "{out}");
     assert!(!out.contains("hunter2"), "{out}");
     assert!(!dir.join(".change-host").exists());
     assert!(!dir.join(".change-host.tmp").exists());
@@ -626,6 +645,123 @@ fn a_damaged_fpostctl_toml_is_repaired() {
         .unwrap();
     go(&dir, &r, &to_single()).0.unwrap();
     assert_eq!(files(&dir), before);
+}
+
+#[test]
+fn a_caddy_that_cannot_be_restarted_puts_everything_back() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let before = files(&dir);
+    let r = rig(&dir);
+    r.on("force-recreate caddy", out(1, "", "port is taken"));
+    r.on("force-recreate caddy", out(0, "", ""));
+    let m = failed(go(&dir, &r, &to_split()).0);
+    assert!(m.contains("port is taken"), "{m}");
+    assert!(m.contains("Everything was put back"), "{m}");
+    assert_eq!(files(&dir), before);
+    assert_eq!(
+        started(&r),
+        ["featherpost", "caddy", "featherpost", "caddy"]
+    );
+}
+
+#[test]
+fn a_change_that_cannot_be_ended_says_what_to_do() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let before = files(&dir);
+    let r = rig(&dir);
+    // Not a folder, so it cannot be removed as one.
+    let in_the_way = dir.join(".change-host.tmp");
+    let hooked = Hooked {
+        r: &r,
+        at: CADDY_PS,
+        act: &|| std::fs::write(&in_the_way, "").unwrap(),
+    };
+    let m = failed(go(&dir, &hooked, &rename()).0);
+    let folder = dir.join(".change-host").display().to_string();
+    assert!(m.contains(&folder) && m.contains("by hand"), "{m}");
+    assert_eq!(env_of(&dir).get("PUBLIC_HOST").as_deref(), Some("new.test"));
+
+    // The same at the end of putting back: it can be done again.
+    let same = Args {
+        public_host: Some("blog.test".into()),
+        ..Args::default()
+    };
+    let m = failed(go(&dir, &hooked, &same).0);
+    assert!(m.contains("run `fpostctl change-host` again"), "{m}");
+    std::fs::remove_file(&in_the_way).unwrap();
+    go(&dir, &r, &same).0.unwrap();
+    assert_eq!(files(&dir), before);
+}
+
+#[test]
+fn files_that_are_back_already_do_not_stop_putting_back() {
+    for back in [".env", "fpostctl.toml", "Caddyfile.split"] {
+        let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+        let before = files(&dir);
+        interrupted(&dir);
+        for name in [".env", "fpostctl.toml"] {
+            std::fs::write(dir.join(name), "half").unwrap();
+        }
+        match before.get(back) {
+            Some(bytes) => std::fs::write(dir.join(back), bytes).unwrap(),
+            None => std::fs::remove_file(dir.join(back)).unwrap(),
+        }
+        go(&dir, &rig(&dir), &to_single()).0.unwrap();
+        assert_eq!(files(&dir), before, "{back}");
+    }
+}
+
+#[test]
+fn a_dry_run_over_an_unfinished_change_prints_json() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    interrupted(&dir);
+    let (res, cap) = go_with(&dir, &rig(&dir), &to_split(), Mode::Json, true);
+    res.unwrap();
+    let v: serde_json::Value = serde_json::from_str(cap.out().trim()).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({ "changed": false, "dry_run": true, "unfinished": true })
+    );
+}
+
+#[test]
+fn status_and_restart_name_an_unfinished_change() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let run = |restart: bool, mode: Mode| {
+        let r = rig(&dir);
+        let (mut ui, cap) = Ui::capture(mode, false);
+        let mut ctx = Ctx {
+            dir: dir.clone(),
+            r: &r,
+            ui: &mut ui,
+            dry_run: false,
+        };
+        if restart {
+            service::restart(&mut ctx).unwrap();
+        } else {
+            status::run(&mut ctx).unwrap();
+        }
+        cap
+    };
+    let json =
+        |cap: &Captured| -> serde_json::Value { serde_json::from_str(cap.out().trim()).unwrap() };
+    for restart in [false, true] {
+        let out = run(restart, Mode::Plain).out();
+        assert!(!out.contains("change-host"), "{out}");
+    }
+    assert_eq!(
+        json(&run(false, Mode::Json))["address_change_unfinished"],
+        false
+    );
+    interrupted(&dir);
+    for restart in [false, true] {
+        let out = run(restart, Mode::Plain).out();
+        let named = |l: &&str| l.starts_with("warning: ") && l.contains("`fpostctl change-host`");
+        assert_eq!(out.lines().filter(named).count(), 1, "{out}");
+    }
+    let cap = run(false, Mode::Json);
+    assert_eq!(json(&cap)["address_change_unfinished"], true);
+    assert!(!cap.out().contains("change-host"), "{}", cap.out());
 }
 
 #[test]
@@ -976,7 +1112,13 @@ fn forget_redirects_empties_the_list_and_the_caddyfile() {
     // Alone it keeps the addresses and needs no other flag.
     let (res, cap) = go(&dir, &r, &forget);
     res.unwrap();
-    assert!(cap.out().contains("blog.test"), "{}", cap.out());
+    let said = cap.out();
+    assert!(said.contains("blog.test"), "{said}");
+    assert!(
+        said.contains("ok: The old addresses no longer lead to the blog"),
+        "{said}"
+    );
+    assert!(!said.contains("addresses are changed"), "{said}");
     assert_eq!(
         text(&dir, "Caddyfile.single"),
         embedded_caddyfile(DeployMode::Single)
@@ -995,6 +1137,23 @@ fn forget_redirects_empties_the_list_and_the_caddyfile() {
     };
     go(&dir, &r, &args).0.unwrap();
     assert!(!text(&dir, "Caddyfile.single").contains("fpostctl redirects"));
+
+    // Without Caddy nothing was shown, so nothing is referred to.
+    let (_t, dir) = blog(DeployMode::Single, Proxy::None);
+    let r = rig(&dir);
+    go(&dir, &r, &rename()).0.unwrap();
+    let forget = Args {
+        forget_redirects: true,
+        ..Args::default()
+    };
+    let (res, cap) = go(&dir, &r, &forget);
+    res.unwrap();
+    let said = cap.out();
+    assert!(
+        !said.contains("shown above") && !said.contains("addresses are changed"),
+        "{said}"
+    );
+    assert!(said.contains("your reverse proxy"), "{said}");
 }
 
 #[test]
@@ -1062,8 +1221,29 @@ fn missing_and_wrong_flags_are_named() {
     }
     let m = usage(go(&dir, &r, &split(host("a.test"), None)).0);
     assert!(!m.contains("--admin-host"), "{m}");
+    let m = usage(go(&dir, &r, &split(host("a.test"), host("a.test"))).0);
+    assert!(m.starts_with("--pages-host: "), "{m}");
     assert_eq!(files(&dir), before);
     assert!(r.events().is_empty());
+}
+
+#[test]
+fn a_clash_does_not_name_a_flag_that_was_not_given() {
+    let (_t, dir) = blog(DeployMode::Split, Proxy::Caddy);
+    for (taken, other) in [
+        ("admin.test", "the admin"),
+        ("pages.test", "the HTML pages"),
+    ] {
+        let args = Args {
+            public_host: Some(taken.into()),
+            ..Args::default()
+        };
+        let m = usage(go(&dir, &rig(&dir), &args).0);
+        assert!(!m.contains("--"), "{m}");
+        for want in ["the blog", other, taken] {
+            assert!(m.contains(want), "{want}: {m}");
+        }
+    }
 }
 
 #[test]
@@ -1201,7 +1381,20 @@ fn change_host_speaks_vietnamese() {
     for want in ["đăng nhập lại", "Giữ bản ghi DNS", "Trang admin"] {
         assert!(out.contains(want), "{want}: {out}");
     }
+    assert!(out.contains("Đổi tên miền"), "{out}");
     let (res, _) = go(&dir, &rig(&dir), &Args::default());
     assert!(usage(res).contains("--public-host"));
+    let args = Args {
+        skip_dns_check: true,
+        ..rename()
+    };
+    let r = rig(&dir);
+    r.fake.on_resolve("new.test", vec![]);
+    let (res, cap) = go(&dir, &r, &args);
+    res.unwrap();
+    let out = cap.out();
+    let want = "chưa kiểm tra được new.test có mở được hay không";
+    assert!(out.contains(want), "{out}");
+    assert!(!out.contains("địa chỉ"), "{out}");
     set(Lang::En);
 }

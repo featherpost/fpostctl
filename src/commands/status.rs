@@ -149,6 +149,7 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
         let value = json!({
             "version": st.version,
             "pending_version": st.pending_version,
+            "address_change_unfinished": state::unfinished_change(&ctx.dir).is_some(),
             "container": { "health": health, "uptime": uptime },
             "hosts": host_health.iter().map(|h| json!({
                 "host": h.host, "ok": h.ok, "detail": h.detail,
@@ -173,6 +174,9 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     let ui = &mut *ctx.ui;
     ui.intro("Featherpost status");
     ui.info(&format!("Version: {}", st.version));
+    if let Some(w) = state::unfinished_change(&ctx.dir) {
+        ui.warn(&w);
+    }
     if let Some(w) = unfinished(&st) {
         ui.warn(&w);
     }

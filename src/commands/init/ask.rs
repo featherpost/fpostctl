@@ -169,7 +169,7 @@ pub(super) fn ask_quick(
     let ui = &mut *ctx.ui;
     ui.info(&t!(
         en: "The blog and the admin share one address. To separate them later, which is safer, run: fpostctl change-host",
-        vi: "Blog và trang admin dùng chung một địa chỉ. Muốn tách riêng cho an toàn hơn, sau này chạy: fpostctl change-host"
+        vi: "Blog và trang admin dùng chung một tên miền. Muốn tách riêng cho an toàn hơn, sau này chạy: fpostctl change-host"
     ));
     let public_host = ask_host(
         ui,
@@ -227,7 +227,7 @@ pub(super) fn ask_answers(
     ];
     let mode = match ask.choose(
         ui,
-        &t!(en: "How is the blog reached?", vi: "Mở blog bằng địa chỉ nào?"),
+        &t!(en: "How is the blog reached?", vi: "Blog dùng mấy tên miền?"),
         &labels.each_ref().map(String::as_str),
     )? {
         0 => DeployMode::Split,

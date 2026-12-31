@@ -7,6 +7,7 @@ use crate::address::{self, Addresses, with_redirects};
 use crate::docker::{APP, Compose, Health};
 use crate::envfile::{Finding, Level, PORTFOLIO_HOST, write_private};
 use crate::error::{CtlError, Result};
+use crate::files;
 use crate::health::check_hosts;
 use crate::release;
 use crate::state::{self, CtlFile};
@@ -658,9 +659,7 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
     }
     // `.env` last: when this stops half way, the same command does the rest.
     if let Some(c) = &caddyfile {
-        let tmp = ctx.dir.join(format!("{}.fpostctl-tmp", c.name));
-        std::fs::write(&tmp, &c.after)?;
-        std::fs::rename(&tmp, ctx.dir.join(&c.name))?;
+        files::replace(&ctx.dir.join(&c.name), c.after.as_bytes(), None)?;
     }
     if was_old {
         file.save(&ctx.dir)?;

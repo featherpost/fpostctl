@@ -72,6 +72,9 @@ pub fn stop(ctx: &mut Ctx) -> Result<()> {
 
 pub fn restart(ctx: &mut Ctx) -> Result<()> {
     load(ctx)?;
+    if let Some(w) = state::unfinished_change(&ctx.dir) {
+        ctx.ui.warn(&w);
+    }
     let c = Compose::new(ctx.r, &ctx.dir);
     if ctx.dry_run {
         plan(ctx, &restart_plan(&c, RECREATE));

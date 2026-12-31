@@ -15,11 +15,11 @@ use std::time::Duration;
 
 use self::ask::{ask_answers, ask_quick, normalise_host};
 use self::docker_setup::{Machine, ensure_docker};
-use self::existing::{Search, in_docker, refusal, refuse_if_done, same_folder};
+use self::existing::{Search, in_docker, refusal, refuse_if_done};
 use self::files::{data_folder, write_files};
 use self::probe::checks;
-use super::{Ask, Ctx, Terminal, hosts, remote, wait_for_hosts_within};
-use crate::dir::{Later, SYSTEM_DIR};
+use super::{Ask, Ctx, Terminal, hosts, wait_for_hosts_within};
+use crate::dir::SYSTEM_DIR;
 use crate::dns::{self, DnsOutcome};
 use crate::docker::{APP, Compose};
 use crate::envfile::EnvFile;
@@ -28,6 +28,7 @@ use crate::health::check_hosts;
 use crate::i18n::{self, Lang};
 use crate::release;
 use crate::runner::cmd;
+use crate::shown::{self, Caller};
 use crate::state::{CtlFile, InitAnswers, RunState};
 use crate::templates::proxy_requirements;
 use crate::types::{Channel, DeployMode, Proxy};
@@ -88,12 +89,12 @@ pub fn run(ctx: &mut Ctx, force: bool, explicit_dir: bool) -> Result<()> {
         &search,
         &mut Terminal,
         &Machine::here(),
-        &crate::dir::later_here(),
+        Caller::here(),
     )
 }
 
 /// `ask_lang`: `FPOSTCTL_LANG` does not give the language, so the chosen folder or the person
-/// does. `later`: what a later command without `--dir` may work on.
+/// does. `caller`: whom the commands in messages are for.
 fn flow(
     ctx: &mut Ctx,
     force: bool,
@@ -101,8 +102,10 @@ fn flow(
     search: &Search,
     ask: &mut dyn Ask,
     machine: &Machine,
-    later: &Later,
+    caller: Caller,
 ) -> Result<()> {
+    shown::set(caller);
+    shown::work_in(&ctx.dir);
     if ask_lang {
         match saved_language(&ctx.dir) {
             Some(lang) => i18n::set(lang),
@@ -117,6 +120,7 @@ fn flow(
             en: "An init that did not finish is in {shown}: going on in that folder",
             vi: "Có lần cài chưa xong ở {shown}: làm tiếp ở thư mục đó"
         ));
+        shown::work_in(&dir);
         ctx.dir = dir;
     }
     let existing = CtlFile::load(&ctx.dir)?;
@@ -129,8 +133,9 @@ fn flow(
         if !theirs.is_empty() {
             let (dir, list) = (ctx.dir.display(), theirs.join(", "));
             return Err(CtlError::Usage(t!(
-                en: "{dir} already has {list}, not written by fpostctl (there is no fpostctl.toml): move it away, or run `fpostctl init --force` to replace it",
-                vi: "{dir} đã có {list} không phải do fpostctl tạo (không có fpostctl.toml): hãy chuyển đi chỗ khác, hoặc chạy `fpostctl init --force` để thay thế"
+                en: "{dir} already has {list}, not written by fpostctl (there is no fpostctl.toml): move it away, or run `{init} --force` to replace it",
+                vi: "{dir} đã có {list} không phải do fpostctl tạo (không có fpostctl.toml): hãy chuyển đi chỗ khác, hoặc chạy `{init} --force` để thay thế",
+                init = shown::command("init")
             )));
         }
     }
@@ -204,11 +209,10 @@ fn flow(
 
     if done < 2 {
         if checks(ctx, ask, &answers)? == DnsOutcome::Quit {
-            let dir = std::path::absolute(&ctx.dir)?;
-            let dir = dir.display();
             ctx.ui.outro_ok(&t!(
-                en: "Stopped here, your answers are saved. To continue: `fpostctl init --dir {dir}`",
-                vi: "Đã dừng, các câu trả lời đã được lưu. Để làm tiếp: `fpostctl init --dir {dir}`"
+                en: "Stopped here, your answers are saved. To continue: `{init}`",
+                vi: "Đã dừng, các câu trả lời đã được lưu. Để làm tiếp: `{init}`",
+                init = shown::command("init")
             ));
             return Ok(());
         }
@@ -225,8 +229,9 @@ fn flow(
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
                 CtlError::Failed(t!(
-                    en: ".env has no FEATHERPOST_VERSION: run `fpostctl init --force` to start over",
-                    vi: ".env không có FEATHERPOST_VERSION: chạy `fpostctl init --force` để làm lại từ đầu"
+                    en: ".env has no FEATHERPOST_VERSION: run `{init} --force` to start over",
+                    vi: ".env không có FEATHERPOST_VERSION: chạy `{init} --force` để làm lại từ đầu",
+                    init = shown::command("init")
                 ))
             })?
     };
@@ -255,12 +260,11 @@ fn flow(
     });
     // Before the hosts are asked: the containers run, whether or not they answer.
     file.save(&ctx.dir)?;
-    let at = dir_option(&ctx.dir, later);
     let reached = match answers.proxy {
-        Proxy::Caddy => reached_through_caddy(ctx, &hosts(&env, answers.mode), &at),
-        Proxy::None => app_answers(ctx, &hosts(&env, answers.mode), &at),
+        Proxy::Caddy => reached_through_caddy(ctx, &hosts(&env, answers.mode)),
+        Proxy::None => app_answers(ctx, &hosts(&env, answers.mode)),
     };
-    next_steps(ctx, &env, &answers, reached, &at)?;
+    next_steps(ctx, &env, &answers, reached)?;
     let dir = ctx.dir.display();
     if reached {
         ctx.ui.outro_ok(&t!(
@@ -315,6 +319,12 @@ fn wants_quick(ui: &mut Ui, ask: &mut dyn Ask) -> Result<bool> {
 fn create_deployment_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|e| {
         let (dir, variable) = (dir.display(), crate::dir::DIR_ENV);
+        if crate::dir::is_root() {
+            return CtlError::Failed(t!(
+                en: "cannot create the deployment folder {dir}: {e}. Use another folder with --dir or {variable}",
+                vi: "không tạo được thư mục cài đặt {dir}: {e}. Hãy chọn thư mục khác bằng --dir hoặc {variable}"
+            ));
+        }
         CtlError::Failed(t!(
             en: "cannot create the deployment folder {dir}: {e}. Create it and give it to this user (sudo mkdir -p {dir} && sudo chown $USER: {dir}), or use another folder with --dir or {variable}",
             vi: "không tạo được thư mục cài đặt {dir}: {e}. Hãy tạo thư mục và giao cho người dùng này (sudo mkdir -p {dir} && sudo chown $USER: {dir}), hoặc chọn thư mục khác bằng --dir hoặc {variable}"
@@ -417,25 +427,10 @@ pub(super) fn finish_step(ui: &mut Ui, step: crate::ui::StepId, res: Result<()>)
     }
 }
 
-/// ` --dir <folder>` for the commands shown, or nothing when they work on `dir` anyway.
-fn dir_option(dir: &Path, later: &Later) -> String {
-    let env_agrees = later.env.as_ref().is_none_or(|env| same_folder(dir, env));
-    if env_agrees && same_folder(dir, &later.usual) {
-        return String::new();
-    }
-    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let dir = dir.display().to_string();
-    let plain = dir
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'));
-    let dir = if plain { dir } else { remote::quote(&dir) };
-    format!(" --dir {dir}")
-}
-
 /// Whether every host answers through Caddy, after waiting for them. Only a host that points
 /// to this machine is asked: behind another name there may be another server, such as the one
 /// the blog moves away from. Says what to do when a host is missing.
-fn reached_through_caddy(ctx: &mut Ctx, names: &[String], at: &str) -> bool {
+fn reached_through_caddy(ctx: &mut Ctx, names: &[String]) -> bool {
     let names: Vec<String> = names.iter().map(|name| normalise_host(name)).collect();
     let elsewhere = dns::not_here(ctx.r, &names);
     let (unknown, waited): (Vec<String>, Vec<String>) = names
@@ -478,15 +473,16 @@ fn reached_through_caddy(ctx: &mut Ctx, names: &[String], at: &str) -> bool {
         vi: "- Cổng 80 và 443 có thể đang bị chặn: hãy mở cả hai trong phần tường lửa (firewall) trên trang của nhà cung cấp máy chủ"
     ));
     ctx.ui.info(&t!(
-        en: "After correcting it, wait a few minutes, then check with: `fpostctl config check{at}`",
-        vi: "Sửa xong, đợi vài phút rồi kiểm tra bằng: `fpostctl config check{at}`"
+        en: "After correcting it, wait a few minutes, then check with: `{config_check}`",
+        vi: "Sửa xong, đợi vài phút rồi kiểm tra bằng: `{config_check}`",
+        config_check = shown::command("config check")
     ));
     false
 }
 
 /// Whether the app answers for every host on this machine, where the person's own proxy
 /// will ask it.
-fn app_answers(ctx: &mut Ctx, names: &[String], at: &str) -> bool {
+fn app_answers(ctx: &mut Ctx, names: &[String]) -> bool {
     let checks = check_hosts(ctx.r, names, Proxy::None);
     for h in &checks {
         let (host, detail) = (&h.host, &h.detail);
@@ -497,8 +493,9 @@ fn app_answers(ctx: &mut Ctx, names: &[String], at: &str) -> bool {
             ));
         } else {
             ctx.ui.warn(&t!(
-                en: "{host} does not answer yet ({detail}); certificates can take a minute. Check later with `fpostctl config check{at}`",
-                vi: "{host} chưa trả lời ({detail}); lấy chứng chỉ HTTPS có thể mất một phút. Kiểm tra lại sau bằng `fpostctl config check{at}`"
+                en: "{host} does not answer yet ({detail}); certificates can take a minute. Check later with `{config_check}`",
+                vi: "{host} chưa trả lời ({detail}); lấy chứng chỉ HTTPS có thể mất một phút. Kiểm tra lại sau bằng `{config_check}`",
+                config_check = shown::command("config check")
             ));
         }
     }
@@ -539,13 +536,7 @@ pub(crate) fn setup_link(logs: &str, admin_host: &str) -> Option<String> {
 
 /// Step 7: the blog's address, how to create the first admin, commands for later when the
 /// blog is `reached`, and for no proxy what the proxy must do.
-fn next_steps(
-    ctx: &mut Ctx,
-    env: &EnvFile,
-    answers: &InitAnswers,
-    reached: bool,
-    at: &str,
-) -> Result<()> {
+fn next_steps(ctx: &mut Ctx, env: &EnvFile, answers: &InitAnswers, reached: bool) -> Result<()> {
     let host = |key: &str| normalise_host(&env.get(key).unwrap_or_default());
     let public = host("PUBLIC_HOST");
     ctx.ui.info(&t!(
@@ -576,19 +567,24 @@ fn next_steps(
         });
         ctx.ui.raw(&link);
         ctx.ui.info(&t!(
-            en: "or create the first admin with: fpostctl run{at} -- create-admin --username <you>",
-            vi: "hoặc tạo tài khoản admin đầu tiên bằng: fpostctl run{at} -- create-admin --username <tên>"
+            en: "or create the first admin with: {run} -- create-admin --username <you>",
+            vi: "hoặc tạo tài khoản admin đầu tiên bằng: {run} -- create-admin --username <tên>",
+            run = shown::command("run")
         ));
     } else {
         ctx.ui.info(&t!(
-            en: "No link to create the admin account was found: there may be an admin already, or the logs cannot be read. To look for it: `fpostctl logs{at}`. If there is no admin yet, create one with: `fpostctl run{at} -- create-admin --username <you>`",
-            vi: "Không tìm thấy đường dẫn tạo tài khoản admin: có thể đã có admin, hoặc không đọc được log. Để tự xem: `fpostctl logs{at}`. Nếu chưa có admin, tạo bằng: `fpostctl run{at} -- create-admin --username <tên>`"
+            en: "No link to create the admin account was found: there may be an admin already, or the logs cannot be read. To look for it: `{logs}`. If there is no admin yet, create one with: `{run} -- create-admin --username <you>`",
+            vi: "Không tìm thấy đường dẫn tạo tài khoản admin: có thể đã có admin, hoặc không đọc được log. Để tự xem: `{logs}`. Nếu chưa có admin, tạo bằng: `{run} -- create-admin --username <tên>`",
+            logs = shown::command("logs"),
+            run = shown::command("run")
         ));
     }
     if reached {
         ctx.ui.info(&t!(
-            en: "For later: `fpostctl status{at}` shows how the blog is doing, `fpostctl update{at}` installs a newer version",
-            vi: "Dùng về sau: `fpostctl status{at}` để xem tình trạng blog, `fpostctl update{at}` để cài bản mới hơn"
+            en: "For later: `{status}` shows how the blog is doing, `{update}` installs a newer version",
+            vi: "Dùng về sau: `{status}` để xem tình trạng blog, `{update}` để cài bản mới hơn",
+            status = shown::command("status"),
+            update = shown::command("update")
         ));
     }
     if answers.proxy == Proxy::None {

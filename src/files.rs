@@ -6,12 +6,22 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::error::{CtlError, Result};
+use crate::shown::root_advice;
 
 /// `err` with the path it is about.
 pub(crate) fn at(path: &Path, err: std::io::Error) -> CtlError {
     // Without the `.` of a path such as `/srv/blog/./Caddyfile.split`.
     let path: PathBuf = path.components().collect();
-    CtlError::Failed(format!("{}: {err}", path.display()))
+    CtlError::Failed(format!("{}: {err}{}", path.display(), root_advice(&err)))
+}
+
+/// The error for a file that cannot be read, with what to do when only root may.
+pub(crate) fn cannot_read(path: &Path, err: &std::io::Error) -> CtlError {
+    let (path, advice) = (path.display(), root_advice(err));
+    CtlError::Failed(t!(
+        en: "cannot read {path}: {err}{advice}",
+        vi: "không đọc được {path}: {err}{advice}"
+    ))
 }
 
 /// Writes a file through a temporary one beside it, synced to disk before it takes the name.

@@ -10,13 +10,14 @@ use UpdateOutcome::{Available, UpToDate, Updated};
 use plan::{Prepared, prepare, semver_of, split_image, target};
 
 use super::rollback::{self, OFFICIAL_IMAGE};
-use super::{Ctx, config, data_path, hosts, human_bytes, wait_for_hosts};
+use super::{Ctx, config, data_path, hosts, human_bytes, read_env, wait_for_hosts};
 use crate::docker::{APP, Compose};
-use crate::envfile::{self, EnvFile, Level};
+use crate::envfile::{self, Level};
 use crate::error::{CtlError, Result};
 use crate::i18n;
 use crate::release;
 use crate::runner::cmd;
+use crate::shown;
 use crate::snapshot::{self, Fallback, PutBack, Snapshot};
 use crate::state::{self, CtlFile, RunState};
 use crate::templates;
@@ -129,9 +130,9 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
         ));
         return Ok(UpToDate);
     };
-    let old_env = std::fs::read_to_string(ctx.dir.join(".env"))?;
+    let env = read_env(&ctx.dir)?;
+    let old_env = env.to_string();
     let prep = prepare(ctx, &file, &t, &old_env)?;
-    let env = EnvFile::parse(&old_env);
     let downgrade = match (&current, &t.release) {
         (Some(cur), Some((rel, _))) if rel.version < *cur => Some(cur.to_string()),
         _ => None,
@@ -159,11 +160,12 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
         ui.warn(&t!(
             en: "{} is older than the running {cur}. An older server cannot read data that a newer \
                  one has migrated: the data must be restored from a snapshot taken on {} \
-                 (`fpostctl restore`).",
+                 (`{restore}`).",
             vi: "{} cũ hơn bản {cur} đang chạy. Bản cũ không đọc được dữ liệu mà bản mới đã chuyển \
                  đổi: phải khôi phục dữ liệu từ một bản sao lưu tạo lúc blog đang chạy bản {} \
-                 (`fpostctl restore`).",
-            t.label, t.label
+                 (`{restore}`).",
+            t.label, t.label,
+            restore = shown::command("restore")
         ));
     }
 
@@ -194,12 +196,13 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
         let name = st.last_update_snapshot.as_deref().unwrap_or_default();
         t!(
             en: "Finish the update to {} now? If it fails, nothing is put back automatically; \
-                 `fpostctl rollback` would put back snapshot {name} from {}.",
+                 `{rollback}` would put back snapshot {name} from {}.",
             vi: "Làm nốt lần cập nhật lên {} ngay bây giờ? Nếu gặp lỗi, sẽ không có gì được tự động đưa \
-                 lại như cũ; khi đó bạn có thể chạy `fpostctl rollback` để khôi phục bản sao lưu \
+                 lại như cũ; khi đó bạn có thể chạy `{rollback}` để khôi phục bản sao lưu \
                  {name} tạo lúc {}.",
             t.label,
-            rollback::taken_at(name)
+            rollback::taken_at(name),
+            rollback = shown::command("rollback")
         )
     } else if downgrade.is_some() {
         t!(en: "Go back to {} now?", vi: "Quay về {} ngay bây giờ?", t.label)
@@ -446,10 +449,11 @@ fn dry_run_steps(
     ));
     steps.push(match kept {
         Some(name) => t!(
-            en: "on failure after the restart: nothing is put back (`fpostctl rollback` \
+            en: "on failure after the restart: nothing is put back (`{rollback}` \
                  puts back {name})",
             vi: "nếu lỗi sau khi khởi động lại: không có gì được đưa lại như cũ (muốn khôi phục {name} \
-                 thì chạy `fpostctl rollback`)"
+                 thì chạy `{rollback}`)",
+            rollback = shown::command("rollback")
         ),
         None => t!(
             en: "on failure: roll back to the snapshot",
@@ -469,10 +473,11 @@ fn same_version(to: &str, pending: &str) -> bool {
 
 /// The command that finishes an update to `pending`.
 pub(crate) fn finish_command(pending: &str) -> String {
+    let update = shown::command("update");
     if semver_of(pending).is_some() {
-        format!("fpostctl update --to {pending}")
+        format!("{update} --to {pending}")
     } else {
-        format!("fpostctl update --image {pending}")
+        format!("{update} --image {pending}")
     }
 }
 
@@ -481,16 +486,18 @@ pub(crate) fn unfinished(pending: &str, st: &RunState) -> String {
     let finish = finish_command(pending);
     match &st.last_update_snapshot {
         Some(snap) => t!(
-            en: "an update to {pending} did not finish: run `fpostctl rollback` to put back \
+            en: "an update to {pending} did not finish: run `{rollback}` to put back \
                  snapshot {snap}, or `{finish}` to finish it",
-            vi: "lần cập nhật lên {pending} chưa xong: hãy chạy `fpostctl rollback` để khôi phục bản \
-                 sao lưu {snap}, hoặc `{finish}` để làm tiếp cho xong"
+            vi: "lần cập nhật lên {pending} chưa xong: hãy chạy `{rollback}` để khôi phục bản \
+                 sao lưu {snap}, hoặc `{finish}` để làm tiếp cho xong",
+            rollback = shown::command("rollback")
         ),
         None => t!(
             en: "an update to {pending} did not finish and no snapshot was recorded: \
-                 `fpostctl restore` puts back a snapshot",
+                 `{restore}` puts back a snapshot",
             vi: "lần cập nhật lên {pending} chưa xong và không ghi lại bản sao lưu nào: dùng \
-                 `fpostctl restore` để khôi phục một bản sao lưu"
+                 `{restore}` để khôi phục một bản sao lưu",
+            restore = shown::command("restore")
         ),
     }
 }
@@ -560,10 +567,11 @@ fn preflight(ctx: &Ctx, data: &Path) -> Result<()> {
         .collect();
     if !errors.is_empty() {
         return Err(CtlError::Failed(t!(
-            en: "the configuration check failed, nothing was changed (`fpostctl config check` \
+            en: "the configuration check failed, nothing was changed (`{config_check}` \
                  shows the details):\n  {}",
-            vi: "cấu hình có lỗi, chưa có gì thay đổi (xem chi tiết bằng `fpostctl config check`):\n  {}",
-            errors.join("\n  ")
+            vi: "cấu hình có lỗi, chưa có gì thay đổi (xem chi tiết bằng `{config_check}`):\n  {}",
+            errors.join("\n  "),
+            config_check = shown::command("config check")
         )));
     }
     Ok(())
@@ -662,14 +670,14 @@ fn put_back_config_only(
     if let Err(e) = back {
         return CtlError::Failed(t!(
             en: "the update to {label} failed ({reason}), and putting back the configuration of \
-                 {old} failed too: {e}\nThe data was not touched by fpostctl. Run `fpostctl \
-                 rollback` to put back snapshot {} (configuration and data); `fpostctl status` \
+                 {old} failed too: {e}\nThe data was not touched by fpostctl. Run `{rollback}` to put back snapshot {} (configuration and data); `{status}` \
                  shows what runs.",
             vi: "cập nhật lên {label} không thành công ({reason}), và cũng không đưa lại được cấu hình \
-                 của {old}: {e}\nfpostctl chưa đụng tới dữ liệu. Hãy chạy `fpostctl rollback` để khôi \
-                 phục bản sao lưu {} (cấu hình và dữ liệu); xem bản nào đang chạy bằng `fpostctl \
-                 status`.",
-            snap.name
+                 của {old}: {e}\nfpostctl chưa đụng tới dữ liệu. Hãy chạy `{rollback}` để khôi \
+                 phục bản sao lưu {} (cấu hình và dữ liệu); xem bản nào đang chạy bằng `{status}`.",
+            snap.name,
+            rollback = shown::command("rollback"),
+            status = shown::command("status")
         ));
     }
     file.state = Some(before.clone());
@@ -731,13 +739,14 @@ fn roll_back(
         )),
         Err(e) => CtlError::Failed(t!(
             en: "the update to {label} failed ({reason}), and the automatic rollback failed too, so \
-                 the blog may be down: {e}\nThe snapshot of {old} is in {}. Run `fpostctl rollback` \
-                 to try again; `fpostctl status` shows what runs.",
+                 the blog may be down: {e}\nThe snapshot of {old} is in {}. Run `{rollback}` \
+                 to try again; `{status}` shows what runs.",
             vi: "cập nhật lên {label} không thành công ({reason}), và cũng không tự động quay lại bản \
                  trước được, nên blog có thể đang không vào được: {e}\nBản sao lưu của {old} nằm trong \
-                 {}. Hãy chạy `fpostctl rollback` để thử lại; xem bản nào đang chạy bằng `fpostctl \
-                 status`.",
-            snap.path.display()
+                 {}. Hãy chạy `{rollback}` để thử lại; xem bản nào đang chạy bằng `{status}`.",
+            snap.path.display(),
+            rollback = shown::command("rollback"),
+            status = shown::command("status")
         )),
     }
 }
@@ -787,12 +796,13 @@ fn left_unfinished(
         .unwrap_or(&before.version);
     CtlError::Failed(t!(
         en: "The update to {label} did not finish and the new version is not healthy: {reason}. \
-             Nothing was put back. To go back to {prev}, run `fpostctl rollback`: it puts back \
+             Nothing was put back. To go back to {prev}, run `{rollback}`: it puts back \
              snapshot {} from {}; everything written since then is lost.",
         vi: "Lần cập nhật lên {label} chưa xong và bản mới không chạy tốt: {reason}. Chưa có gì được \
-             đưa lại như cũ. Muốn quay lại {prev}, hãy chạy `fpostctl rollback`: lệnh này khôi phục \
+             đưa lại như cũ. Muốn quay lại {prev}, hãy chạy `{rollback}`: lệnh này khôi phục \
              bản sao lưu {} tạo lúc {}; mọi thứ thêm hoặc sửa từ lúc đó đến nay sẽ mất.",
         snap.name,
-        rollback::taken_at(&snap.name)
+        rollback::taken_at(&snap.name),
+        rollback = shown::command("rollback")
     ))
 }

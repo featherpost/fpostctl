@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::error::{CtlError, Result};
 use crate::runner::{Cmd, Out, Runner};
+use crate::shown;
 use crate::ui::Ui;
 
 /// How long `wait_healthy` waits before giving up.
@@ -44,14 +45,16 @@ pub struct Compose<'a> {
 fn bind_hint(said: &str) -> Option<String> {
     if said.contains("cannot assign requested address") {
         Some(t!(
-            en: "This machine has no such IP address: an address the app is published on must be one of this machine's own (see `ip -br addr`). Docker in a VM, such as Colima on a Mac, cannot publish on the Mac's addresses. Change the list with `fpostctl config publish <IP:PORT>...` or `fpostctl config publish --none`.",
-            vi: "Máy này không có địa chỉ IP đó: blog chỉ mở được trên địa chỉ của chính máy này (xem `ip -br addr`). Docker chạy trong máy ảo, như Colima trên Mac, không dùng được địa chỉ của máy Mac. Đổi danh sách bằng `fpostctl config publish <IP:PORT>...` hoặc `fpostctl config publish --none`."
+            en: "This machine has no such IP address: an address the app is published on must be one of this machine's own (see `ip -br addr`). Docker in a VM, such as Colima on a Mac, cannot publish on the Mac's addresses. Change the list with `{config_publish} <IP:PORT>...` or `{config_publish} --none`.",
+            vi: "Máy này không có địa chỉ IP đó: blog chỉ mở được trên địa chỉ của chính máy này (xem `ip -br addr`). Docker chạy trong máy ảo, như Colima trên Mac, không dùng được địa chỉ của máy Mac. Đổi danh sách bằng `{config_publish} <IP:PORT>...` hoặc `{config_publish} --none`.",
+            config_publish = shown::command("config publish")
         ))
     } else if said.contains("address already in use") || said.contains("port is already allocated")
     {
         Some(t!(
-            en: "Another program already uses that port: stop it, or publish on another port (`fpostctl config publish`, without Caddy).",
-            vi: "Cổng đó đang được chương trình khác dùng: hãy tắt chương trình đó, hoặc dùng cổng khác (`fpostctl config publish`, khi không dùng Caddy)."
+            en: "Another program already uses that port: stop it, or publish on another port (`{config_publish}`, without Caddy).",
+            vi: "Cổng đó đang được chương trình khác dùng: hãy tắt chương trình đó, hoặc dùng cổng khác (`{config_publish}`, khi không dùng Caddy).",
+            config_publish = shown::command("config publish")
         ))
     } else {
         None

@@ -7,6 +7,7 @@ use crate::commands::{Ask, Ctx, Validate};
 use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
 use crate::runner::{Runner, cmd};
+use crate::shown;
 use crate::state::InitAnswers;
 use crate::templates::{
     compose_project, network_app, valid_network_name, valid_publish_list, valid_subnet,
@@ -100,8 +101,9 @@ fn agree(env: Option<&EnvFile>, key: &str, answer: &str) -> Result<()> {
     let same = |v: &str| v == answer || (key.ends_with("_HOST") && normalise_host(v) == answer);
     match env.and_then(|e| e.get(key)).filter(|v| !v.is_empty()) {
         Some(v) if !same(&v) => Err(CtlError::Usage(t!(
-            en: "the existing .env says {key}={v}, and init does not change it. Answer the same to finish the installation, then change it with `fpostctl change-host`.",
-            vi: "Tệp .env đang ghi {key}={v}, và init không đổi giá trị này. Hãy trả lời giống như vậy để cài xong, rồi đổi bằng `fpostctl change-host`."
+            en: "the existing .env says {key}={v}, and init does not change it. Answer the same to finish the installation, then change it with `{change_host}`.",
+            vi: "Tệp .env đang ghi {key}={v}, và init không đổi giá trị này. Hãy trả lời giống như vậy để cài xong, rồi đổi bằng `{change_host}`.",
+            change_host = shown::command("change-host")
         ))),
         _ => Ok(()),
     }
@@ -160,16 +162,18 @@ pub(super) fn ask_quick(
     if env.and_then(|e| e.get("DEPLOY_MODE")).as_deref() == Some(DeployMode::Split.as_str()) {
         let dir = ctx.dir.display();
         return Err(CtlError::Usage(t!(
-            en: "{dir} is already set up for three domains, and Quick uses only one. Nothing was changed. To keep the three domains, run `fpostctl init` again and choose `Custom`",
-            vi: "{dir} đã được thiết lập cho 3 tên miền, còn kiểu Nhanh chỉ dùng 1. Chưa có gì thay đổi. Muốn giữ 3 tên miền, hãy chạy lại `fpostctl init` rồi chọn `Tùy chỉnh`"
+            en: "{dir} is already set up for three domains, and Quick uses only one. Nothing was changed. To keep the three domains, run `{init}` again and choose `Custom`",
+            vi: "{dir} đã được thiết lập cho 3 tên miền, còn kiểu Nhanh chỉ dùng 1. Chưa có gì thay đổi. Muốn giữ 3 tên miền, hãy chạy lại `{init}` rồi chọn `Tùy chỉnh`",
+            init = shown::command("init")
         )));
     }
     agree(env, "DEPLOY_MODE", mode.as_str())?;
     let data_path = data_in(&ctx.dir)?;
     let ui = &mut *ctx.ui;
     ui.info(&t!(
-        en: "The blog and the admin share one address. To separate them later, which is safer, run: fpostctl change-host",
-        vi: "Blog và trang admin dùng chung một tên miền. Muốn tách riêng cho an toàn hơn, sau này chạy: fpostctl change-host"
+        en: "The blog and the admin share one address. To separate them later, which is safer, run: {change_host}",
+        vi: "Blog và trang admin dùng chung một tên miền. Muốn tách riêng cho an toàn hơn, sau này chạy: {change_host}",
+        change_host = shown::command("change-host")
     ));
     let public_host = ask_host(
         ui,
@@ -624,16 +628,18 @@ pub(super) fn shared_note(name: &str, proxy: Proxy, trust: &Trust, target: &str)
             (
                 true,
                 t!(
-                    en: "every container on {name} reaches the app directly ({target}), past your proxy's rules; the app believes the client address only from {remote}, so a proxy container there would show every reader as its own address: add its address later (`fpostctl config publish --proxy {flag},<IP>`)",
-                    vi: "mọi container trên {name} đều gọi thẳng được blog ({target}), không qua các quy tắc của proxy; blog chỉ tin địa chỉ người đọc do {remote} báo, nên nếu có container proxy ở đó, mọi người đọc sẽ hiện ra với địa chỉ của nó: khi ấy hãy thêm địa chỉ của nó (`fpostctl config publish --proxy {flag},<IP>`)"
+                    en: "every container on {name} reaches the app directly ({target}), past your proxy's rules; the app believes the client address only from {remote}, so a proxy container there would show every reader as its own address: add its address later (`{config_publish} --proxy {flag},<IP>`)",
+                    vi: "mọi container trên {name} đều gọi thẳng được blog ({target}), không qua các quy tắc của proxy; blog chỉ tin địa chỉ người đọc do {remote} báo, nên nếu có container proxy ở đó, mọi người đọc sẽ hiện ra với địa chỉ của nó: khi ấy hãy thêm địa chỉ của nó (`{config_publish} --proxy {flag},<IP>`)",
+                    config_publish = shown::command("config publish")
                 ),
             )
         }
         (Proxy::None, true, true) => (
             true,
             t!(
-                en: "every container on {name} reaches the app directly ({target}), past your proxy's rules, and without TRUSTED_PROXIES the app believes the client address any of them sends: put only your proxy and containers you trust on {name}, or give your proxy container a fixed address there and name it later with `fpostctl config publish --proxy <IP>`",
-                vi: "mọi container trên {name} đều gọi thẳng được blog ({target}), không qua các quy tắc của proxy, và khi không có TRUSTED_PROXIES thì blog tin địa chỉ người đọc do bất kỳ container nào báo: chỉ để proxy và các container bạn tin tưởng trên {name}, hoặc đặt cho container proxy một địa chỉ cố định ở đó rồi khai báo sau bằng `fpostctl config publish --proxy <IP>`"
+                en: "every container on {name} reaches the app directly ({target}), past your proxy's rules, and without TRUSTED_PROXIES the app believes the client address any of them sends: put only your proxy and containers you trust on {name}, or give your proxy container a fixed address there and name it later with `{config_publish} --proxy <IP>`",
+                vi: "mọi container trên {name} đều gọi thẳng được blog ({target}), không qua các quy tắc của proxy, và khi không có TRUSTED_PROXIES thì blog tin địa chỉ người đọc do bất kỳ container nào báo: chỉ để proxy và các container bạn tin tưởng trên {name}, hoặc đặt cho container proxy một địa chỉ cố định ở đó rồi khai báo sau bằng `{config_publish} --proxy <IP>`",
+                config_publish = shown::command("config publish")
             ),
         ),
     }

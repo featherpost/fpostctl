@@ -19,6 +19,7 @@ use crate::envfile::{EnvFile, PORTFOLIO_HOST, write_private};
 use crate::error::{CtlError, Result};
 use crate::files;
 use crate::release;
+use crate::shown;
 use crate::snapshot::caddyfile_in;
 use crate::state::{self, CHANGE_DIR, CtlFile};
 use crate::templates::{compose_project, diff, embedded_caddyfile, proxy_requirements};
@@ -139,8 +140,9 @@ fn flow(
     let before = Addresses::from_env(&env, file.mode);
     if before.public.is_empty() {
         return Err(CtlError::Usage(t!(
-            en: ".env has no PUBLIC_HOST: run `fpostctl config check`",
-            vi: ".env không có PUBLIC_HOST: hãy chạy `fpostctl config check`"
+            en: ".env has no PUBLIC_HOST: run `{config_check}`",
+            vi: ".env không có PUBLIC_HOST: hãy chạy `{config_check}`",
+            config_check = shown::command("config check")
         )));
     }
     let after = if a.forget_redirects && !a.names_an_address() {
@@ -580,10 +582,10 @@ fn plan(
 
 fn read(dir: &Path, path: &Path) -> Result<Vec<u8>> {
     std::fs::read(dir.join(path)).map_err(|e| {
-        let name = path.display();
+        let (name, advice) = (path.display(), shown::root_advice(&e));
         CtlError::Failed(t!(
-            en: "cannot read {name}: {e}. Nothing was changed",
-            vi: "không đọc được {name}: {e}. Chưa có gì thay đổi"
+            en: "cannot read {name}: {e}{advice}. Nothing was changed",
+            vi: "không đọc được {name}: {e}{advice}. Chưa có gì thay đổi"
         ))
     })
 }
@@ -776,8 +778,9 @@ fn show(ctx: &mut Ctx, a: &Args, plan: &Plan, env: &EnvFile) -> Result<()> {
     }
     if to_split && !is_set(PORTFOLIO_HOST) {
         ui.info(&t!(
-            en: "The portfolio, if you use it, is hidden until it has a domain of its own: `fpostctl config portfolio <domain>`",
-            vi: "Trang portfolio, nếu bạn có dùng, sẽ bị ẩn cho đến khi có tên miền riêng: `fpostctl config portfolio <tên miền>`"
+            en: "The portfolio, if you use it, is hidden until it has a domain of its own: `{config_portfolio} <domain>`",
+            vi: "Trang portfolio, nếu bạn có dùng, sẽ bị ẩn cho đến khi có tên miền riêng: `{config_portfolio} <tên miền>`",
+            config_portfolio = shown::command("config portfolio")
         ));
     }
     let given_up = plan.given_up();
@@ -916,8 +919,9 @@ fn finish(ctx: &mut Ctx, plan: &Plan, unknown: &[String]) -> Result<()> {
         let folder = ctx.dir.join(CHANGE_DIR);
         let folder = folder.display();
         CtlError::Failed(t!(
-            en: "the change is done, but {folder} could not be removed: {e}. Delete that folder by hand, or the next `fpostctl change-host` puts the old addresses back",
-            vi: "đã đổi xong, nhưng không xóa được {folder}: {e}. Hãy tự xóa thư mục đó, nếu không lần chạy `fpostctl change-host` sau sẽ đưa lại các tên miền cũ"
+            en: "the change is done, but {folder} could not be removed: {e}. Delete that folder by hand, or the next `{change_host}` puts the old addresses back",
+            vi: "đã đổi xong, nhưng không xóa được {folder}: {e}. Hãy tự xóa thư mục đó, nếu không lần chạy `{change_host}` sau sẽ đưa lại các tên miền cũ",
+            change_host = shown::command("change-host")
         ))
     })?;
     if ctx.ui.mode == Mode::Json {
@@ -991,8 +995,9 @@ fn undo_change(ctx: &mut Ctx, err: &CtlError) -> CtlError {
             vi: "chưa đổi được tên miền ({reason}). Mọi thứ đã được đưa lại như cũ: blog dùng lại các tên miền cũ"
         ),
         Ok(Some(bad)) => t!(
-            en: "the addresses were not changed ({reason}). Everything was put back, but {bad}. `fpostctl status` shows how the blog is doing",
-            vi: "chưa đổi được tên miền ({reason}). Mọi thứ đã được đưa lại như cũ, nhưng {bad}. Xem tình trạng blog bằng `fpostctl status`"
+            en: "the addresses were not changed ({reason}). Everything was put back, but {bad}. `{status}` shows how the blog is doing",
+            vi: "chưa đổi được tên miền ({reason}). Mọi thứ đã được đưa lại như cũ, nhưng {bad}. Xem tình trạng blog bằng `{status}`",
+            status = shown::command("status")
         ),
         Err(e) => {
             let left = still_unfinished(ctx, &e);
@@ -1009,8 +1014,9 @@ fn still_unfinished(ctx: &Ctx, err: &CtlError) -> String {
     let folder = ctx.dir.join(CHANGE_DIR);
     let folder = folder.display();
     t!(
-        en: "Putting the old addresses back failed: {err}\nThe blog may be offline. The old files are safe in {folder}. Once the problem is solved, run `fpostctl change-host` again: it goes on putting them back",
-        vi: "Đưa lại các tên miền cũ không thành công: {err}\nBlog có thể đang không vào được. Các tệp cũ vẫn còn trong {folder}. Khi đã xử lý xong lỗi, hãy chạy lại `fpostctl change-host`: lệnh sẽ tiếp tục đưa chúng trở lại"
+        en: "Putting the old addresses back failed: {err}\nThe blog may be offline. The old files are safe in {folder}. Once the problem is solved, run `{change_host}` again: it goes on putting them back",
+        vi: "Đưa lại các tên miền cũ không thành công: {err}\nBlog có thể đang không vào được. Các tệp cũ vẫn còn trong {folder}. Khi đã xử lý xong lỗi, hãy chạy lại `{change_host}`: lệnh sẽ tiếp tục đưa chúng trở lại",
+        change_host = shown::command("change-host")
     )
 }
 
@@ -1055,8 +1061,9 @@ fn put_back(ctx: &mut Ctx) -> Result<Option<String>> {
             // It may be Docker that does not answer, not Caddy that stopped.
             let reason = first_line(&e);
             problems.push(t!(
-                en: "Caddy was not seen running steadily: {reason} (`fpostctl logs --caddy` shows its logs)",
-                vi: "chưa thấy Caddy chạy ổn định: {reason} (xem log của Caddy bằng `fpostctl logs --caddy`)"
+                en: "Caddy was not seen running steadily: {reason} (`{logs} --caddy` shows its logs)",
+                vi: "chưa thấy Caddy chạy ổn định: {reason} (xem log của Caddy bằng `{logs} --caddy`)",
+                logs = shown::command("logs")
             ));
         }
     }

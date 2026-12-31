@@ -10,6 +10,7 @@ use crate::health::check_hosts;
 use crate::i18n;
 use crate::release;
 use crate::runner::cmd;
+use crate::shown;
 use crate::snapshot::{self, Snapshot};
 use crate::state::{self, CtlFile, RunState};
 use crate::types::Proxy;
@@ -22,8 +23,9 @@ pub(super) fn health_word(h: Health) -> String {
         Health::Unhealthy => t!(en: "unhealthy", vi: "đang gặp lỗi"),
         Health::Stopped => t!(en: "stopped", vi: "đã dừng"),
         Health::Restarting => t!(
-            en: "restarting (it stops at start: see `fpostctl logs`)",
-            vi: "khởi động lại liên tục (vừa chạy đã dừng: xem `fpostctl logs`)"
+            en: "restarting (it stops at start: see `{logs}`)",
+            vi: "khởi động lại liên tục (vừa chạy đã dừng: xem `{logs}`)",
+            logs = shown::command("logs")
         ),
         Health::Missing => t!(en: "not running", vi: "không chạy"),
     }
@@ -66,8 +68,9 @@ pub(super) fn unfinished(st: &RunState) -> Option<String> {
     st.pending_version.as_ref().map(|v| {
         let finish = super::update::finish_command(v);
         t!(
-            en: "update to {v} did not finish \u{2014} run `{finish}` to finish it or `fpostctl rollback`",
-            vi: "lần cập nhật lên {v} chưa xong \u{2014} hãy chạy `{finish}` để làm tiếp cho xong, hoặc `fpostctl rollback` để quay lại bản trước"
+            en: "update to {v} did not finish \u{2014} run `{finish}` to finish it or `{rollback}`",
+            vi: "lần cập nhật lên {v} chưa xong \u{2014} hãy chạy `{finish}` để làm tiếp cho xong, hoặc `{rollback}` để quay lại bản trước",
+            rollback = shown::command("rollback")
         )
     })
 }
@@ -130,7 +133,10 @@ fn memory(ctx: &Ctx) -> Option<(u64, u64)> {
 
 pub fn run(ctx: &mut Ctx) -> Result<()> {
     let (file, st) = deployed(ctx)?;
-    let env = read_env(&ctx.dir).ok();
+    let (env, no_env) = match read_env(&ctx.dir) {
+        Ok(env) => (Some(env), None),
+        Err(err) => (None, Some(err)),
+    };
     let c = Compose::new(ctx.r, &ctx.dir);
 
     let state = c.health(APP).ok();
@@ -214,6 +220,9 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     if let Some(w) = unfinished(&st) {
         ui.warn(&w);
     }
+    if let Some(err) = no_env {
+        ui.warn(&err.to_string());
+    }
     match &uptime {
         // Docker's own words, such as `3 hours ago`.
         Some(up) => ui.info(&t!(
@@ -281,10 +290,11 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
         let list: Vec<String> = aside.iter().map(|p| p.display().to_string()).collect();
         ui.warn(&t!(
             en: "data moved aside when a snapshot was put back: {} \u{2014} remove it when you no \
-                 longer need it (`fpostctl snapshots --remove-aside`)",
+                 longer need it (`{snapshots} --remove-aside`)",
             vi: "dữ liệu cũ được cất riêng khi khôi phục bản sao lưu: {} \u{2014} khi không cần nữa, \
-                 hãy xóa bằng `fpostctl snapshots --remove-aside`",
-            list.join(", ")
+                 hãy xóa bằng `{snapshots} --remove-aside`",
+            list.join(", "),
+            snapshots = shown::command("snapshots")
         ));
     }
     Ok(())
@@ -299,9 +309,10 @@ fn own_image(st: &RunState) -> Option<String> {
         .then(|| {
             t!(
                 en: "this deployment runs your own image {image}, which fpostctl cannot compare \
-                     with the releases (`fpostctl update --to <VERSION>` goes back to an official one)",
+                     with the releases (`{update} --to <VERSION>` goes back to an official one)",
                 vi: "blog này chạy image riêng {image}, fpostctl không so sánh được với các bản phát \
-                     hành (muốn quay về bản chính thức: `fpostctl update --to <phiên bản>`)"
+                     hành (muốn quay về bản chính thức: `{update} --to <phiên bản>`)",
+                update = shown::command("update")
             )
         })
 }

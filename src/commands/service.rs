@@ -4,7 +4,7 @@
 
 use serde_json::json;
 
-use super::{Ctx, data_path, human_bytes, read_env};
+use super::{Ctx, data_path, human_bytes, read_env, refuse_unreadable_env};
 use crate::docker::{APP, Compose};
 use crate::error::{CtlError, Result};
 use crate::snapshot;
@@ -21,7 +21,9 @@ const RECREATE: &[&str] = &["up", "-d", "--force-recreate"];
 const MANUAL: &str = "manual";
 
 fn load(ctx: &Ctx) -> Result<CtlFile> {
-    state::require(&ctx.dir)
+    let file = state::require(&ctx.dir)?;
+    refuse_unreadable_env(&ctx.dir)?;
+    Ok(file)
 }
 
 /// Print the commands a dry run would execute.

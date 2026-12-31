@@ -44,11 +44,11 @@ pub fn set(lang: Lang) {
     CURRENT.set(lang);
 }
 
-/// Runs `f` with English messages, for text that goes into `--json`.
+/// Runs `f` with English messages and plain commands, for text that goes into `--json`.
 pub(crate) fn in_english<T>(f: impl FnOnce() -> T) -> T {
     let chosen = lang();
     set(Lang::En);
-    let value = f();
+    let value = crate::shown::plain(f);
     set(chosen);
     value
 }

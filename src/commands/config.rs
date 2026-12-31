@@ -11,6 +11,7 @@ use crate::files;
 use crate::health::check_hosts;
 use crate::i18n::{self, LANG_ENV, Lang};
 use crate::release;
+use crate::shown;
 use crate::state::{self, CtlFile};
 use crate::templates::{
     EMBEDDED_NO_PROXY, compose_project, diff, has_custom_import, proxy_requirements, proxy_target,
@@ -62,10 +63,11 @@ fn trusted_findings(env: &crate::envfile::EnvFile, file: &CtlFile) -> Vec<Findin
             "TRUSTED_PROXIES",
             t!(
                 en: "is not set while the app is published for other servers: any host on that \
-                     private network may set the client address (`fpostctl config publish --proxy <IP>`)",
+                     private network may set the client address (`{config_publish} --proxy <IP>`)",
                 vi: "chưa được đặt trong khi blog mở cho máy chủ khác: máy nào trong mạng nội bộ đó \
                      cũng tự đặt được địa chỉ người đọc mà blog nhận \
-                     (`fpostctl config publish --proxy <IP>`)"
+                     (`{config_publish} --proxy <IP>`)",
+                config_publish = shown::command("config publish")
             ),
         )),
         (Proxy::None, None) => {
@@ -75,11 +77,12 @@ fn trusted_findings(env: &crate::envfile::EnvFile, file: &CtlFile) -> Vec<Findin
                     "TRUSTED_PROXIES",
                     t!(
                         en: "is not set while the app is on the shared Docker network {n}: any \
-                             container there may set the client address (`fpostctl config publish \
+                             container there may set the client address (`{config_publish} \
                              --proxy <IP>`)",
                         vi: "chưa được đặt trong khi blog dùng chung Docker network {n}: container \
                              nào ở đó cũng tự đặt được địa chỉ người đọc mà blog nhận \
-                             (`fpostctl config publish --proxy <IP>`)"
+                             (`{config_publish} --proxy <IP>`)",
+                        config_publish = shown::command("config publish")
                     ),
                 ));
             }
@@ -127,13 +130,14 @@ fn container_trust(ctx: &Ctx, env: &crate::envfile::EnvFile, file: &CtlFile) -> 
         "TRUSTED_PROXIES",
         t!(
             en: "names no address on the shared Docker network {n} ({}): a proxy container there \
-                 shows every reader as its own address. Add its address (`fpostctl config publish \
+                 shows every reader as its own address. Add its address (`{config_publish} \
                  --proxy {},<IP>`)",
             vi: "không có địa chỉ nào thuộc Docker network dùng chung {n} ({}): nếu có container \
                  proxy ở đó, mọi người đọc sẽ hiện ra với địa chỉ của nó. Hãy thêm địa chỉ của nó \
-                 (`fpostctl config publish --proxy {},<IP>`)",
+                 (`{config_publish} --proxy {},<IP>`)",
             subnets.join(", "),
-            list.join(",")
+            list.join(","),
+            config_publish = shown::command("config publish")
         ),
     )]
 }
@@ -149,8 +153,9 @@ pub fn findings(ctx: &Ctx) -> Result<Vec<Finding>> {
 fn findings_in(ctx: &Ctx, file: &CtlFile, env: &crate::envfile::EnvFile) -> Result<Vec<Finding>> {
     let missing = || {
         t!(
-            en: "is missing: run fpostctl init",
-            vi: "không có tệp này: hãy chạy fpostctl init"
+            en: "is missing: run {init}",
+            vi: "không có tệp này: hãy chạy {init}",
+            init = shown::command("init")
         )
     };
     let mut out = env.check(file.mode, file.proxy);
@@ -324,8 +329,9 @@ fn language_with(ctx: &mut Ctx, lang: Option<Lang>, variable: Option<Lang>) -> R
         }
         // Whole sentences: each language offers the other one.
         ctx.ui.info(&t!(
-            en: "The language is English. To change it: `fpostctl config language vi`",
-            vi: "Đang dùng tiếng Việt. Muốn đổi: `fpostctl config language en`"
+            en: "The language is English. To change it: `{config_language} vi`",
+            vi: "Đang dùng tiếng Việt. Muốn đổi: `{config_language} en`",
+            config_language = shown::command("config language")
         ));
         warn_variable(ctx, file.lang);
         return Ok(());
@@ -531,8 +537,9 @@ pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
         }
         if unfinished {
             ctx.ui.info(&t!(
-                en: "and save the list for `fpostctl init`",
-                vi: "và lưu danh sách này cho `fpostctl init`"
+                en: "and save the list for `{init}`",
+                vi: "và lưu danh sách này cho `{init}`",
+                init = shown::command("init")
             ));
         } else {
             ctx.ui.info(&t!(
@@ -545,9 +552,7 @@ pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
     if let (Some(old), Some(new)) = (&old, &new)
         && new != old
     {
-        let tmp = ctx.dir.join("docker-compose.yml.fpostctl-tmp");
-        std::fs::write(&tmp, new)?;
-        std::fs::rename(&tmp, &path)?;
+        files::replace(&path, new.as_bytes(), None)?;
     }
     if let Some((_, after)) = &new_env {
         write_private(&env_path, after)?;
@@ -597,8 +602,9 @@ pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
             ctx.ui.json(&result(false));
         }
         ctx.ui.outro_ok(&t!(
-            en: "Saved. Run `fpostctl init` and continue: it starts the app with these addresses",
-            vi: "Đã lưu. Hãy chạy `fpostctl init` để làm tiếp: blog sẽ chạy với các địa chỉ này"
+            en: "Saved. Run `{init}` and continue: it starts the app with these addresses",
+            vi: "Đã lưu. Hãy chạy `{init}` để làm tiếp: blog sẽ chạy với các địa chỉ này",
+            init = shown::command("init")
         ));
         return Ok(());
     }
@@ -728,15 +734,17 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
                 None => ctx.ui.info(&match &on_blog {
                     Some(address) => t!(
                         en: "The portfolio has no domain of its own: it is at {address}. To give it \
-                             one: `fpostctl config portfolio me.example.com`",
+                             one: `{config_portfolio} me.example.com`",
                         vi: "Portfolio chưa có tên miền riêng: đang nằm ở {address}. Muốn đặt tên miền \
-                             riêng: `fpostctl config portfolio me.example.com`"
+                             riêng: `{config_portfolio} me.example.com`",
+                        config_portfolio = shown::command("config portfolio")
                     ),
                     None => t!(
                         en: "The portfolio has no domain, so it cannot be published. Set one \
-                             with `fpostctl config portfolio me.example.com`",
+                             with `{config_portfolio} me.example.com`",
                         vi: "Portfolio chưa có tên miền nên chưa đăng được. Hãy đặt tên miền bằng \
-                             `fpostctl config portfolio me.example.com`"
+                             `{config_portfolio} me.example.com`",
+                        config_portfolio = shown::command("config portfolio")
                     ),
                 }),
             }
@@ -752,10 +760,11 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
         if !old.is_empty() {
             return Err(CtlError::Failed(t!(
                 en: "{} does not read {PORTFOLIO_HOST}: this server is from before the portfolio \
-                     had a domain. Run `fpostctl update` first; nothing was changed",
+                     had a domain. Run `{update}` first; nothing was changed",
                 vi: "{} không đọc {PORTFOLIO_HOST}: bản blog này còn cũ, chưa hỗ trợ tên miền riêng \
-                     cho portfolio. Hãy chạy `fpostctl update` trước; chưa có gì thay đổi",
-                old.join(&t!(en: " and ", vi: " và "))
+                     cho portfolio. Hãy chạy `{update}` trước; chưa có gì thay đổi",
+                old.join(&t!(en: " and ", vi: " và ")),
+                update = shown::command("update")
             )));
         }
     }

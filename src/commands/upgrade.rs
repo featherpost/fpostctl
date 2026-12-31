@@ -14,6 +14,7 @@ use crate::commands::update::UpdateOutcome::{self, Available, UpToDate, Updated}
 use crate::error::{CtlError, Result};
 use crate::release::{self, Release};
 use crate::runner::{Runner, cmd};
+use crate::shown;
 use crate::types::Channel;
 use crate::ui::{Mode, Ui};
 
@@ -111,8 +112,9 @@ pub fn run(
     let to = new.version.to_string();
     if check {
         ui.info(&t!(
-            en: "fpostctl {to} is available (installed {current}): run `fpostctl upgrade`",
-            vi: "đã có fpostctl {to} (đang dùng {current}): hãy chạy `fpostctl upgrade`"
+            en: "fpostctl {to} is available (installed {current}): run `{upgrade}`",
+            vi: "đã có fpostctl {to} (đang dùng {current}): hãy chạy `{upgrade}`",
+            upgrade = shown::command("upgrade")
         ));
         report(ui, false);
         return Ok(Available(to));
@@ -138,8 +140,9 @@ pub fn run(
         new.tag
     ));
     ui.info(&t!(
-        en: "The Featherpost server is not touched (`fpostctl update` does that).",
-        vi: "Blog không bị thay đổi (muốn cập nhật blog, dùng `fpostctl update`)."
+        en: "The Featherpost server is not touched (`{update}` does that).",
+        vi: "Blog không bị thay đổi (muốn cập nhật blog, dùng `{update}`).",
+        update = shown::command("update")
     ));
     if dry_run {
         ui.info(&t!(

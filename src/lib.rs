@@ -17,6 +17,7 @@ mod files;
 pub mod health;
 pub mod release;
 pub mod runner;
+pub mod shown;
 pub mod snapshot;
 pub mod state;
 pub mod templates;

@@ -3,9 +3,10 @@
 use std::path::Path;
 
 use super::restore::pretty_time;
-use super::{Ctx, data_path, hosts, read_env, wait_for_hosts};
+use super::{Ctx, data_path, hosts, read_env, refuse_unreadable_env, wait_for_hosts};
 use crate::docker::{APP, Compose};
 use crate::error::{CtlError, Result};
+use crate::shown;
 use crate::snapshot::{self, Fallback, PutBack, Snapshot};
 use crate::state;
 use crate::templates;
@@ -47,6 +48,7 @@ pub(crate) fn taken_at(name: &str) -> String {
 
 fn restore_last_with(ctx: &mut Ctx, auto: bool, confirm: &mut Confirm) -> Result<Option<String>> {
     let file = state::require(&ctx.dir)?;
+    refuse_unreadable_env(&ctx.dir)?;
     state::refuse_unfinished_change(&ctx.dir)?;
     let st = file
         .state
@@ -56,9 +58,10 @@ fn restore_last_with(ctx: &mut Ctx, auto: bool, confirm: &mut Confirm) -> Result
     else {
         return Err(CtlError::Usage(t!(
             en: "nothing to roll back to: no update by fpostctl has left a version and a snapshot \
-                 to go back to (`fpostctl restore` puts back any snapshot)",
+                 to go back to (`{restore}` puts back any snapshot)",
             vi: "không có bản nào để quay lại: chưa có lần cập nhật nào bằng fpostctl để lại phiên \
-                 bản cũ và bản sao lưu (`fpostctl restore` khôi phục được bất kỳ bản sao lưu nào)"
+                 bản cũ và bản sao lưu (`{restore}` khôi phục được bất kỳ bản sao lưu nào)",
+            restore = shown::command("restore")
         )));
     };
     let snap = snapshot::list(&ctx.dir)?

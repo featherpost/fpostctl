@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::envfile::EnvFile;
-use crate::error::{CtlError, Result};
+use crate::error::Result;
+use crate::files::cannot_read;
 use crate::health::check_hosts;
 use crate::runner::Runner;
 use crate::types::{DeployMode, Proxy};
@@ -95,14 +96,18 @@ impl Ask for Terminal {
 /// The deployment's `.env`.
 pub(crate) fn read_env(dir: &Path) -> Result<EnvFile> {
     let path = dir.join(".env");
-    let text = std::fs::read_to_string(&path).map_err(|e| {
-        CtlError::Failed(t!(
-            en: "cannot read {}: {e}",
-            vi: "không đọc được {}: {e}",
-            path.display()
-        ))
-    })?;
+    let text = std::fs::read_to_string(&path).map_err(|e| cannot_read(&path, &e))?;
     Ok(EnvFile::parse(&text))
+}
+
+/// The error of [`read_env`] when this user may not read `.env`. Docker Compose needs that file
+/// for every command, and would only say so in its own words.
+pub(crate) fn refuse_unreadable_env(dir: &Path) -> Result<()> {
+    let path = dir.join(".env");
+    match std::fs::File::open(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(cannot_read(&path, &e)),
+        _ => Ok(()),
+    }
 }
 
 /// The data folder: `.env`'s `DATA_PATH`, relative paths taken from the deployment folder.
@@ -238,6 +243,132 @@ mod tests {
             EnvFile::parse("PUBLIC_HOST=a.example\nADMIN_HOST=b.example\nPAGES_HOST=a.example\n");
         assert_eq!(hosts(&env, DeployMode::Single), ["a.example"]);
         assert_eq!(hosts(&env, DeployMode::Split), ["a.example", "b.example"]);
+    }
+}
+
+/// What a user who may not read the deployment's files is told.
+#[cfg(test)]
+mod denied_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use super::testutil::deployment;
+    use super::*;
+    use crate::dir::{Later, is_root};
+    use crate::runner::fake::FakeRunner;
+    use crate::shown::{self, Caller};
+    use crate::ui::Mode;
+
+    fn close(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn as_user(dir: &Path) {
+        let later = Later {
+            usual: dir.into(),
+            env: None,
+        };
+        shown::set(Caller::new(false, None, later));
+        shown::work_in(dir);
+    }
+
+    type Command = fn(&mut Ctx) -> Result<()>;
+
+    fn error_of(dir: &Path, run: Command) -> String {
+        let r = FakeRunner::new();
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+        let mut ctx = Ctx {
+            dir: dir.to_path_buf(),
+            r: &r,
+            ui: &mut ui,
+            dry_run: false,
+        };
+        let err = run(&mut ctx).unwrap_err().to_string();
+        assert_eq!(r.calls(), [""; 0], "{err}");
+        err
+    }
+
+    #[test]
+    fn every_command_names_the_env_file_it_may_not_read_and_sudo() {
+        // Root may read everything.
+        if is_root() {
+            return;
+        }
+        let commands: [(&str, Command); 12] = [
+            ("update", |c| {
+                update::run(c, false, None, None, Some("x/y:1".into())).map(drop)
+            }),
+            ("rollback", rollback::run),
+            ("restore", |c| {
+                restore::run(c, None, None, Some("s3".into()))
+            }),
+            ("change-host", |c| change_host::run(c, &Default::default())),
+            ("config check", config::check),
+            ("portfolio", |c| config::portfolio(c, None, false)),
+            ("start", service::start),
+            ("stop", service::stop),
+            ("restart", service::restart),
+            ("logs", |c| service::logs(c, false, false, None, false)),
+            ("run", |c| service::run(c, &[]).map(drop)),
+            ("snapshots", |c| service::snapshots(c, false)),
+        ];
+        let (_t, dir) = deployment(5);
+        std::fs::write(dir.join("docker-compose.yml"), "FEATHERPOST_IMAGE").unwrap();
+        as_user(&dir);
+        let env = dir.join(".env");
+        close(&env, 0o000);
+        for (name, run) in commands {
+            let said = error_of(&dir, run);
+            let start = format!("cannot read {}: Permission denied", env.display());
+            assert!(said.starts_with(&start), "{name}: {said}");
+            assert!(said.contains("with `sudo` in front"), "{name}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_closed_state_file_or_folder_is_named_too() {
+        if is_root() {
+            return;
+        }
+        let (_t, dir) = deployment(5);
+        as_user(&dir);
+        let toml = dir.join("fpostctl.toml");
+        let start = format!("cannot read {}: Permission denied", toml.display());
+        for (path, open) in [(&toml, 0o644), (&dir, 0o755)] {
+            close(path, 0o000);
+            let said = error_of(&dir, service::start);
+            close(path, open);
+            assert!(said.starts_with(&start), "{said}");
+            assert!(said.contains("with `sudo` in front"), "{said}");
+        }
+        // Reading is allowed here, writing is not.
+        close(&dir, 0o555);
+        let said = error_of(&dir, |c| config::language(c, Some(crate::i18n::Lang::En)));
+        close(&dir, 0o755);
+        assert!(said.starts_with(&toml.display().to_string()), "{said}");
+        assert!(said.contains("with `sudo` in front"), "{said}");
+    }
+
+    #[test]
+    fn status_warns_about_an_env_file_it_may_not_read() {
+        if is_root() {
+            return;
+        }
+        let (_t, dir) = deployment(5);
+        as_user(&dir);
+        close(&dir.join(".env"), 0o000);
+        let r = FakeRunner::new();
+        let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+        status::run(&mut Ctx {
+            dir: dir.clone(),
+            r: &r,
+            ui: &mut ui,
+            dry_run: false,
+        })
+        .unwrap();
+        let said = format!("warning: cannot read {}", dir.join(".env").display());
+        assert!(cap.out().contains(&said), "{}", cap.out());
+        assert!(cap.out().contains("with `sudo` in front"), "{}", cap.out());
     }
 }
 

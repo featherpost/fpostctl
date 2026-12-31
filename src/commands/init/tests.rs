@@ -5,6 +5,7 @@ use super::existing::{Found, Search, in_docker, in_folders, sudo_home};
 use super::*;
 use crate::commands::Validate;
 use crate::commands::testutil::deployment;
+use crate::dir::Later;
 use crate::envfile::{EnvFile, Level};
 use crate::i18n::Lang;
 use crate::runner::fake::FakeRunner;
@@ -225,7 +226,8 @@ fn go_with(
         usual: dir.into(),
         env: None,
     };
-    let res = flow(&mut c, force, ask_lang, search, s, &SERVER, &later);
+    let caller = Caller::new(true, None, later);
+    let res = flow(&mut c, force, ask_lang, search, s, &SERVER, caller);
     let ended = c.dir;
     (res, cap, ended)
 }
@@ -575,8 +577,8 @@ fn init_that_quits_at_dns_checks_it_again_later() {
     let mut s = script(&[SPLIT_CADDY, &["Quit and continue later"]].concat());
     let (res, cap) = go(&dir, &r, false, &mut s);
     res.unwrap();
-    let hint = format!("fpostctl init --dir {}", dir.display());
-    assert!(cap.out().contains(&hint), "{}", cap.out());
+    let hint = "To continue: `fpostctl init`";
+    assert!(cap.out().contains(hint), "{}", cap.out());
     assert_eq!(CtlFile::load(&dir).unwrap().unwrap().init_step, Some(1));
     assert!(!dir.join(".env").exists());
 
@@ -2487,46 +2489,32 @@ fn the_folder_is_named_in_the_commands_when_it_is_not_the_usual_one() {
     }
 }
 
-#[test]
-fn the_dir_option_is_quoted_when_needed() {
-    let option = |dir: &str| dir_option(Path::new(dir), &srv(None));
-    assert_eq!(option("/srv/featherpost"), "");
-    assert_eq!(option("/srv/featherpost/"), "");
-    assert_eq!(
-        option("/home/kei/featherpost"),
-        " --dir /home/kei/featherpost"
-    );
-    assert_eq!(option("/home/kei/my blog"), " --dir '/home/kei/my blog'");
-    assert_eq!(option("/home/kei/$x;'y"), " --dir '/home/kei/$x;'\\''y'");
-}
-
-#[test]
-fn the_dir_option_stays_when_the_variable_names_another_folder() {
-    let option = |dir: &str, env: &str| dir_option(Path::new(dir), &srv(Some(env)));
-    assert_eq!(
-        option("/srv/featherpost", "/other"),
-        " --dir /srv/featherpost"
-    );
-    assert_eq!(option("/srv/featherpost", "/srv/featherpost/"), "");
-    // Named by the variable, which may have been set for `init` alone.
-    assert_eq!(option("/other", "/other"), " --dir /other");
-}
-
-/// A server whose usual folder is `/srv/featherpost`, with `FPOSTCTL_DIR` as given.
-fn srv(env: Option<&str>) -> Later {
-    Later {
+/// Root on a server whose usual folder is `/srv/featherpost`.
+fn server_root(sudo_user: Option<&str>) -> Caller {
+    let later = Later {
         usual: "/srv/featherpost".into(),
-        env: env.map(Into::into),
-    }
+        env: None,
+    };
+    Caller::new(true, sudo_user, later)
 }
 
 /// The finish screen of an init whose folder is not the usual one.
 fn finish_screen(dir: &Path, r: &FakeRunner, answers: &[&'static str], mode: Mode) -> String {
+    finish_screen_for(server_root(None), dir, r, answers, mode)
+}
+
+fn finish_screen_for(
+    caller: Caller,
+    dir: &Path,
+    r: &FakeRunner,
+    answers: &[&'static str],
+    mode: Mode,
+) -> String {
     let (mut ui, cap) = Ui::capture(mode, false);
     let mut c = ctx(dir, r, &mut ui);
     let search = Search::new(r, dir, true, None, dir);
-    let (mut s, later) = (script(answers), srv(None));
-    flow(&mut c, false, false, &search, &mut s, &SERVER, &later).unwrap();
+    let mut s = script(answers);
+    flow(&mut c, false, false, &search, &mut s, &SERVER, caller).unwrap();
     let out = cap.out();
     let (_, screen) = out.split_once("to be healthy").unwrap();
     screen.to_string()
@@ -2673,4 +2661,87 @@ fn the_finish_screen_speaks_vietnamese() {
     }
     assert!(!out.contains("Đã cài xong"), "{out}");
     assert!(!out.contains("does not answer"), "{out}");
+}
+
+/// Every `fpostctl <command>` in `text` starts with `sudo`.
+fn all_with_sudo(text: &str) {
+    let mut found = 0;
+    for command in [
+        "init",
+        "status",
+        "update",
+        "change-host",
+        "config",
+        "restart",
+        "logs",
+        "run",
+    ] {
+        for (at, _) in text.match_indices(&format!("fpostctl {command}")) {
+            assert!(text[..at].ends_with("sudo "), "{command}: {text}");
+            found += 1;
+        }
+    }
+    assert!(found > 0, "{text}");
+}
+
+#[test]
+fn after_sudo_every_command_of_init_starts_with_sudo() {
+    for (lang, quick) in [
+        (Lang::En, QUICK),
+        (Lang::Vi, &["Nhanh", "blog.example", "me@blog.example"]),
+    ] {
+        crate::i18n::set(lang);
+        for quiet in [false, true] {
+            let (_t, dir) = tempdir();
+            let r = if quiet {
+                silent(&dir, &["blog.example"])
+            } else {
+                machine(&dir, &["v0.4.2"])
+            };
+            let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+            let mut c = ctx(&dir, &r, &mut ui);
+            let search = Search::new(&r, &dir, true, None, &dir);
+            let caller = server_root(Some("kei"));
+            flow(
+                &mut c,
+                false,
+                false,
+                &search,
+                &mut script(quick),
+                &SERVER,
+                caller,
+            )
+            .unwrap();
+            all_with_sudo(&cap.out());
+            let folder = dir.display();
+            let run = format!("sudo fpostctl run --dir {folder} -- create-admin");
+            assert!(cap.out().contains(&run), "{}", cap.out());
+        }
+    }
+}
+
+#[test]
+fn after_sudo_the_refusal_of_an_existing_blog_starts_its_commands_with_sudo() {
+    shown::set(server_root(Some("kei")));
+    let (_t, tmp) = tempdir();
+    let blog = tmp.join("my blog");
+    std::fs::create_dir(&blog).unwrap();
+    finished(&blog);
+    for lang in [Lang::En, Lang::Vi] {
+        crate::i18n::set(lang);
+        let m = refusal(&Found::Done(blog.clone())).to_string();
+        all_with_sudo(&m);
+        let quoted = format!("`--dir '{}'`", blog.display());
+        assert!(m.contains(&quoted), "{m}");
+        stopped_at(&blog, 3);
+        let container = Found::Container {
+            name: "blog-1".into(),
+            dir: Some(blog.clone()),
+        };
+        let m = refusal(&container).to_string();
+        all_with_sudo(&m);
+        let go_on = format!("`sudo fpostctl init --dir '{}'`", blog.display());
+        assert!(m.contains(&go_on), "{m}");
+        finished(&blog);
+    }
 }

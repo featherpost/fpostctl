@@ -3,10 +3,11 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::dir::HOME_DIR_NAME;
+use crate::dir::{HOME_DIR_NAME, same_folder};
 use crate::error::{CtlError, Result};
 use crate::runner::{Runner, cmd};
-use crate::state::{CtlFile, FILE_NAME};
+use crate::shown;
+use crate::state::CtlFile;
 
 /// What every Featherpost image has in its name.
 const IMAGE: &str = "featherpost/featherpost";
@@ -64,7 +65,9 @@ impl Search {
 pub(super) fn in_folders(folders: &[PathBuf]) -> Result<Option<Found>> {
     let mut half_way = None;
     for dir in folders {
-        let Some(file) = load(dir)? else { continue };
+        let Some(file) = CtlFile::load(dir)? else {
+            continue;
+        };
         if file.state.is_some() {
             return Ok(Some(Found::Done(dir.clone())));
         }
@@ -73,21 +76,6 @@ pub(super) fn in_folders(folders: &[PathBuf]) -> Result<Option<Found>> {
         }
     }
     Ok(half_way)
-}
-
-/// [`CtlFile::load`], with the file's name in every error.
-fn load(dir: &Path) -> Result<Option<CtlFile>> {
-    CtlFile::load(dir).map_err(|err| match err {
-        CtlError::Io(e) => {
-            let path = dir.join(FILE_NAME);
-            let path = path.display();
-            CtlError::Failed(t!(
-                en: "cannot read {path}: {e}",
-                vi: "không đọc được {path}: {e}"
-            ))
-        }
-        other => other,
-    })
 }
 
 /// The first Featherpost container, running or not, of another folder than `own`. Docker
@@ -108,12 +96,6 @@ pub(super) fn in_docker(r: &dyn Runner, own: &Path) -> Option<Found> {
             dir: (!dir.is_empty()).then(|| dir.into()),
         })
     })
-}
-
-/// Whether two paths name one folder, also through a link.
-pub(super) fn same_folder(a: &Path, b: &Path) -> bool {
-    let same = |x: std::io::Result<PathBuf>, y: std::io::Result<PathBuf>| matches!((x, y), (Ok(x), Ok(y)) if x == y);
-    same(std::path::absolute(a), std::path::absolute(b)) || same(a.canonicalize(), b.canonicalize())
 }
 
 /// The home folder of the user who called `sudo`: field 6 of `getent passwd <user>`.
@@ -139,9 +121,7 @@ pub(super) fn refuse_if_done(folders: &[PathBuf]) -> Result<Option<PathBuf>> {
 /// Why `init` stops at `found`, and what to use instead.
 pub(super) fn refusal(found: &Found) -> CtlError {
     let (what, dir) = match found {
-        Found::Done(dir) | Found::HalfWay(dir) => {
-            (folder_with_details(dir), dir.display().to_string())
-        }
+        Found::Done(dir) | Found::HalfWay(dir) => (folder_with_details(dir), shown::quoted(dir)),
         Found::Container { name, dir: None } => (
             in_container(name),
             t!(en: "<its folder>", vi: "<thư mục của blog>"),
@@ -150,20 +130,27 @@ pub(super) fn refusal(found: &Found) -> CtlError {
             name,
             dir: Some(dir),
         } => {
-            let shown = dir.display().to_string();
-            let what = in_container(&format!("{name} ({shown})"));
+            let what = in_container(&format!("{name} ({})", dir.display()));
             if let Ok(Some(Found::HalfWay(_))) = in_folders(std::slice::from_ref(dir)) {
                 return CtlError::Usage(t!(
-                    en: "{what}, from an init that did not finish. `fpostctl init --dir {shown}` continues it. For a second blog, name another folder: `fpostctl init --dir <folder>`",
-                    vi: "{what}, từ một lần cài chưa xong. Chạy `fpostctl init --dir {shown}` để làm tiếp. Muốn có blog thứ hai, hãy ghi rõ thư mục khác: `fpostctl init --dir <thư mục>`"
+                    en: "{what}, from an init that did not finish. `{same_init}` continues it. For a second blog, name another folder: `{init} --dir <folder>`",
+                    vi: "{what}, từ một lần cài chưa xong. Chạy `{same_init}` để làm tiếp. Muốn có blog thứ hai, hãy ghi rõ thư mục khác: `{init} --dir <thư mục>`",
+                    same_init = shown::command_in(dir, "init"),
+                    init = shown::command_anywhere("init")
                 ));
             }
-            (what, shown)
+            (what, shown::quoted(dir))
         }
     };
     CtlError::Usage(t!(
-        en: "{what}. Use `fpostctl status`, `fpostctl update`, `fpostctl change-host`, `fpostctl config check` or `fpostctl restart`, with `--dir {dir}`. For a second blog, name another folder: `fpostctl init --dir <folder>`",
-        vi: "{what}. Hãy dùng `fpostctl status`, `fpostctl update`, `fpostctl change-host`, `fpostctl config check` hoặc `fpostctl restart`, kèm `--dir {dir}`. Muốn có blog thứ hai, hãy ghi rõ thư mục khác: `fpostctl init --dir <thư mục>`"
+        en: "{what}. Use `{status}`, `{update}`, `{change_host}`, `{config_check}` or `{restart}`, with `--dir {dir}`. For a second blog, name another folder: `{init} --dir <folder>`",
+        vi: "{what}. Hãy dùng `{status}`, `{update}`, `{change_host}`, `{config_check}` hoặc `{restart}`, kèm `--dir {dir}`. Muốn có blog thứ hai, hãy ghi rõ thư mục khác: `{init} --dir <thư mục>`",
+        status = shown::command_anywhere("status"),
+        update = shown::command_anywhere("update"),
+        change_host = shown::command_anywhere("change-host"),
+        config_check = shown::command_anywhere("config check"),
+        restart = shown::command_anywhere("restart"),
+        init = shown::command_anywhere("init")
     ))
 }
 

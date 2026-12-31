@@ -62,7 +62,14 @@ pub fn resolve(flag: Option<PathBuf>, facts: &Facts) -> (PathBuf, Source) {
     }
 }
 
+/// Whether two paths name one folder, also through a link.
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
+    let same = |x: std::io::Result<PathBuf>, y: std::io::Result<PathBuf>| matches!((x, y), (Ok(x), Ok(y)) if x == y);
+    same(std::path::absolute(a), std::path::absolute(b)) || same(a.canonicalize(), b.canonicalize())
+}
+
 /// What a later command without `--dir` may work on.
+#[derive(Clone)]
 pub(crate) struct Later {
     /// The folder picked without `FPOSTCTL_DIR`, which may be set for one command only.
     pub usual: PathBuf,

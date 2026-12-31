@@ -11,6 +11,7 @@ use crate::commands::{Ask, Ctx};
 use crate::docker::Compose;
 use crate::error::{CtlError, Result};
 use crate::runner::{Out, Runner, cmd};
+use crate::shown;
 use crate::ui::{Ui, yes_no};
 
 /// Docker's own install script, for every common Linux distribution.
@@ -100,8 +101,9 @@ pub(super) fn ensure_docker(ctx: &mut Ctx, ask: &mut dyn Ask, m: &Machine) -> Re
                 // Some distributions do not start what they install.
                 DockerState::Stopped => start(ctx),
                 DockerState::Missing => Err(CtlError::Failed(t!(
-                    en: "Docker's install script finished, but Docker is still not installed: install it by hand (https://docs.docker.com/engine/install/), then run `fpostctl init` again",
-                    vi: "Script cài Docker đã chạy xong nhưng máy vẫn chưa có Docker: hãy tự cài (https://docs.docker.com/engine/install/), rồi chạy lại `fpostctl init`"
+                    en: "Docker's install script finished, but Docker is still not installed: install it by hand (https://docs.docker.com/engine/install/), then run `{init}` again",
+                    vi: "Script cài Docker đã chạy xong nhưng máy vẫn chưa có Docker: hãy tự cài (https://docs.docker.com/engine/install/), rồi chạy lại `{init}`",
+                    init = shown::command("init")
                 ))),
                 other => Err(not_ready(other, m)),
             }
@@ -148,8 +150,9 @@ fn agreed(ui: &mut Ui, ask: &mut dyn Ask, question: &str) -> Result<()> {
         return Ok(());
     }
     Err(CtlError::Failed(t!(
-        en: "Featherpost needs a running Docker: nothing was changed. Set Docker up yourself, then run `fpostctl init` again",
-        vi: "Featherpost cần Docker đang chạy: chưa có gì thay đổi. Hãy tự cài và chạy Docker, rồi chạy lại `fpostctl init`"
+        en: "Featherpost needs a running Docker: nothing was changed. Set Docker up yourself, then run `{init}` again",
+        vi: "Featherpost cần Docker đang chạy: chưa có gì thay đổi. Hãy tự cài và chạy Docker, rồi chạy lại `{init}`",
+        init = shown::command("init")
     )))
 }
 
@@ -219,8 +222,9 @@ fn start_and_wait(r: &dyn Runner) -> Result<()> {
         if waited >= START_TIMEOUT {
             let secs = START_TIMEOUT.as_secs();
             return Err(CtlError::Failed(t!(
-                en: "Docker does not answer {secs} seconds after its start: see `systemctl status docker`, then run `fpostctl init` again",
-                vi: "Docker không trả lời sau {secs} giây: xem `systemctl status docker`, rồi chạy lại `fpostctl init`"
+                en: "Docker does not answer {secs} seconds after its start: see `systemctl status docker`, then run `{init}` again",
+                vi: "Docker không trả lời sau {secs} giây: xem `systemctl status docker`, rồi chạy lại `{init}`",
+                init = shown::command("init")
             )));
         }
         r.sleep(START_POLL);
@@ -233,28 +237,34 @@ fn start_and_wait(r: &dyn Runner) -> Result<()> {
 fn not_ready(state: DockerState, m: &Machine) -> CtlError {
     CtlError::Failed(match state {
         DockerState::Missing if m.linux => t!(
-            en: "Docker is not installed, and only root can install it: run `sudo fpostctl init`",
-            vi: "Máy chưa có Docker và chỉ root mới cài được: chạy `sudo fpostctl init`"
+            en: "Docker is not installed, and only root can install it: run `sudo {init}`",
+            vi: "Máy chưa có Docker và chỉ root mới cài được: chạy `sudo {init}`",
+            init = shown::command("init")
         ),
         DockerState::Missing => t!(
-            en: "Docker is not installed: install Docker Desktop first (https://docs.docker.com/desktop/), then run `fpostctl init` again",
-            vi: "Máy chưa có Docker: hãy cài Docker Desktop trước (https://docs.docker.com/desktop/), rồi chạy lại `fpostctl init`"
+            en: "Docker is not installed: install Docker Desktop first (https://docs.docker.com/desktop/), then run `{init}` again",
+            vi: "Máy chưa có Docker: hãy cài Docker Desktop trước (https://docs.docker.com/desktop/), rồi chạy lại `{init}`",
+            init = shown::command("init")
         ),
         DockerState::Stopped if m.linux => t!(
-            en: "Docker is not running: start it with `sudo systemctl enable --now docker`, then run `fpostctl init` again",
-            vi: "Docker chưa chạy: chạy `sudo systemctl enable --now docker`, rồi chạy lại `fpostctl init`"
+            en: "Docker is not running: start it with `sudo systemctl enable --now docker`, then run `{init}` again",
+            vi: "Docker chưa chạy: chạy `sudo systemctl enable --now docker`, rồi chạy lại `{init}`",
+            init = shown::command("init")
         ),
         DockerState::Stopped => t!(
-            en: "Docker is not running: start Docker Desktop (`open -a Docker`) or your own Docker VM, then run `fpostctl init` again",
-            vi: "Docker chưa chạy: mở Docker Desktop (`open -a Docker`) hoặc máy ảo Docker của bạn, rồi chạy lại `fpostctl init`"
+            en: "Docker is not running: start Docker Desktop (`open -a Docker`) or your own Docker VM, then run `{init}` again",
+            vi: "Docker chưa chạy: mở Docker Desktop (`open -a Docker`) hoặc máy ảo Docker của bạn, rồi chạy lại `{init}`",
+            init = shown::command("init")
         ),
         DockerState::NoCompose => t!(
-            en: "Docker has no Compose plugin: install it (https://docs.docker.com/compose/install/linux/), then run `fpostctl init` again",
-            vi: "Docker thiếu plugin Compose: hãy cài (https://docs.docker.com/compose/install/linux/), rồi chạy lại `fpostctl init`"
+            en: "Docker has no Compose plugin: install it (https://docs.docker.com/compose/install/linux/), then run `{init}` again",
+            vi: "Docker thiếu plugin Compose: hãy cài (https://docs.docker.com/compose/install/linux/), rồi chạy lại `{init}`",
+            init = shown::command("init")
         ),
         DockerState::Podman => t!(
-            en: "`docker` on this machine is Podman, and Podman is not supported yet: install Docker, then run `fpostctl init` again",
-            vi: "Lệnh `docker` trên máy này là Podman, và Podman chưa được hỗ trợ: hãy cài Docker, rồi chạy lại `fpostctl init`"
+            en: "`docker` on this machine is Podman, and Podman is not supported yet: install Docker, then run `{init}` again",
+            vi: "Lệnh `docker` trên máy này là Podman, và Podman chưa được hỗ trợ: hãy cài Docker, rồi chạy lại `{init}`",
+            init = shown::command("init")
         ),
         DockerState::NoAccess | DockerState::Ready => t!(
             en: "Docker is installed but this user cannot use it: add yourself to the docker group (sudo usermod -aG docker $USER), then log in again",

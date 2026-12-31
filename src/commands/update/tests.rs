@@ -1,6 +1,7 @@
 use super::*;
 use crate::address::{Addresses, OldAddress, OldRole, with_redirects};
 use crate::commands::testutil::{Rig, deployment};
+use crate::envfile::EnvFile;
 use crate::runner::{HttpResp, Out};
 use crate::state::CtlFile;
 use crate::ui::Mode;

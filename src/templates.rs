@@ -10,6 +10,7 @@ use crate::error::{CtlError, Result};
 use crate::i18n::{self, Lang};
 use crate::release;
 use crate::runner::Runner;
+use crate::shown;
 use crate::types::{DeployMode, Proxy};
 
 /// How a file is written to the deployment folder.
@@ -206,12 +207,13 @@ pub fn valid_publish_with(s: &str, allow_public: bool) -> std::result::Result<St
         return Err(t!(
             en: "{ip} is not a private address: the app would answer in plain HTTP to everyone who \
                  reaches it. Give the private address your proxy reaches (10.x, 172.16-31.x, \
-                 192.168.x, 100.64-127.x, fd00::/8), or pass --allow-public to `fpostctl config \
-                 publish` if a firewall keeps that address closed",
+                 192.168.x, 100.64-127.x, fd00::/8), or pass --allow-public to \
+                 `{config_publish}` if a firewall keeps that address closed",
             vi: "{ip} không phải địa chỉ nội bộ: ai gọi tới địa chỉ này cũng vào được blog bằng HTTP \
                  không mã hóa. Hãy dùng địa chỉ nội bộ mà proxy của bạn gọi được (10.x, 172.16-31.x, \
-                 192.168.x, 100.64-127.x, fd00::/8), hoặc thêm --allow-public vào `fpostctl config \
-                 publish` nếu đã có tường lửa chặn địa chỉ đó"
+                 192.168.x, 100.64-127.x, fd00::/8), hoặc thêm --allow-public vào \
+                 `{config_publish}` nếu đã có tường lửa chặn địa chỉ đó",
+            config_publish = shown::command("config publish")
         ));
     }
     Ok(match addr {
@@ -715,7 +717,10 @@ pub fn proxy_requirements(
     let on_network = network_app(project);
     let target = proxy_target(publish, network, project);
     let target = target.as_str();
-    let mut out = requirements(compose_no_proxy, target);
+    let mut out = requirements(compose_no_proxy, target).replace(
+        "`fpostctl config publish ",
+        &format!("`{} ", shown::command("config publish")),
+    );
     let (here, other): (Vec<&String>, Vec<&String>) =
         publish.iter().partition(|p| is_loopback_publish(p));
     let mut local = vec![LOCAL_APP.to_string()];

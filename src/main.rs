@@ -19,6 +19,7 @@ use fp_ctl::dir::Source;
 use fp_ctl::error::{CtlError, Result, exit_code};
 use fp_ctl::i18n;
 use fp_ctl::runner::SystemRunner;
+use fp_ctl::shown;
 use fp_ctl::t;
 use fp_ctl::ui::{Mode, Ui};
 
@@ -36,6 +37,7 @@ fn run(cli: Cli) -> Result<u8> {
         let code = remote::forward(&SystemRunner, &mut ui, host, &argv, lang)?;
         return Ok(exit_byte(code));
     }
+    shown::set(shown::Caller::here());
     // About this program, not about a deployment: no folder is needed.
     if let Some(Command::Upgrade { check, channel }) = cli.command {
         let install = upgrade::Install::current()?;
@@ -50,6 +52,7 @@ fn run(cli: Cli) -> Result<u8> {
         return Ok(update_code(&outcome, check));
     }
     let (dir, source) = fp_ctl::dir::resolve_here(cli.dir);
+    shown::work_in(&dir);
     let explicit_dir = source == Source::Flag;
     if ui.mode == Mode::Pretty && !explicit_dir {
         eprintln!(

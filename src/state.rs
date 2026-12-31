@@ -8,6 +8,7 @@ use crate::address::OldAddress;
 use crate::error::{CtlError, Result};
 use crate::files;
 use crate::i18n::Lang;
+use crate::shown;
 use crate::types::{Channel, DeployMode, Proxy};
 
 /// The file name inside the deployment folder.
@@ -95,7 +96,7 @@ impl CtlFile {
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(files::cannot_read(&path, &err)),
         };
         toml::from_str(&text).map(Some).map_err(|err| {
             CtlError::Failed(t!(
@@ -131,12 +132,13 @@ pub(crate) fn load(dir: &Path) -> Result<Option<CtlFile>> {
 pub fn require(dir: &Path) -> Result<CtlFile> {
     let file = load(dir)?.ok_or_else(|| {
         CtlError::Usage(t!(
-            en: "no deployment in {}: run fpostctl init, or name the folder of another one with \
+            en: "no deployment in {}: run {init}, or name the folder of another one with \
                  --dir or {}",
-            vi: "chưa có blog nào trong {}: hãy chạy fpostctl init, hoặc chỉ ra thư mục của blog \
+            vi: "chưa có blog nào trong {}: hãy chạy {init}, hoặc chỉ ra thư mục của blog \
                  khác bằng --dir hoặc {}",
             dir.display(),
-            crate::dir::DIR_ENV
+            crate::dir::DIR_ENV,
+            init = shown::command("init")
         ))
     })?;
     if file.state.is_none() {
@@ -148,8 +150,9 @@ pub fn require(dir: &Path) -> Result<CtlFile> {
 /// A usage error for a deployment whose `init` stopped half way.
 pub(crate) fn init_not_finished() -> CtlError {
     CtlError::Usage(t!(
-        en: "init has not finished: run fpostctl init",
-        vi: "init chưa chạy xong: hãy chạy fpostctl init"
+        en: "init has not finished: run {init}",
+        vi: "init chưa chạy xong: hãy chạy {init}",
+        init = shown::command("init")
     ))
 }
 
@@ -158,8 +161,9 @@ pub(crate) fn init_not_finished() -> CtlError {
 pub(crate) fn unfinished_change(dir: &Path) -> Option<String> {
     dir.join(CHANGE_DIR).exists().then(|| {
         t!(
-            en: "a change of the blog's address did not finish: run `fpostctl change-host` first, it puts the old addresses back",
-            vi: "lần đổi tên miền trước chưa xong: hãy chạy `fpostctl change-host` trước, lệnh này đưa lại các tên miền cũ"
+            en: "a change of the blog's address did not finish: run `{change_host}` first, it puts the old addresses back",
+            vi: "lần đổi tên miền trước chưa xong: hãy chạy `{change_host}` trước, lệnh này đưa lại các tên miền cũ",
+            change_host = shown::command("change-host")
         )
     })
 }

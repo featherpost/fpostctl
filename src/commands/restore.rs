@@ -2,11 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{Ctx, data_path, read_env, rollback};
+use super::{Ctx, data_path, read_env, refuse_unreadable_env, rollback};
 use crate::docker::{APP, Compose};
 use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
 use crate::runner::Cmd;
+use crate::shown;
 use crate::snapshot::{self, Fallback, Snapshot};
 use crate::state;
 use crate::ui::Ui;
@@ -52,6 +53,7 @@ pub fn run(
     }
     let file = file.map(|f| existing_file(&f)).transpose()?;
     state::require(&ctx.dir)?;
+    refuse_unreadable_env(&ctx.dir)?;
     state::refuse_unfinished_change(&ctx.dir)?;
 
     let source = match (snapshot, file, from) {
@@ -95,8 +97,9 @@ fn find_snapshot(dir: &Path, name: &str) -> Result<Snapshot> {
         .find(|s| s.name == name)
         .ok_or_else(|| {
             CtlError::Failed(t!(
-                en: "no snapshot named {name}; `fpostctl snapshots` lists them",
-                vi: "không có bản sao lưu tên {name}; xem danh sách bằng `fpostctl snapshots`"
+                en: "no snapshot named {name}; `{snapshots}` lists them",
+                vi: "không có bản sao lưu tên {name}; xem danh sách bằng `{snapshots}`",
+                snapshots = shown::command("snapshots")
             ))
         })
 }

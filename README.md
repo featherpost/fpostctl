@@ -38,6 +38,9 @@ variables set before it:
 curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh | sudo FPOSTCTL_VERSION=0.1.0-rc.15 sh
 ```
 
+It does not go back to an older version: when a newer one is installed, that one
+stays.
+
 ### By hand
 
 Download the file for your machine from the

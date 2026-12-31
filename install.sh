@@ -52,10 +52,16 @@ need_programs() {
       *) packages="$packages ${pair#*:}" ;;
     esac
   done
-  apt="sudo apt-get update && sudo apt-get install -y"
+  # BusyBox (Alpine) has a sort of its own, which takes 0.1.0 for older than 0.1.0-rc.9.
+  if [ -z "$missing" ] && [ "$(printf '0.1.0\n0.1.0-rc.9\n' | newest 2>/dev/null)" != 0.1.0 ]; then
+    missing=" coreutils"
+    packages=" coreutils"
+  fi
+  apt="sudo apt-get update && sudo apt-get install -y$packages"
+  others="Fedora: sudo dnf install -y$packages; Alpine: apk add$packages"
   [ -z "$missing" ] || fail \
-    "Máy còn thiếu:$missing. Trên Debian, Ubuntu hãy chạy lệnh này rồi thử lại: $apt$packages" \
-    "Missing here:$missing. On Debian or Ubuntu run this, then try again: $apt$packages"
+    "Máy còn thiếu:$missing. Hãy cài rồi thử lại. Debian, Ubuntu: $apt; $others" \
+    "Missing here:$missing. Install it, then try again. Debian, Ubuntu: $apt; $others"
 }
 
 # fetch ADDRESS FILE: only https://, also after a redirect; file:// is for the tests. Leaves
@@ -112,11 +118,11 @@ install_version() {
   fetch "$from/SHA256SUMS" "$work/SHA256SUMS" || download_failed "$from/SHA256SUMS"
   fetch "$from/$file" "$work/$file" || download_failed "$from/$file"
 
-  # Only our line: `--ignore-missing` alone does not say which file it checked.
+  # Only our line, so that the check is about this file and no other.
   grep -E "^[0-9a-f]{64} [ *]fpostctl-${target}[.]tar[.]gz\$" "$work/SHA256SUMS" >"$work/sum" ||
     fail "Trong SHA256SUMS không có $file, nên chưa cài gì" \
       "SHA256SUMS does not list $file, so nothing was installed"
-  (cd "$work" && sha256sum --check --ignore-missing --strict sum) >/dev/null 2>&1 ||
+  (cd "$work" && sha256sum -c sum) >/dev/null 2>&1 ||
     fail "Tệp tải về không khớp SHA256SUMS, nên chưa cài gì. Hãy thử lại" \
       "The download does not match SHA256SUMS, so nothing was installed. Try again"
 
@@ -179,7 +185,12 @@ main() {
   installed=${installed#fpostctl }
   if is_version "$installed" &&
     [ "$(printf '%s\n' "$installed" "$version" | newest)" = "$installed" ]; then
-    say "Máy đã có fpostctl $installed, giữ nguyên" "fpostctl $installed is already here, kept"
+    if [ -n "${FPOSTCTL_VERSION:-}" ] && [ "$installed" != "$version" ]; then
+      say "Máy đã có fpostctl $installed, mới hơn $version, nên giữ nguyên" \
+        "fpostctl $installed is already here and newer than $version, so it stays"
+    else
+      say "Máy đã có fpostctl $installed, giữ nguyên" "fpostctl $installed is already here, kept"
+    fi
   else
     install_version
   fi
@@ -199,8 +210,12 @@ main() {
   trap : INT
   code=0
   "$bin/fpostctl" init </dev/tty || code=$?
-  [ "$code" = 0 ] || say "Chưa xong. Để làm tiếp, hãy chạy: sudo $command init" \
-    "Not finished. To go on, run: sudo $command init" >&2
+  # After 2 (such as a blog that is already here) init has said itself what to do.
+  case $code in
+    0 | 2) ;;
+    *) say "Chưa xong. Để làm tiếp, hãy chạy: sudo $command init" \
+      "Not finished. To go on, run: sudo $command init" >&2 ;;
+  esac
   exit "$code"
 }
 

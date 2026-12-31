@@ -31,6 +31,8 @@ case \$1 in
   init)
     [ -t 0 ] && input=terminal || input=other
     echo "init of $1, input \$input, umask \$(umask), user \${SUDO_USER:-none}"
+    # Ctrl-C reaches the installer too.
+    [ "\${FAKE_EXIT:-}" != INT ] || kill -INT "\$PPID" "\$\$"
     exit "\${FAKE_EXIT:-0}" ;;
 esac
 PROGRAM
@@ -179,12 +181,33 @@ for kept in 0.1.0-rc.15 0.1.0 0.2.0-rc.1; do
   bilingual
 done
 
+start "says why an older version asked for is not installed"
+program 0.1.0-rc.15 "$bin/fpostctl"
+on_tty FPOSTCTL_VERSION=0.1.0-rc.9
+exits 0
+says "newer than 0.1.0-rc.9"
+holds 0.1.0-rc.15
+bilingual
+
 start "passes on the exit code of init"
 on_tty FAKE_EXIT=7
 exits 7
 says "sudo fpostctl init"
 holds 0.1.0-rc.15
 bilingual
+
+start "init says itself what to do after exit code 2"
+on_tty FAKE_EXIT=2
+exits 2
+says "init of 0.1.0-rc.15"
+silent_on "sudo fpostctl init"
+holds 0.1.0-rc.15
+
+start "Ctrl-C while init runs"
+on_tty FAKE_EXIT=INT
+exits 130
+says "sudo fpostctl init"
+holds 0.1.0-rc.15
 
 start "names the full path when the folder is not searched"
 on_tty FAKE_EXIT=1 PATH="$PATH"
@@ -323,6 +346,29 @@ on_tty
 exits 0
 holds 0.1.0-rc.15
 
+start "a sha256sum that knows only short options, as in BusyBox"
+real=$(command -v sha256sum)
+stub sha256sum <<STUB
+case \$1 in --*) exit 1 ;; esac
+exec $real "\$@"
+STUB
+on_tty
+exits 0
+holds 0.1.0-rc.15
+
+start "a sort that puts 0.1.0 before its pre-releases, as in BusyBox"
+no_download
+rm -f "$work/called"
+stub sort <<'STUB'
+exec cat
+STUB
+on_tty
+exits 1
+says "coreutils"
+[ ! -e "$work/called" ] || problem "downloads before it looks at sort"
+holds
+bilingual
+
 start "a missing program"
 for tool in id uname cat tar gzip sha256sum mktemp sort tail grep sed chmod chown mv rm mkdir; do
   ln -s "$(command -v "$tool")" "$stubs/$tool"
@@ -332,6 +378,8 @@ code=0
 env PATH="$stubs" FPOSTCTL_BIN_DIR="$bin" "$sh" "$script" >"$out" 2>&1 || code=$?
 exits 1
 says "apt-get install -y curl"
+says "Fedora"
+says "Alpine"
 silent_on "gzip"
 holds
 bilingual

@@ -103,6 +103,12 @@ fn checked(
     validate(s)
 }
 
+/// What an empty line shows for a question with a default. `cliclack` writes its own only
+/// when there is none, in English.
+fn default_hint(default: &str) -> String {
+    format!("{default} {}", t!(en: "(default)", vi: "(mặc định)"))
+}
+
 /// A text prompt that reports errors through [`checked`]. Enter on an empty line gives the
 /// default when there is one.
 fn text_prompt(
@@ -116,7 +122,7 @@ fn text_prompt(
         .required(false)
         .validate(move |s: &String| checked(s, has_default, optional, validate));
     if let Some(d) = default {
-        q = q.default_input(d);
+        q = q.default_input(d).placeholder(&default_hint(d));
     }
     q.interact().map_err(prompt_error)
 }
@@ -472,6 +478,13 @@ mod tests {
         );
         assert!(checked("", true, false, any).is_ok());
         assert!(checked("", false, true, any).is_ok());
+    }
+
+    #[test]
+    fn the_default_hint_follows_the_language() {
+        assert_eq!(default_hint("/srv/blog"), "/srv/blog (default)");
+        crate::i18n::set(Lang::Vi);
+        assert_eq!(default_hint("/srv/blog"), "/srv/blog (mặc định)");
     }
 
     #[test]

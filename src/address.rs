@@ -218,16 +218,43 @@ fn rules(role: OldRole, to: &Targets) -> Vec<String> {
     }
 }
 
+/// A Caddyfile line without its comment.
+fn code(line: &str) -> &str {
+    let line = line.trim();
+    if line.starts_with('#') {
+        return "";
+    }
+    line.split(" #").next().unwrap_or_default().trim_end()
+}
+
+/// The names of a site block's address list.
+fn names_in(list: &str) -> impl Iterator<Item = &str> {
+    list.split([',', ' ', '\t']).filter(|n| !n.is_empty())
+}
+
+/// Whether `name` is `{$KEY}`, with or without a default value.
+fn is_variable(name: &str, key: &str) -> bool {
+    name.strip_prefix("{$")
+        .and_then(|n| n.strip_prefix(key))
+        .is_some_and(|rest| rest.starts_with(['}', ':']))
+}
+
 /// Whether a Caddyfile line opens the site block of the blog.
 fn opens_public(line: &str) -> bool {
-    let line = line.trim();
-    let code = line.split(" #").next().unwrap_or_default().trim_end();
-    !line.starts_with('#')
-        && code.strip_suffix('{').is_some_and(|names| {
-            names
-                .split([',', ' ', '\t'])
-                .any(|n| n == "{$PUBLIC_HOST}" || n.starts_with("{$PUBLIC_HOST:"))
-        })
+    code(line)
+        .strip_suffix('{')
+        .is_some_and(|names| names_in(names).any(|n| is_variable(n, "PUBLIC_HOST")))
+}
+
+/// The first name in the address list `list` that is the admin's or the HTML posts'.
+fn other_site<'a>(list: &'a str, admin: &str, pages: &str) -> Option<&'a str> {
+    names_in(list).find(|name| {
+        let bare = name.split_once("://").map_or(*name, |(_, rest)| rest);
+        let host = bare.split(':').next().unwrap_or_default();
+        [("ADMIN_HOST", admin), ("PAGES_HOST", pages)]
+            .iter()
+            .any(|(key, now)| is_variable(bare, key) || host.eq_ignore_ascii_case(now))
+    })
 }
 
 /// The Caddyfile without the lines an earlier [`with_redirects`] wrote. A line of someone
@@ -281,13 +308,25 @@ pub fn with_redirects(caddyfile: &str, now: &Addresses, old: &[OldAddress]) -> R
     match to {
         Targets::Split { admin, pages, .. } if names.iter().any(|o| is_split_public(o, now)) => {
             let mut found = false;
+            // The addresses of a block; a comma at the end of a line continues them.
+            let mut list = String::new();
             for line in clean.split_inclusive('\n') {
                 out.push_str(line);
+                list.push_str(code(line));
                 if !found && opens_public(line) {
                     found = true;
+                    if let Some(name) = other_site(&list, admin, pages) {
+                        return Err(CtlError::Failed(t!(
+                            en: "the Caddyfile has `{name}` in the same site block as `{{$PUBLIC_HOST}}`, so the redirects from the blog's old links would also catch that name: give `{{$PUBLIC_HOST}}` a block of its own first",
+                            vi: "Caddyfile để `{name}` chung khối với `{{$PUBLIC_HOST}}`, nên phần chuyển hướng cho link cũ của blog sẽ ảnh hưởng cả tên đó: hãy tách `{{$PUBLIC_HOST}}` ra khối riêng trước"
+                        )));
+                    }
                     for l in moved(admin, pages) {
                         out.push_str(&marked(&format!("\t{l}")));
                     }
+                }
+                if !list.ends_with(',') {
+                    list.clear();
                 }
             }
             if !found {
@@ -565,6 +604,28 @@ mod tests {
             let err = with_redirects(text, &three(), &kept).unwrap_err();
             assert!(err.to_string().contains("{$PUBLIC_HOST} {"), "{err}");
         }
+    }
+
+    /// `/admin*` would redirect the admin's name to itself, and lock the owner out.
+    #[test]
+    fn a_site_block_shared_with_the_admin_or_the_pages_is_an_error() {
+        let kept = [old("blog.test", OldRole::Single)];
+        for names in [
+            "{$PUBLIC_HOST}, {$ADMIN_HOST}",
+            "{$PAGES_HOST:pages.test} {$PUBLIC_HOST}",
+            "{$PUBLIC_HOST}, Admin.test",
+            "{$PUBLIC_HOST}, https://pages.test:443",
+            "{$ADMIN_HOST},\n{$PUBLIC_HOST}",
+        ] {
+            let text = format!("{names} {{\n\trespond hi\n}}\n");
+            let err = with_redirects(&text, &three(), &kept).unwrap_err();
+            assert!(err.to_string().contains("of its own"), "{names}: {err}");
+            // Redirects from other names go into blocks of their own.
+            let other = [old("a.test", OldRole::Admin)];
+            assert!(with_redirects(&text, &three(), &other).is_ok(), "{names}");
+        }
+        let text = "{$ADMIN_HOST} {\n}\nwww.test,\n{$PUBLIC_HOST}, my-admin.test {\n}\n";
+        assert!(with_redirects(text, &three(), &kept).is_ok());
     }
 
     /// `fpostctl.toml` can be edited by hand; what is in it never breaks the Caddyfile.

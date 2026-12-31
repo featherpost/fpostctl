@@ -505,8 +505,12 @@ fn new_caddyfile(
     env: &crate::envfile::EnvFile,
 ) -> Result<NewCaddyfile> {
     let name = format!("Caddyfile.{}", file.mode.as_str());
-    let before = std::fs::read_to_string(dir.join(&name))
-        .map_err(|e| CtlError::Failed(format!("cannot read {name}: {e}")))?;
+    let before = std::fs::read_to_string(dir.join(&name)).map_err(|e| {
+        CtlError::Failed(t!(
+            en: "cannot read {name}: {e}",
+            vi: "không đọc được {name}: {e}"
+        ))
+    })?;
     let now = Addresses::from_env(env, file.mode);
     let after = with_redirects(&before, &now, &file.old_addresses)?;
     Ok(NewCaddyfile {

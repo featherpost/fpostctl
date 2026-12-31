@@ -39,7 +39,8 @@ pub const CUSTOM_IMPORT: &str = "import /etc/caddy/custom/*.caddy";
 
 const CUSTOM_CADDY: &str = "# Your own Caddy config. fpostctl never overwrites this file.\n\
 # Every *.caddy file in this folder is imported inside each site block of the\n\
-# Caddyfile (for example a header, a log or an IP allow-list).\n";
+# Caddyfile (for example a header, a log or an IP allow-list), but not inside\n\
+# the blocks that redirect the blog's old addresses.\n";
 
 /// Sample Caddy config for the proxy requirements. Caddy redirects HTTP to HTTPS itself.
 pub const SAMPLE_CADDY: &str = "# single: the one host name; split: blog, admin and HTML pages hosts.\n\

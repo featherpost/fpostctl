@@ -69,7 +69,7 @@ pub fn run(ctx: &mut Ctx, force: bool, explicit_dir: bool) -> Result<()> {
     if !ctx.ui.can_prompt() {
         return Err(CtlError::Usage(t!(
             en: "init needs a terminal: run it in an interactive shell",
-            vi: "init chỉ dùng được trong terminal: hãy tự gõ lệnh này trong terminal"
+            vi: "init cần một terminal tương tác: hãy tự gõ lệnh này vào terminal"
         )));
     }
     let sudo_user = std::env::var("SUDO_USER").ok();

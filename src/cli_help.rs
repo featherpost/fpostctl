@@ -16,7 +16,7 @@ use crate::i18n::Lang;
 const VIETNAMESE: &[(&str, &str)] = &[
     (
         "fpostctl",
-        "Cài đặt và vận hành máy chủ Featherpost bằng Docker Compose",
+        "Cài đặt và vận hành blog Featherpost bằng Docker Compose",
     ),
     (
         "fpostctl dir",
@@ -28,14 +28,14 @@ const VIETNAMESE: &[(&str, &str)] = &[
         "fpostctl dry_run",
         "Chỉ cho xem sẽ thay đổi gì, không thay đổi gì cả",
     ),
-    ("fpostctl json", "In kết quả cho máy đọc"),
-    ("fpostctl yes", "Trả lời có cho mọi câu hỏi"),
-    ("init", "Tạo thư mục cài đặt và khởi động máy chủ"),
+    ("fpostctl json", "In kết quả ở dạng máy đọc được"),
+    ("fpostctl yes", "Trả lời “có” cho mọi câu hỏi"),
+    ("init", "Tạo thư mục cài đặt và khởi động blog"),
     (
         "init force",
-        "Thay file docker-compose.yml hoặc Caddyfile không phải do fpostctl viết, và làm lại \
-         từ đầu một lần init bị dừng giữa chừng mà không hỏi (các giá trị trong `.env` được giữ \
-         nguyên)",
+        "Ghi đè file docker-compose.yml hoặc Caddyfile không phải do fpostctl viết; nếu lần \
+         init trước bị dừng giữa chừng thì làm lại từ đầu mà không hỏi (các giá trị trong \
+         `.env` được giữ nguyên)",
     ),
     (
         "init print_proxy_config",
@@ -68,8 +68,8 @@ const VIETNAMESE: &[(&str, &str)] = &[
     ),
     (
         "config publish allow_public",
-        "Chấp nhận cả địa chỉ public (ở đó ứng dụng trả lời bằng HTTP không mã hóa: phải chặn \
-         chúng bằng tường lửa)",
+        "Chấp nhận cả địa chỉ công khai (ở đó ứng dụng trả lời bằng HTTP không mã hóa: bắt buộc \
+         phải dùng tường lửa để bảo vệ các địa chỉ này)",
     ),
     (
         "config portfolio",
@@ -100,8 +100,8 @@ const VIETNAMESE: &[(&str, &str)] = &[
     ),
     (
         "change-host mode",
-        "split: blog, trang quản trị và các trang HTML dùng ba tên miền; single: tất cả dùng \
-         một tên miền",
+        "split: blog, trang admin và các trang HTML dùng ba tên miền; single: tất cả dùng một \
+         tên miền",
     ),
     (
         "change-host public_host",
@@ -109,7 +109,7 @@ const VIETNAMESE: &[(&str, &str)] = &[
     ),
     (
         "change-host admin_host",
-        "Tên miền của trang quản trị (chế độ split)",
+        "Tên miền của trang admin (chế độ split)",
     ),
     (
         "change-host pages_host",
@@ -131,18 +131,18 @@ const VIETNAMESE: &[(&str, &str)] = &[
     ),
     (
         "update",
-        "Cập nhật máy chủ lên phiên bản mới hơn (`upgrade` dành cho chính fpostctl)",
+        "Cập nhật blog lên phiên bản mới hơn (`upgrade` dành cho chính fpostctl)",
     ),
     (
         "update check",
         "Chỉ kiểm tra có bản cập nhật không (thoát với mã 10 nếu có)",
     ),
     ("update to", "Chuyển sang phiên bản này"),
-    ("update channel", "Kênh phát hành để theo"),
+    ("update channel", "Kênh phát hành muốn theo dõi"),
     ("update image", "Dùng image này thay cho image chính thức"),
     (
         "upgrade",
-        "Thay fpostctl này bằng bản phát hành mới hơn (máy chủ giữ nguyên)",
+        "Thay fpostctl này bằng bản phát hành mới hơn (blog giữ nguyên)",
     ),
     (
         "upgrade check",
@@ -150,46 +150,46 @@ const VIETNAMESE: &[(&str, &str)] = &[
     ),
     (
         "upgrade channel",
-        "Kênh phát hành để theo. Mặc định: rc nếu đang dùng bản thử nghiệm (pre-release), còn \
-         lại là stable",
+        "Kênh phát hành muốn theo dõi. Mặc định: rc nếu đang dùng bản thử nghiệm (pre-release), \
+         còn lại là stable",
     ),
     ("rollback", "Quay lại bản trước lần cập nhật gần nhất"),
     ("versions", "Liệt kê các phiên bản có thể cài"),
-    ("status", "Xem tình trạng máy chủ"),
-    ("logs", "Xem log của máy chủ"),
+    ("status", "Xem tình trạng blog"),
+    ("logs", "Xem log của blog"),
     ("logs follow", "Tiếp tục in các dòng mới"),
     ("logs errors", "Chỉ hiện lỗi"),
     (
         "logs since",
         "Chỉ hiện các dòng từ mốc thời gian này, ví dụ `1h`",
     ),
-    ("logs caddy", "Xem log của proxy thay cho log của máy chủ"),
-    ("start", "Khởi động máy chủ"),
-    ("stop", "Dừng máy chủ"),
+    ("logs caddy", "Xem log của proxy thay cho log của blog"),
+    ("start", "Khởi động blog"),
+    ("stop", "Dừng blog"),
     (
         "restart",
-        "Khởi động lại máy chủ trong container mới, để các thay đổi trong .env có hiệu lực",
+        "Khởi động lại blog trong container mới, để các thay đổi trong .env có hiệu lực",
     ),
     (
         "run",
-        "Chạy một lệnh của máy chủ trong container, ví dụ `run -- create-admin`",
+        "Chạy một lệnh của blog trong container, ví dụ `run -- create-admin`",
     ),
     ("run args", "Lệnh cần chạy và các tham số của nó"),
     ("snapshot", "Chép thư mục dữ liệu thành một bản sao lưu"),
     ("snapshots", "Liệt kê các bản sao lưu"),
     (
         "snapshots remove_aside",
-        "Xóa các thư mục chứa dữ liệu cũ mà những lần khôi phục đã chuyển sang \
-         (`<time>-before-restore`), sau khi hỏi lại",
+        "Xóa các thư mục `<time>-before-restore` (nơi các lần khôi phục đã dời dữ liệu cũ vào); \
+         lệnh sẽ hỏi lại trước khi xóa",
     ),
     (
         "restore",
-        "Khôi phục từ một bản sao lưu, một bản sao lưu ngoài máy chủ hoặc một file zip xuất dữ \
+        "Khôi phục từ bản sao lưu trên máy chủ, bản sao lưu ngoài máy chủ hoặc file zip xuất dữ \
          liệu",
     ),
     ("restore snapshot", "Bản sao lưu cần khôi phục"),
     ("restore file", "File zip xuất dữ liệu cần khôi phục"),
-    ("restore from", "Lấy bản sao lưu từ đây: drive hoặc s3"),
+    ("restore from", "Nơi tải bản sao lưu về: drive hoặc s3"),
 ];
 
 /// What clap's own `help` command says.
@@ -222,7 +222,9 @@ fn translate_one(command: Command, path: &str) -> Command {
         let taken = std::mem::take(sub);
         *sub = if name == "help" {
             // It holds a copy of its siblings, so what is below it has the same path.
-            translate_one(taken, path).about(HELP_COMMAND)
+            translate_one(taken, path)
+                .about(HELP_COMMAND)
+                .long_about(None::<&str>)
         } else if path == "fpostctl" {
             translate_one(taken, &name)
         } else {
@@ -308,7 +310,7 @@ pub fn explain(lang: Lang, kind: ErrorKind) -> String {
         ErrorKind::InvalidSubcommand => "Không có lệnh này.",
         ErrorKind::UnknownArgument => "Lệnh này không nhận tùy chọn hoặc tham số đó.",
         ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
-            "Lệnh còn thiếu phần phía sau."
+            "Lệnh chưa đủ, hãy nhập thêm lệnh con."
         }
         ErrorKind::MissingRequiredArgument | ErrorKind::TooFewValues | ErrorKind::NoEquals => {
             "Còn thiếu giá trị hoặc tham số."
@@ -317,14 +319,17 @@ pub fn explain(lang: Lang, kind: ErrorKind) -> String {
         ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
             "Thiếu giá trị hoặc giá trị không hợp lệ."
         }
-        ErrorKind::ArgumentConflict => "Có tùy chọn không dùng cùng lúc được, hoặc bị lặp lại.",
-        _ => "Lệnh nhập chưa đúng.",
+        ErrorKind::ArgumentConflict => {
+            "Có tùy chọn hoặc tham số không dùng cùng lúc được, hoặc bị nhập lặp lại."
+        }
+        _ => "Lệnh bạn nhập chưa đúng.",
     }
     .into()
 }
 
 #[cfg(test)]
 mod tests {
+    use clap::builder::StyledStr;
     use clap::{Arg, ArgAction, Command, FromArgMatches};
 
     use super::*;
@@ -332,6 +337,11 @@ mod tests {
     fn built(mut command: Command) -> Command {
         command.build();
         command
+    }
+
+    /// Whether there is no Vietnamese text, or only the English one.
+    fn lacks(english: Option<&StyledStr>, vietnamese: Option<&StyledStr>) -> bool {
+        vietnamese.is_none_or(|v| english.is_some_and(|e| e.to_string() == v.to_string()))
     }
 
     /// The names of the visible commands and arguments of `en` whose help `vi` leaves as it is.
@@ -353,9 +363,8 @@ mod tests {
             ),
         ];
         for (english, other, field) in commands {
-            let same = english.map(ToString::to_string) == other.map(ToString::to_string);
             // Every command has a line in the list, even one without English help.
-            if same && (english.is_some() || field == "about") {
+            if (english.is_some() || field == "about") && lacks(english, other) {
                 out.push(format!("{path}: {field}"));
             }
         }
@@ -365,12 +374,11 @@ mod tests {
                 .find(|a| a.get_id() == arg.get_id())
                 .unwrap();
             let name = format!("{path} {}", arg.get_id());
-            if arg.get_help().map(ToString::to_string) == other.get_help().map(ToString::to_string)
-            {
+            if lacks(arg.get_help(), other.get_help()) {
                 out.push(format!("{name}: help"));
             }
-            let long = arg.get_long_help().map(ToString::to_string);
-            if long.is_some() && long == other.get_long_help().map(ToString::to_string) {
+            let long = arg.get_long_help();
+            if long.is_some() && lacks(long, other.get_long_help()) {
                 out.push(format!("{name}: long_help"));
             }
         }
@@ -423,6 +431,11 @@ mod tests {
                 .mut_subcommand("status", |c| {
                     c.arg(Arg::new("wide").long("wide").action(ArgAction::SetTrue))
                 })
+                // A second paragraph added to texts that have a one-paragraph translation.
+                .mut_subcommand("stop", |c| c.long_about("Stop the server.\n\nMore."))
+                .mut_subcommand("logs", |c| {
+                    c.mut_arg("follow", |a| a.long_help("Keep printing.\n\nMore."))
+                })
         };
         let mut missing = Vec::new();
         untranslated(
@@ -431,14 +444,14 @@ mod tests {
             "fpostctl",
             &mut missing,
         );
-        assert!(
-            missing.contains(&"fpostctl frobnicate: about".into()),
-            "{missing:?}"
-        );
-        assert!(
-            missing.contains(&"fpostctl status wide: help".into()),
-            "{missing:?}"
-        );
+        for name in [
+            "fpostctl frobnicate: about",
+            "fpostctl status wide: help",
+            "fpostctl stop: long_about",
+            "fpostctl logs follow: long_help",
+        ] {
+            assert!(missing.contains(&name.into()), "{name}: {missing:?}");
+        }
     }
 
     #[test]
@@ -516,7 +529,7 @@ mod tests {
             ("logs --since", "giá trị"),
             ("update --channel x", "giá trị"),
             ("config publish --none --allow-public", "cùng lúc"),
-            ("config", "thiếu"),
+            ("config", "chưa đủ"),
             ("--json --json status", "lặp lại"),
         ] {
             let argv = std::iter::once("fpostctl").chain(args.split(' '));
@@ -529,7 +542,7 @@ mod tests {
             );
             assert_eq!(explain(Lang::En, err.kind()), "");
         }
-        assert_eq!(explain(Lang::Vi, ErrorKind::Io), "Lệnh nhập chưa đúng.");
+        assert_eq!(explain(Lang::Vi, ErrorKind::Io), "Lệnh bạn nhập chưa đúng.");
         assert_eq!(explain(Lang::Vi, ErrorKind::DisplayHelp), "");
         assert_eq!(explain(Lang::Vi, ErrorKind::DisplayVersion), "");
     }

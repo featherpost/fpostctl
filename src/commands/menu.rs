@@ -154,7 +154,7 @@ pub fn run(ctx: &mut Ctx, explicit_dir: bool) -> Result<()> {
         Action::Init => init::run(ctx, false, explicit_dir),
         Action::Update => update::run(ctx, false, None, None, None).map(drop),
         Action::Status => status::run(ctx),
-        Action::Logs => service::logs(ctx, false, false, None, false),
+        Action::Logs => service::logs(ctx, false, false, None, false, false),
         Action::Snapshot => service::snapshot(ctx),
         Action::Restore => restore::run(ctx, None, None, None),
         Action::Rollback => rollback::run(ctx),

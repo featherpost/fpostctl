@@ -8,6 +8,15 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+### Added
+
+- `logs --all` shows everything that is kept, not only the last 200 lines.
+
+### Fixed
+
+- `init` names the deployment folder in the language that was chosen.
+- Quick refuses a folder the data cannot be in, such as one with a space, before its questions.
+
 ## [0.1.0-rc.16] - 2027-01-01
 
 ### Added

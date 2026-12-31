@@ -383,7 +383,9 @@ mod denied_tests {
             ("start", service::start),
             ("stop", service::stop),
             ("restart", service::restart),
-            ("logs", |c| service::logs(c, false, false, None, false)),
+            ("logs", |c| {
+                service::logs(c, false, false, None, false, false)
+            }),
             ("run", |c| service::run(c, &[]).map(drop)),
             ("snapshots", |c| service::snapshots(c, false)),
         ];

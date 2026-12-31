@@ -118,7 +118,7 @@ logged in as root, or [without root](#without-root).) `init`:
 6. writes `.env`, the Compose file and the proxy configuration into the
    deployment folder, starts the blog and waits until it answers;
 7. prints the full link that creates the first administrator. Lost it?
-   `sudo fpostctl logs` has its path, `/admin/setup?token=...`: open the last
+   `sudo fpostctl logs --all` has its path, `/admin/setup?token=...`: open the last
    one at the admin's address.
 
 It says that the blog is set up only when every address answers. Until then
@@ -208,7 +208,7 @@ These match `fpostctl --help`.
 | `rollback` | Go back to the version before the last update. |
 | `versions` | List the versions that can be installed. |
 | `status` | Show the state of the server. |
-| `logs` | Show the server's logs. `-f` follows; `--errors` shows errors only; `--since <TIME>` (such as `1h`); `--caddy` shows the proxy's logs instead. |
+| `logs` | Show the server's logs. `-f` follows; `--errors` shows errors only; `--since <TIME>` (such as `1h`); `--caddy` shows the proxy's logs instead; `--all` shows everything that is kept, not only the last 200 lines. |
 | `start`, `stop`, `restart` | Start, stop or restart the server. `restart` starts a new container, so changes to `.env` apply. |
 | `run` | Run a server command in the container, such as `fpostctl run -- create-admin`. |
 | `snapshot` | Copy the data folder to a snapshot. |

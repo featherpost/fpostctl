@@ -54,7 +54,9 @@ fn run(cli: Cli) -> Result<u8> {
     let (dir, source) = fp_ctl::dir::resolve_here(cli.dir);
     shown::work_in(&dir);
     let explicit_dir = source == Source::Flag;
-    if ui.mode == Mode::Pretty && !explicit_dir {
+    // `init` says it itself, once it knows the language.
+    let init = matches!(cli.command, Some(Command::Init { .. }));
+    if ui.mode == Mode::Pretty && !explicit_dir && !init {
         eprintln!(
             "{}",
             t!(
@@ -96,7 +98,8 @@ fn run(cli: Cli) -> Result<u8> {
             errors,
             since,
             caddy,
-        } => service::logs(&mut ctx, follow, errors, since.as_deref(), caddy)?,
+            all,
+        } => service::logs(&mut ctx, follow, errors, since.as_deref(), caddy, all)?,
         Command::Start => service::start(&mut ctx)?,
         Command::Stop => service::stop(&mut ctx)?,
         Command::Restart => service::restart(&mut ctx)?,

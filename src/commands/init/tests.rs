@@ -1828,6 +1828,22 @@ fn quick_asks_only_domain_and_email() {
 }
 
 #[test]
+fn quick_refuses_a_folder_the_data_cannot_be_in_before_its_questions() {
+    let (_t, dir) = tempdir();
+    let dir = dir.join("my blog");
+    let r = machine(&dir, &["v0.4.2"]);
+    let mut s = script(&["Quick"]);
+    let (res, _cap) = go(&dir, &r, false, &mut s);
+    let said = res.unwrap_err().to_string();
+    assert!(
+        said.contains("my blog/data") && said.contains("--dir"),
+        "{said}"
+    );
+    assert_eq!(prompts(&s), ["How do you want to install?"]);
+    assert!(!dir.exists());
+}
+
+#[test]
 fn quick_offers_the_values_of_an_existing_env_and_of_earlier_answers() {
     let (_t, dir) = tempdir();
     stopped_at(&dir, 1);

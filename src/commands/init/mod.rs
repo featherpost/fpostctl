@@ -141,6 +141,11 @@ fn flow(
     }
     ctx.ui
         .intro(&t!(en: "Featherpost init", vi: "Cài đặt Featherpost"));
+    ctx.ui.info(&t!(
+        en: "Deployment folder: {}",
+        vi: "Thư mục cài đặt: {}",
+        ctx.dir.display()
+    ));
     let prev = existing.as_ref().and_then(|f| f.answers.clone());
     let stopped = existing
         .as_ref()

@@ -116,6 +116,9 @@ pub enum Command {
         /// The proxy's logs instead of the server's.
         #[arg(long)]
         caddy: bool,
+        /// Everything that is kept, not only the last 200 lines.
+        #[arg(long)]
+        all: bool,
     },
     /// Start the server.
     Start,

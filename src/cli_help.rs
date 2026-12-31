@@ -164,6 +164,10 @@ const VIETNAMESE: &[(&str, &str)] = &[
         "Chỉ hiện các dòng từ mốc thời gian này, ví dụ `1h`",
     ),
     ("logs caddy", "Xem log của proxy thay cho log của blog"),
+    (
+        "logs all",
+        "Hiện toàn bộ log còn giữ, không chỉ 200 dòng cuối",
+    ),
     ("start", "Khởi động blog"),
     ("stop", "Dừng blog"),
     (

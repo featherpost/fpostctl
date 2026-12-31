@@ -108,6 +108,7 @@ pub fn logs(
     errors: bool,
     since: Option<&str>,
     caddy: bool,
+    all: bool,
 ) -> Result<()> {
     if errors && follow {
         return Err(CtlError::Usage(t!(
@@ -128,7 +129,7 @@ pub fn logs(
         args.push(s.to_string());
     }
     args.push("--tail".into());
-    args.push(LOG_TAIL.into());
+    args.push(if all { "all" } else { LOG_TAIL }.into());
     args.push(if caddy { "caddy" } else { APP }.into());
 
     let c = Compose::new(ctx.r, &ctx.dir);
@@ -394,6 +395,7 @@ mod tests {
             true,
             None,
             false,
+            false,
         )
         .unwrap_err();
         assert!(matches!(err, CtlError::Usage(_)), "{err}");
@@ -417,6 +419,7 @@ mod tests {
             false,
             Some("1h"),
             true,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -426,6 +429,22 @@ mod tests {
                 dir.display()
             )]
         );
+    }
+
+    #[test]
+    fn all_logs_have_no_limit() {
+        let (_t, dir) = deployment(5);
+        let r = FakeRunner::new();
+        r.on("docker", ok(""));
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+        let ctx = &mut Ctx {
+            dir,
+            r: &r,
+            ui: &mut ui,
+            dry_run: false,
+        };
+        logs(ctx, false, false, None, false, true).unwrap();
+        assert!(r.calls()[0].ends_with("logs --tail all featherpost"));
     }
 
     fn followed(code: i32) -> Result<()> {
@@ -450,6 +469,7 @@ mod tests {
             true,
             false,
             None,
+            false,
             false,
         )
     }
@@ -478,6 +498,7 @@ mod tests {
             false,
             true,
             None,
+            false,
             false,
         )
         .unwrap();

@@ -207,7 +207,9 @@ fn other_commands_parse() {
             errors,
             since,
             caddy,
+            all,
         }) => {
+            assert!(!all);
             assert!(follow && errors && caddy);
             assert_eq!(since.as_deref(), Some("1h"));
         }

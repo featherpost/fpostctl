@@ -51,7 +51,7 @@ changes ship in 0.1.0-rc.6.
 - The commands that fpostctl shows start with `sudo` when it runs through `sudo`, and name the
   folder with `--dir` when they need it. A file that this user may not read is named, with
   the advice to use `sudo`. When the name `fpostctl` does not lead to the running program,
-  such as with `sudo` on Fedora, they show its full path.
+  such as with `sudo` on RHEL and its relatives, they show its full path.
 - In Vietnamese, `status` tells since when the blog runs in Vietnamese too.
 
 ### Fixed

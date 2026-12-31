@@ -18,7 +18,7 @@ pub struct Caller {
     /// and may have no `sudo` at all.
     sudo: bool,
     /// The full path of this program, when a shell would not find it by its name: `sudo` does
-    /// not look in `/usr/local/bin` on Fedora and its relatives.
+    /// not look in `/usr/local/bin` on RHEL and its relatives.
     path: Option<String>,
     /// `None` when unknown.
     later: Option<Later>,

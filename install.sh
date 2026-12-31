@@ -203,7 +203,7 @@ main() {
   work=
   umask "$old_umask"
 
-  # With sudo the folder may not be searched (Fedora and its relatives): then the full path.
+  # With sudo the folder may not be searched (RHEL and its relatives): then the full path.
   command=fpostctl
   [ "$(command -v fpostctl)" = "$bin/fpostctl" ] || command=$bin/fpostctl
   if ! (: </dev/tty) 2>/dev/null; then

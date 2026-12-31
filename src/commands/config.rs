@@ -178,11 +178,18 @@ fn missing(ctx: &Ctx, file: &CtlFile, name: &str) -> String {
         "https://github.com/{}/raw/v{version}/deploy/{original}",
         release::REPO
     );
-    t!(
-        en: "is missing: download the original, {url}, and save it as {name} in the deployment folder. It has none of your own changes, and not the shared Docker network or the extra addresses that fpostctl adds (set those again with `{publish}`)",
-        vi: "không có tệp này: hãy tải bản gốc, {url}, rồi lưu vào thư mục cài đặt với tên {name}. Bản gốc không có những chỗ bạn đã tự sửa, cũng không có Docker network dùng chung hay các địa chỉ mở thêm do fpostctl ghi (đặt lại các địa chỉ bằng `{publish}`)",
-        publish = shown::command("config publish")
-    )
+    let mut said = t!(
+        en: "is missing: download the original, {url}, and save it as {name} in the deployment folder. It has none of your own changes",
+        vi: "không có tệp này: hãy tải bản gốc, {url}, rồi lưu vào thư mục cài đặt với tên {name}. Bản gốc không có những chỗ bạn đã tự sửa"
+    );
+    // What fpostctl itself adds to the original.
+    if name == "docker-compose.yml" && (file.network.is_some() || !file.publish.is_empty()) {
+        said += &t!(
+            en: ", nor the shared Docker network and the extra addresses that you chose for this blog",
+            vi: ", cũng không có Docker network dùng chung và các địa chỉ mở thêm mà bạn đã chọn cho blog này"
+        );
+    }
+    said
 }
 
 /// Everything wrong with the deployment, without printing; the messages are in the current

@@ -42,7 +42,8 @@ fn run(cli: Cli) -> Result<u8> {
         return Ok(update_code(&outcome, check));
     }
     let (dir, source) = fp_ctl::dir::resolve_here(cli.dir);
-    if ui.mode == Mode::Pretty && source != Source::Flag {
+    let explicit_dir = source == Source::Flag;
+    if ui.mode == Mode::Pretty && !explicit_dir {
         eprintln!("Deployment folder: {} ({})", dir.display(), source.reason());
     }
     let Some(command) = cli.command else {
@@ -56,7 +57,7 @@ fn run(cli: Cli) -> Result<u8> {
             ui: &mut ui,
             dry_run: cli.dry_run,
         };
-        menu::run(&mut ctx)?;
+        menu::run(&mut ctx, explicit_dir)?;
         return Ok(0);
     };
     let mut ctx = Ctx {
@@ -110,7 +111,7 @@ fn run(cli: Cli) -> Result<u8> {
             print_proxy_config: true,
             ..
         } => config::print_proxy_config(&mut ctx)?,
-        Command::Init { force, .. } => init::run(&mut ctx, force)?,
+        Command::Init { force, .. } => init::run(&mut ctx, force, explicit_dir)?,
         Command::Update {
             check,
             to,

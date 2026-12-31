@@ -96,7 +96,8 @@ fn header(ctx: &mut Ctx, file: &CtlFile, st: &RunState) -> Option<String> {
     newer
 }
 
-pub fn run(ctx: &mut Ctx) -> Result<()> {
+/// `explicit_dir`: the folder was named with `--dir` (see [`init::run`]).
+pub fn run(ctx: &mut Ctx, explicit_dir: bool) -> Result<()> {
     if !ctx.ui.can_prompt() {
         return Err(CtlError::Usage("the menu needs a terminal".into()));
     }
@@ -122,7 +123,7 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
         }
     };
     match action {
-        Action::Init => init::run(ctx, false),
+        Action::Init => init::run(ctx, false, explicit_dir),
         Action::Update => update::run(ctx, false, None, None, None).map(drop),
         Action::Status => status::run(ctx),
         Action::Logs => service::logs(ctx, false, false, None, false),

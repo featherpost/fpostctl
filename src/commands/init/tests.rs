@@ -1,6 +1,7 @@
 //! Tests of `init` with scripted answers and a scripted machine.
 use super::ask::Validate;
 use super::docker_setup::{DockerState, ScriptFile, detect, pretty_name};
+use super::existing::{Found, Search, in_docker, in_folders, sudo_home};
 use super::*;
 use crate::commands::testutil::deployment;
 use crate::envfile::{EnvFile, Level};
@@ -171,12 +172,27 @@ const SERVER: Machine = Machine {
     root: true,
 };
 
-/// Run the flow with scripted answers in plain mode, on a Linux server as root.
+/// Run the flow with scripted answers in plain mode, on a Linux server as root, in a folder
+/// that `--dir` does not name.
 fn go(dir: &Path, r: &FakeRunner, force: bool, s: &mut Script) -> (Result<()>, Captured) {
-    let (mut ui, cap) = Ui::capture(Mode::Plain, false);
-    let existing = CtlFile::load(dir).unwrap();
-    let res = flow(&mut ctx(dir, r, &mut ui), force, existing, s, &SERVER);
+    let search = Search::new(r, dir, false, None);
+    let (res, cap, _) = go_after(dir, r, force, s, &search);
     (res, cap)
+}
+
+/// [`go`] with its own search for a blog; the last value is the folder it ended in.
+fn go_after(
+    dir: &Path,
+    r: &FakeRunner,
+    force: bool,
+    s: &mut Script,
+    search: &Search,
+) -> (Result<()>, Captured, PathBuf) {
+    let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+    let mut c = ctx(dir, r, &mut ui);
+    let res = flow(&mut c, force, search, s, &SERVER);
+    let ended = c.dir;
+    (res, cap, ended)
 }
 
 const SPLIT_CADDY: &[&str] = &[
@@ -305,11 +321,11 @@ fn init_refuses_when_done() {
     let before = std::fs::read_to_string(dir.join(".env")).unwrap();
     let r = FakeRunner::new();
     let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
-    match run(&mut ctx(&dir, &r, &mut ui), false) {
+    match run(&mut ctx(&dir, &r, &mut ui), false, false) {
         Err(CtlError::Usage(m)) => {
             assert!(m.contains("already set up"), "{m}");
             assert!(m.contains("0.4.2"), "{m}");
-            for cmd in ["config check", "update", "restart"] {
+            for cmd in ["config check", "status", "update", "change-host", "restart"] {
                 assert!(m.contains(cmd), "{m}");
             }
         }
@@ -324,7 +340,7 @@ fn init_needs_a_terminal() {
     let (_t, dir) = tempdir();
     let r = FakeRunner::new();
     let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
-    match run(&mut ctx(&dir, &r, &mut ui), false) {
+    match run(&mut ctx(&dir, &r, &mut ui), false, false) {
         Err(CtlError::Usage(m)) => assert!(m.contains("init needs a terminal"), "{m}"),
         other => panic!("unexpected: {other:?}"),
     }
@@ -606,7 +622,8 @@ fn init_start_over_cannot_change_mode_or_hosts() {
             }
             other => panic!("unexpected: {other:?}"),
         }
-        assert_eq!(r.calls(), DETECTION, "only Docker was looked at");
+        assert_eq!(r.calls()[..3], DETECTION, "only Docker was looked at");
+        assert_eq!(r.calls()[3..], [PS]);
         assert_eq!(std::fs::read_to_string(dir.join(".env")).unwrap(), env);
         assert_eq!(
             std::fs::read_to_string(dir.join("fpostctl.toml")).unwrap(),
@@ -1327,4 +1344,250 @@ fn a_resumed_init_checks_docker_again() {
     assert!(s.answers.is_empty());
     assert_eq!(r.calls(), DETECTION);
     assert_eq!(CtlFile::load(&dir).unwrap().unwrap().init_step, Some(4));
+}
+
+/// The search for containers, as `in_docker` runs it.
+const PS: &str = r#"docker ps -a --format {{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Image}}"#;
+const IMAGE: &str = "ghcr.io/featherpost/featherpost:0.4.2";
+
+fn refused(res: Result<()>) -> String {
+    match res {
+        Err(CtlError::Usage(m)) => m,
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+/// A home folder of `kei` with an empty `featherpost` in it, and a machine that knows it.
+fn kei(dir: &Path) -> (tempfile::TempDir, PathBuf, FakeRunner) {
+    let (t, home) = tempdir();
+    let blog = home.join("featherpost");
+    std::fs::create_dir(&blog).unwrap();
+    let r = machine(dir, &["v0.4.2"]);
+    r.on(
+        "getent passwd kei",
+        ok(&format!(
+            "kei:x:1000:1000:Kei,,,:{}:/bin/bash\n",
+            home.display()
+        )),
+    );
+    (t, blog, r)
+}
+
+/// Makes `dir` a finished deployment.
+fn finished(dir: &Path) {
+    let (_t, done) = deployment(5);
+    std::fs::copy(done.join("fpostctl.toml"), dir.join("fpostctl.toml")).unwrap();
+}
+
+fn is_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir).unwrap().next().is_none()
+}
+
+#[test]
+fn a_finished_blog_in_another_folder_stops_init() {
+    // Also when the chosen folder has a half-way init.
+    for half_way in [false, true] {
+        let (_t, dir) = tempdir();
+        if half_way {
+            stopped_at(&dir, 2);
+        }
+        let (_h, blog, r) = kei(&dir);
+        finished(&blog);
+        let toml = std::fs::read_to_string(blog.join("fpostctl.toml")).unwrap();
+        let search = Search::new(&r, &dir, false, Some("kei"));
+        let mut s = script(&[]);
+        let (res, _cap, _) = go_after(&dir, &r, true, &mut s, &search);
+        let m = refused(res);
+        assert!(m.contains(&blog.display().to_string()), "{m}");
+        for word in ["0.4.2", "status", "update", "change-host", "init --dir"] {
+            assert!(m.contains(word), "{word}: {m}");
+        }
+        assert_eq!(r.calls(), ["getent passwd kei"]);
+        assert_eq!(is_empty(&dir), !half_way);
+        assert_eq!(
+            std::fs::read_to_string(blog.join("fpostctl.toml")).unwrap(),
+            toml
+        );
+        assert_eq!(std::fs::read_dir(&blog).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn a_half_way_init_in_the_sudo_users_home_is_continued_there() {
+    let (_t, dir) = tempdir();
+    let (_h, blog, r) = kei(&dir);
+    stopped_at(&blog, 2);
+    let search = Search::new(&r, &dir, false, Some("kei"));
+    let mut s = script(&["Quit"]);
+    let (res, cap, ended) = go_after(&dir, &r, false, &mut s, &search);
+    res.unwrap();
+    assert_eq!(ended, blog);
+    assert!(
+        s.asked[0].0.contains("stopped after step 2"),
+        "{:?}",
+        s.asked
+    );
+    assert!(
+        cap.out().contains(&blog.display().to_string()),
+        "{}",
+        cap.out()
+    );
+    assert!(is_empty(&dir));
+}
+
+#[test]
+fn a_half_way_init_in_the_chosen_folder_comes_first() {
+    let (_t, dir) = tempdir();
+    stopped_at(&dir, 3);
+    let (_h, blog, r) = kei(&dir);
+    stopped_at(&blog, 2);
+    let search = Search::new(&r, &dir, false, Some("kei"));
+    let mut s = script(&["Quit"]);
+    let (res, _cap, ended) = go_after(&dir, &r, false, &mut s, &search);
+    res.unwrap();
+    assert_eq!(ended, dir);
+    assert!(
+        s.asked[0].0.contains("stopped after step 3"),
+        "{:?}",
+        s.asked
+    );
+}
+
+#[test]
+fn a_stopped_featherpost_container_stops_init() {
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    r.on(
+        PS,
+        ok(&format!(
+            "db\t/opt/db\tpostgres:17\nold-blog-1\t/opt/blog\t{IMAGE}\n"
+        )),
+    );
+    let mut s = script(&[]);
+    let (res, _cap) = go(&dir, &r, false, &mut s);
+    let m = refused(res);
+    for word in [
+        "old-blog-1",
+        "/opt/blog",
+        "status",
+        "update",
+        "change-host",
+        "init --dir",
+    ] {
+        assert!(m.contains(word), "{word}: {m}");
+    }
+    // Docker was looked at, and nothing else ran.
+    assert_eq!(r.calls()[..3], DETECTION);
+    assert_eq!(r.calls()[3..], [PS]);
+    assert!(is_empty(&dir));
+}
+
+#[test]
+fn an_explicit_dir_looks_only_at_that_folder() {
+    let (_t, dir) = tempdir();
+    let (_h, blog, r) = kei(&dir);
+    finished(&blog);
+    r.on(PS, ok(&format!("old-blog-1\t/opt/blog\t{IMAGE}\n")));
+    let search = Search::new(&r, &dir, true, Some("kei"));
+    let mut s = script(SPLIT_CADDY);
+    let (res, _cap, ended) = go_after(&dir, &r, false, &mut s, &search);
+    res.unwrap();
+    assert_eq!(ended, dir);
+    let calls = r.calls();
+    assert!(
+        !calls.iter().any(|c| c == PS || c.starts_with("getent")),
+        "{calls:#?}"
+    );
+    // A finished deployment in that folder itself is still refused.
+    let mut s = script(&[]);
+    let (res, _cap, _) = go_after(&dir, &r, false, &mut s, &search);
+    assert!(refused(res).contains("already set up"));
+}
+
+#[test]
+fn this_folders_own_containers_are_not_another_blog() {
+    let (_t, dir) = tempdir();
+    let r = FakeRunner::new();
+    let own = dir.display();
+    r.on(PS, ok(&format!("blog-1\t{own}\t{IMAGE}\n")));
+    assert_eq!(in_docker(&r, &dir), None);
+    // The same folder under another name.
+    let (_l, links) = tempdir();
+    let link = links.join("blog");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    assert_eq!(in_docker(&r, &link), None);
+    // A container that Compose did not make has no folder.
+    let r = FakeRunner::new();
+    r.on(PS, ok(&format!("by-hand\t\t{IMAGE}\n")));
+    assert_eq!(
+        in_docker(&r, &dir),
+        Some(Found::Container("by-hand".into()))
+    );
+}
+
+#[test]
+fn a_failed_container_search_finds_nothing() {
+    let (_t, dir) = tempdir();
+    let r = FakeRunner::new();
+    r.on(PS, failed(1, "no"));
+    assert_eq!(in_docker(&r, &dir), None);
+    r.absent("docker");
+    assert_eq!(in_docker(&r, &dir), None);
+}
+
+#[test]
+fn an_existing_file_that_cannot_be_read_is_an_error() {
+    let (_t, dir) = tempdir();
+    let (_h, blog) = tempdir();
+    let file = blog.join("fpostctl.toml");
+    let folders = [dir, blog];
+    std::fs::write(&file, "proxy = ").unwrap();
+    let m = in_folders(&folders).unwrap_err().to_string();
+    assert!(m.contains(&file.display().to_string()), "{m}");
+    // Not readable as a file at all.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let m = in_folders(&folders).unwrap_err().to_string();
+    assert!(m.contains(&file.display().to_string()), "{m}");
+}
+
+#[test]
+fn the_sudo_users_home_comes_from_getent() {
+    let r = FakeRunner::new();
+    r.on(
+        "getent passwd kei",
+        ok("kei:x:1000:1000:Kei:/home/kei:/bin/sh\n"),
+    );
+    r.on("getent passwd none", ok("none:x:1:1::\n"));
+    assert_eq!(sudo_home(&r, Some("kei")), Some("/home/kei".into()));
+    assert_eq!(sudo_home(&r, Some("none")), None);
+    assert_eq!(sudo_home(&r, Some("unknown")), None);
+    let asked = r.calls().len();
+    assert_eq!(sudo_home(&r, None), None);
+    assert_eq!(sudo_home(&r, Some("")), None);
+    assert_eq!(r.calls().len(), asked);
+}
+
+#[test]
+fn the_same_existing_folder_is_searched_once() {
+    let r = FakeRunner::new();
+    r.on(
+        "getent passwd kei",
+        ok("kei:x:1000:1000::/home/kei:/bin/sh\n"),
+    );
+    let own = Path::new("/home/kei/featherpost");
+    assert_eq!(Search::new(&r, own, false, Some("kei")).folders, [own]);
+    let srv = Path::new("/srv/featherpost");
+    assert_eq!(Search::new(&r, srv, false, Some("kei")).folders, [srv, own]);
+    assert_eq!(Search::new(&r, srv, true, Some("kei")).folders, [srv]);
+}
+
+#[test]
+fn an_existing_blog_is_reported_in_vietnamese() {
+    crate::i18n::set(crate::i18n::Lang::Vi);
+    let (_t, dir) = deployment(5);
+    let r = FakeRunner::new();
+    let (res, _cap) = go(&dir, &r, false, &mut script(&[]));
+    let m = refused(res);
+    assert!(m.contains("đã có blog") && m.contains("change-host"), "{m}");
 }

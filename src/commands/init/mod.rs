@@ -4,6 +4,7 @@
 
 mod ask;
 mod docker_setup;
+mod existing;
 mod files;
 mod probe;
 #[cfg(test)]
@@ -13,6 +14,7 @@ use std::path::Path;
 
 use self::ask::{Ask, Terminal, ask_answers};
 use self::docker_setup::{Machine, ensure_docker};
+use self::existing::{Search, in_docker, refusal, refuse_if_done};
 use self::files::{data_folder, write_files};
 use self::probe::checks;
 use super::{Ctx, hosts};
@@ -38,48 +40,41 @@ const STEPS: [&str; 7] = [
     "finish",
 ];
 
-pub fn run(ctx: &mut Ctx, force: bool) -> Result<()> {
+/// `explicit_dir`: the folder was named with `--dir`, so only that folder is searched for a
+/// blog that is already there.
+pub fn run(ctx: &mut Ctx, force: bool, explicit_dir: bool) -> Result<()> {
     if ctx.dry_run {
         return Err(CtlError::Usage("init has no --dry-run".into()));
     }
-    let existing = CtlFile::load(&ctx.dir)?;
-    if let Some(file) = &existing {
-        refuse_if_done(file, &ctx.dir)?;
-    }
+    refuse_if_done(std::slice::from_ref(&ctx.dir))?;
     if !ctx.ui.can_prompt() {
         return Err(CtlError::Usage(
             "init needs a terminal: run it in an interactive shell".into(),
         ));
     }
-    flow(ctx, force, existing, &mut Terminal, &Machine::here())
-}
-
-/// A finished deployment is never set up again.
-fn refuse_if_done(file: &CtlFile, dir: &Path) -> Result<()> {
-    let Some(state) = &file.state else {
-        return Ok(());
-    };
-    Err(CtlError::Usage(format!(
-        "{} is already set up (version {}, {} mode, proxy {}). Use `fpostctl config check`, \
-         `fpostctl update` or `fpostctl restart`; changing hosts or mode is not supported yet",
-        dir.display(),
-        state.version,
-        file.mode.as_str(),
-        file.proxy.as_str()
-    )))
+    let sudo_user = std::env::var("SUDO_USER").ok();
+    let search = Search::new(ctx.r, &ctx.dir, explicit_dir, sudo_user.as_deref());
+    flow(ctx, force, &search, &mut Terminal, &Machine::here())
 }
 
 fn flow(
     ctx: &mut Ctx,
     force: bool,
-    existing: Option<CtlFile>,
+    search: &Search,
     ask: &mut dyn Ask,
     machine: &Machine,
 ) -> Result<()> {
-    // Again here: `run` checks before the terminal test, tests enter through `flow`.
-    if let Some(file) = &existing {
-        refuse_if_done(file, &ctx.dir)?;
+    if let Some(dir) = refuse_if_done(&search.folders)?
+        && dir != ctx.dir
+    {
+        let shown = dir.display();
+        ctx.ui.info(&t!(
+            en: "An init that did not finish is in {shown}: going on in that folder",
+            vi: "Có lần cài chưa xong ở {shown}: làm tiếp ở thư mục đó"
+        ));
+        ctx.dir = dir;
     }
+    let existing = CtlFile::load(&ctx.dir)?;
     // Files fpostctl did not write (no fpostctl.toml yet) are replaced only with --force.
     if existing.is_none() && !force {
         let theirs: Vec<&str> = ["docker-compose.yml", "Caddyfile.single", "Caddyfile.split"]
@@ -129,6 +124,12 @@ fn flow(
 
     // Also when an init resumes: Docker may have stopped or gone since.
     ensure_docker(ctx, ask, machine)?;
+    // Only now: Docker may have been off before.
+    if search.containers
+        && let Some(found) = in_docker(ctx.r, &ctx.dir)
+    {
+        return Err(refusal(&found));
+    }
     let answers = match (&prev, done) {
         (Some(a), 1..) => a.clone(),
         _ => ask_answers(ctx, ask, prev.as_ref())?,

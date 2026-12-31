@@ -23,7 +23,7 @@ const RELEASES: &str = "https://api.github.com/repos/featherpost/featherpost/rel
 const HEALTHY: &str =
     "{\"Service\":\"featherpost\",\"State\":\"running\",\"Health\":\"healthy\"}\n";
 const SETUP_LINE: &str =
-    "featherpost-1  | INFO open https://admin.example/admin/setup?token=abc123 to set up";
+    "featherpost-1  | WARN first-run setup: open /admin/setup?token=abc123 on the admin host";
 const HERE: &str = "203.0.113.7";
 
 /// Scripted answers: a select answer is the start of the label to pick, a text answer
@@ -127,7 +127,11 @@ fn machine(dir: &Path, tags: &[&str]) -> FakeRunner {
 /// A machine with Docker, GitHub answering with `tags` and a container that becomes
 /// healthy; the port and address probes are left to the test.
 fn base(dir: &Path, tags: &[&str]) -> FakeRunner {
-    let r = FakeRunner::new();
+    base_on(FakeRunner::new(), dir, tags)
+}
+
+/// [`base`] with answers that `r` already has, which come first.
+fn base_on(r: FakeRunner, dir: &Path, tags: &[&str]) -> FakeRunner {
     let p = format!("docker compose --project-directory {}", dir.display());
     r.on("docker --version", ok("Docker version 27.3.1"));
     r.on(
@@ -188,6 +192,8 @@ fn go(dir: &Path, r: &FakeRunner, force: bool, s: &mut Script) -> (Result<()>, C
 }
 
 /// [`go`] with its own search for a blog; the last value is the folder it ended in.
+///
+/// `dir` is the folder that later commands pick by themselves.
 fn go_after(
     dir: &Path,
     r: &FakeRunner,
@@ -215,7 +221,7 @@ fn go_with(
 ) -> (Result<()>, Captured, PathBuf) {
     let (mut ui, cap) = Ui::capture(Mode::Plain, false);
     let mut c = ctx(dir, r, &mut ui);
-    let res = flow(&mut c, force, ask_lang, search, s, &SERVER);
+    let res = flow(&mut c, force, ask_lang, search, s, &SERVER, dir);
     let ended = c.dir;
     (res, cap, ended)
 }
@@ -338,7 +344,8 @@ fn init_happy_path_caddy_split() {
         out.contains("fpostctl run -- create-admin --username <you>"),
         "{out}"
     );
-    assert!(out.contains("/admin/setup?token=abc123"), "{out}");
+    let link = "https://admin.example/admin/setup?token=abc123";
+    assert!(out.lines().any(|l| l == link), "{out}");
 }
 
 #[test]
@@ -2222,4 +2229,309 @@ fn lines_of_env_that_already_hold_the_answer_stay_as_they_are() {
     for line in kept {
         assert!(env.lines().any(|l| l == line), "{line}: {env}");
     }
+}
+
+const LINK: &str = "https://blog.example/admin/setup?token=abc123";
+
+/// [`machine`] where `/healthz` of these hosts never answers.
+fn silent(dir: &Path, hosts: &[&str]) -> FakeRunner {
+    let r = FakeRunner::new();
+    for host in hosts {
+        let url = format!("https://{host}/healthz");
+        r.on_http(&url, Err("connection refused".into()));
+    }
+    let r = base_on(r, dir, &["v0.4.2"]);
+    r.on("ss -ltnH", ok(SS_FREE));
+    r.on("ip -j addr", ok(&ip_json()));
+    r
+}
+
+/// Asserts that the state is saved as finished and that the screen does not claim success.
+fn finished_without_success(dir: &Path, out: &str) {
+    let file = CtlFile::load(dir).unwrap().unwrap();
+    assert!(file.state.is_some() && file.init_step.is_none());
+    assert!(!out.contains("ok: Featherpost"), "{out}");
+    assert!(!out.contains("is set up in"), "{out}");
+}
+
+#[test]
+fn the_setup_link_is_complete() {
+    let logs = "a | first-run setup: open /admin/setup?token=old on the admin host\n\
+                a | first-run setup: open /admin/setup?token=new on the admin host\n";
+    assert_eq!(
+        setup_link(logs, "blog.example").unwrap(),
+        "https://blog.example/admin/setup?token=new"
+    );
+    assert_eq!(
+        setup_link("open /admin/setup?token=end", "blog.example").unwrap(),
+        "https://blog.example/admin/setup?token=end"
+    );
+    assert_eq!(setup_link("a | listening\n", "blog.example"), None);
+    assert_eq!(setup_link("/admin/setup?token= x", "blog.example"), None);
+}
+
+#[test]
+fn success_is_not_claimed_while_the_blog_does_not_answer() {
+    let (_t, dir) = tempdir();
+    let r = silent(&dir, &["blog.example"]);
+    let (res, cap) = go(&dir, &r, false, &mut script(QUICK));
+    res.unwrap();
+    let out = cap.out();
+    finished_without_success(&dir, &out);
+    assert!(out.lines().any(|l| l == LINK), "{out}");
+    for said in [
+        "The containers run, but the blog cannot be reached yet",
+        "connection refused",
+        "DNS",
+        "80",
+        "443",
+        "`fpostctl config check`",
+    ] {
+        assert!(out.contains(said), "{said}: {out}");
+    }
+    // Two minutes, one look every 2 seconds.
+    assert_eq!(count(&r, "sleep 2000ms"), 60);
+}
+
+#[test]
+fn success_names_the_blog_and_the_link() {
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    let (res, cap) = go(&dir, &r, false, &mut script(QUICK));
+    res.unwrap();
+    let out = cap.out();
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines.contains(&"Blog address: https://blog.example"),
+        "{out}"
+    );
+    let at = lines.iter().position(|l| *l == LINK).unwrap();
+    assert!(lines[at - 1].contains("create the admin account"), "{out}");
+    for command in ["`fpostctl status`", "`fpostctl update`"] {
+        assert!(out.contains(command), "{command}: {out}");
+    }
+    assert!(!out.contains("--dir") && !out.contains("warning"), "{out}");
+    let end = format!("ok: Featherpost 0.4.2 is set up in {}", dir.display());
+    assert_eq!(lines.last(), Some(&end.as_str()));
+}
+
+#[test]
+fn a_blog_that_answers_late_is_a_success() {
+    let (_t, dir) = tempdir();
+    let r = FakeRunner::new();
+    let url = "https://blog.example/healthz";
+    // Later than the 60 seconds that an update waits.
+    for _ in 0..45 {
+        r.on_http(url, Err("no certificate yet".into()));
+    }
+    r.on_http(url, resp(200, "ok"));
+    let r = base_on(r, &dir, &["v0.4.2"]);
+    r.on("ss -ltnH", ok(SS_FREE));
+    r.on("ip -j addr", ok(&ip_json()));
+    let (res, cap) = go(&dir, &r, false, &mut script(QUICK));
+    res.unwrap();
+    assert!(cap.out().contains("ok: Featherpost 0.4.2"), "{}", cap.out());
+    assert_eq!(count(&r, "sleep 2000ms"), 45);
+}
+
+#[test]
+fn hosts_skipped_at_the_dns_step_are_not_waited_for() {
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    r.on_resolve("blog.example", vec![]);
+    let mut s = script(&[QUICK, &["Continue anyway"]].concat());
+    let (res, cap) = go(&dir, &r, false, &mut s);
+    res.unwrap();
+    let out = cap.out();
+    finished_without_success(&dir, &out);
+    assert_eq!(count(&r, "GET https://blog.example/"), 0);
+    assert_eq!(count(&r, "sleep 2000ms"), 0);
+    assert!(
+        out.contains("DNS of blog.example is not right yet"),
+        "{out}"
+    );
+    assert!(out.lines().any(|l| l == LINK), "{out}");
+
+    // The others are waited for, and one missing host is enough for no success.
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    r.on_resolve("pages.example", vec![]);
+    let mut s = script(&[SPLIT_CADDY, &["Continue anyway"]].concat());
+    let (res, cap) = go(&dir, &r, false, &mut s);
+    res.unwrap();
+    let out = cap.out();
+    finished_without_success(&dir, &out);
+    assert_eq!(count(&r, "GET https://pages.example/"), 0);
+    assert_eq!(count(&r, "GET https://admin.example/"), 1);
+    assert!(
+        out.contains("not every address of the blog can be reached yet"),
+        "{out}"
+    );
+}
+
+#[test]
+fn without_a_setup_link_the_logs_are_named() {
+    for logs in [ok("featherpost-1  | listening\n"), failed(1, "no logs")] {
+        let (_t, dir) = tempdir();
+        let r = FakeRunner::new();
+        let p = format!("docker compose --project-directory {}", dir.display());
+        r.on(&format!("{p} logs"), logs);
+        let r = base_on(r, &dir, &["v0.4.2"]);
+        r.on("ss -ltnH", ok(SS_FREE));
+        r.on("ip -j addr", ok(&ip_json()));
+        let (res, cap) = go(&dir, &r, false, &mut script(QUICK));
+        res.unwrap();
+        let out = cap.out();
+        assert!(!out.contains("/admin/setup"), "{out}");
+        assert!(out.contains("`fpostctl logs`"), "{out}");
+        assert!(out.contains("ok: Featherpost 0.4.2"), "{out}");
+    }
+}
+
+const OWN_PROXY: &[&str] = &[
+    "Custom",
+    "Single",
+    "blog.example",
+    "None",
+    "On this server",
+    "Its own",
+    "",
+];
+
+#[test]
+fn with_an_own_proxy_the_link_is_complete_too() {
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    let (res, cap) = go(&dir, &r, false, &mut script(OWN_PROXY));
+    res.unwrap();
+    let out = cap.out();
+    assert!(out.contains("blog.example answers: 200"), "{out}");
+    assert!(out.lines().any(|l| l == LINK), "{out}");
+    assert!(out.contains("Your reverse proxy must do this:"), "{out}");
+    assert!(out.contains("ok: Featherpost 0.4.2"), "{out}");
+}
+
+#[test]
+fn with_an_own_proxy_an_app_that_does_not_answer_is_no_success() {
+    let (_t, dir) = tempdir();
+    let r = FakeRunner::new();
+    r.on_http("http://127.0.0.1:3000/healthz", resp(502, ""));
+    let r = base_on(r, &dir, &["v0.4.2"]);
+    let (res, cap) = go(&dir, &r, false, &mut script(OWN_PROXY));
+    res.unwrap();
+    let out = cap.out();
+    finished_without_success(&dir, &out);
+    assert_eq!(count(&r, "sleep"), 0);
+    assert!(
+        out.contains("blog.example does not answer yet (502"),
+        "{out}"
+    );
+    assert!(out.lines().any(|l| l == LINK), "{out}");
+    assert!(out.contains("Your reverse proxy must do this:"), "{out}");
+}
+
+#[test]
+fn the_token_is_only_on_the_screen() {
+    let (_t, dir) = tempdir();
+    let r = silent(&dir, &["blog.example"]);
+    let (res, cap) = go(&dir, &r, false, &mut script(QUICK));
+    res.unwrap();
+    assert_eq!(cap.out().matches("abc123").count(), 1);
+    for file in std::fs::read_dir(&dir).unwrap() {
+        let path = file.unwrap().path();
+        if path.is_file() {
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("abc123"), "{}", path.display());
+        }
+    }
+}
+
+#[test]
+fn the_folder_is_named_in_the_commands_when_it_is_not_the_usual_one() {
+    let (_t, dir) = tempdir();
+    let (_h, blog, r) = kei(&dir);
+    let r = base_on(r, &blog, &["v0.4.2"]);
+    r.on("ss -ltnH", ok(SS_FREE));
+    r.on("ip -j addr", ok(&ip_json()));
+    stopped_at(&blog, 2);
+    let search = Search::new(&r, &dir, false, Some("kei"), &dir);
+    let (res, cap, ended) = go_after(&dir, &r, false, &mut script(&["Continue"]), &search);
+    res.unwrap();
+    assert_eq!(ended, blog);
+    let out = cap.out();
+    let folder = blog.display();
+    for command in [
+        format!("`fpostctl status --dir {folder}`"),
+        format!("`fpostctl update --dir {folder}`"),
+        format!("fpostctl run --dir {folder} -- create-admin"),
+    ] {
+        assert!(out.contains(&command), "{command}: {out}");
+    }
+}
+
+#[test]
+fn the_dir_option_is_quoted_when_needed() {
+    let usual = Path::new("/srv/featherpost");
+    let option = |dir: &str| dir_option(Path::new(dir), usual);
+    assert_eq!(option("/srv/featherpost"), "");
+    assert_eq!(option("/srv/featherpost/"), "");
+    assert_eq!(
+        option("/home/kei/featherpost"),
+        " --dir /home/kei/featherpost"
+    );
+    assert_eq!(option("/home/kei/my blog"), " --dir '/home/kei/my blog'");
+    assert_eq!(option("/home/kei/$x;'y"), " --dir '/home/kei/$x;'\\''y'");
+}
+
+#[test]
+fn the_commands_on_the_finish_screen_exist() {
+    use clap::Parser;
+    for line in [
+        "fpostctl status --dir /x",
+        "fpostctl update --dir /x",
+        "fpostctl logs --dir /x",
+        "fpostctl config check --dir /x",
+        "fpostctl run --dir /x -- create-admin --username kei",
+    ] {
+        let cli = crate::cli::Cli::try_parse_from(line.split(' ')).unwrap();
+        assert_eq!(cli.dir.as_deref(), Some(Path::new("/x")), "{line}");
+    }
+}
+
+#[test]
+fn the_finish_screen_speaks_vietnamese() {
+    let quick = ["Nhanh", "blog.example", "me@blog.example"];
+    crate::i18n::set(Lang::Vi);
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    let (res, cap) = go(&dir, &r, false, &mut script(&quick));
+    res.unwrap();
+    let out = cap.out();
+    for said in [
+        "Địa chỉ blog: https://blog.example",
+        "tạo tài khoản admin",
+        LINK,
+        "`fpostctl status`",
+        "`fpostctl update`",
+        "ok: Đã cài xong Featherpost 0.4.2",
+    ] {
+        assert!(out.contains(said), "{said}: {out}");
+    }
+
+    let (_t, dir) = tempdir();
+    let r = silent(&dir, &["blog.example"]);
+    let (res, cap) = go(&dir, &r, false, &mut script(&quick));
+    res.unwrap();
+    let out = cap.out();
+    for said in [
+        "chưa vào được blog",
+        "blog.example không trả lời: connection refused",
+        "Cổng 80 và 443 đang bị chặn",
+        "`fpostctl config check`",
+        LINK,
+    ] {
+        assert!(out.contains(said), "{said}: {out}");
+    }
+    assert!(!out.contains("Đã cài xong"), "{out}");
+    assert!(!out.contains("does not answer"), "{out}");
 }

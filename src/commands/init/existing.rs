@@ -111,7 +111,7 @@ pub(super) fn in_docker(r: &dyn Runner, own: &Path) -> Option<Found> {
 }
 
 /// Whether two paths name one folder, also through a link.
-fn same_folder(a: &Path, b: &Path) -> bool {
+pub(super) fn same_folder(a: &Path, b: &Path) -> bool {
     let same = |x: std::io::Result<PathBuf>, y: std::io::Result<PathBuf>| matches!((x, y), (Ok(x), Ok(y)) if x == y);
     same(std::path::absolute(a), std::path::absolute(b)) || same(a.canonicalize(), b.canonicalize())
 }

@@ -129,23 +129,43 @@ pub(crate) fn hosts(env: &EnvFile, mode: DeployMode) -> Vec<String> {
 pub(crate) const HOST_WAIT: Duration = Duration::from_secs(60);
 const HOST_POLL: Duration = Duration::from_secs(2);
 
-/// Ask `/healthz` on every host every 2 s until all answer, for up to [`HOST_WAIT`]. `Ok`
-/// carries the first host's answer (`/healthz 200 (14 ms)`); `Err` names the hosts that do
-/// not answer (`blog.example does not answer: 502 (14 ms)`).
+/// [`wait_for_hosts_within`] for up to [`HOST_WAIT`].
 pub(crate) fn wait_for_hosts(
     r: &dyn Runner,
     ui: &mut Ui,
     names: &[String],
     proxy: Proxy,
 ) -> std::result::Result<String, String> {
-    let step = ui.step_start("Check /healthz on every host");
+    wait_for_hosts_within(r, ui, names, proxy, HOST_WAIT)
+}
+
+/// Ask `/healthz` on every host every 2 s until all answer, for up to `limit`. `Ok` carries the
+/// first host's answer (`/healthz 200 (14 ms)`); `Err` names the hosts that do not answer
+/// (`blog.example does not answer: 502 (14 ms)`).
+pub(crate) fn wait_for_hosts_within(
+    r: &dyn Runner,
+    ui: &mut Ui,
+    names: &[String],
+    proxy: Proxy,
+    limit: Duration,
+) -> std::result::Result<String, String> {
+    let step = ui.step_start(&t!(
+        en: "Check /healthz on every host",
+        vi: "Kiểm tra /healthz trên mọi tên miền"
+    ));
     let started = r.now();
     loop {
         let checks = check_hosts(r, names, proxy);
         let bad: Vec<String> = checks
             .iter()
             .filter(|h| !h.ok)
-            .map(|h| format!("{} does not answer: {}", h.host, h.detail))
+            .map(|h| {
+                let (host, detail) = (&h.host, &h.detail);
+                t!(
+                    en: "{host} does not answer: {detail}",
+                    vi: "{host} không trả lời: {detail}"
+                )
+            })
             .collect();
         if bad.is_empty() {
             ui.step_ok(step, "");
@@ -154,7 +174,7 @@ pub(crate) fn wait_for_hosts(
                 .map(|h| format!("/healthz {}", h.detail))
                 .unwrap_or_default());
         }
-        if r.now().duration_since(started).unsigned_abs() >= HOST_WAIT {
+        if r.now().duration_since(started).unsigned_abs() >= limit {
             ui.step_fail(step, "");
             return Err(bad.join("; "));
         }

@@ -268,7 +268,10 @@ fn other_site<'a>(list: &'a str, admin: &str, pages: &str) -> Option<&'a str> {
     names_in(list).find(|name| {
         let bare = ["https://", "http://"]
             .iter()
-            .find_map(|scheme| name.strip_prefix(scheme))
+            .find_map(|scheme| {
+                let (start, rest) = name.split_at_checked(scheme.len())?;
+                start.eq_ignore_ascii_case(scheme).then_some(rest)
+            })
             .unwrap_or(name);
         let host = bare.split(':').next().unwrap_or_default();
         [("ADMIN_HOST", admin), ("PAGES_HOST", pages)]
@@ -637,6 +640,8 @@ mod tests {
             "{$PUBLIC_HOST}, https://{$PAGES_HOST:x}",
             "{$PUBLIC_HOST}, Admin.test",
             "{$PUBLIC_HOST}, https://pages.test:443",
+            "{$PUBLIC_HOST}, HTTPS://admin.test",
+            "{$PUBLIC_HOST}, Http://{$PAGES_HOST}",
             "{$ADMIN_HOST},\n{$PUBLIC_HOST}",
         ] {
             let text = format!("{names} {{\n\trespond hi\n}}\n");

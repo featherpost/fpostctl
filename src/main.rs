@@ -7,8 +7,9 @@
 
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser};
+use clap::FromArgMatches;
 use fp_ctl::cli::{Cli, Command, ConfigCmd};
+use fp_ctl::cli_help;
 use fp_ctl::commands::update::UpdateOutcome;
 use fp_ctl::commands::{
     Ctx, change_host, config, init, menu, remote, restore, rollback, service, status, update,
@@ -63,7 +64,7 @@ fn run(cli: Cli) -> Result<u8> {
     }
     let Some(command) = cli.command else {
         if ui.mode != Mode::Pretty {
-            let _ = Cli::command().print_help();
+            let _ = cli_help::command(i18n::lang()).print_help();
             return Err(CtlError::Usage(t!(
                 en: "no command given",
                 vi: "chưa nhập lệnh nào"
@@ -180,13 +181,29 @@ fn exit_byte(code: i32) -> u8 {
     if code < 0 { 1 } else { code.min(255) as u8 }
 }
 
+/// The arguments, or the exit clap makes for `--help`, `--version` and a usage error, with
+/// the help and the explaining sentence in the chosen language.
+fn parse() -> Cli {
+    let lang = i18n::lang();
+    let matches = cli_help::command(lang)
+        .try_get_matches()
+        .unwrap_or_else(|err| {
+            let sentence = cli_help::explain(lang, err.kind());
+            if !sentence.is_empty() {
+                eprintln!("{sentence}");
+            }
+            err.exit()
+        });
+    Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit())
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     i18n::set(i18n::for_argv(&argv));
-    let cli = Cli::parse();
+    let cli = parse();
     match run(cli) {
         Ok(code) => ExitCode::from(code),
         Err(err) => {

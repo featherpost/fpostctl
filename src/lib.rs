@@ -6,6 +6,7 @@ pub mod i18n;
 
 pub mod address;
 pub mod cli;
+pub mod cli_help;
 pub mod commands;
 pub mod dir;
 pub mod dns;

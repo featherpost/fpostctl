@@ -320,3 +320,34 @@ fn config_language_changes_the_language_of_the_next_command() {
     assert!(run(&["config", "language", "vi"]).contains("tiếng Việt"));
     assert!(run(&["config", "language"]).contains("Muốn đổi"));
 }
+
+#[test]
+fn help_is_vietnamese_when_asked() {
+    let out = fpostctl()
+        .env("FPOSTCTL_LANG", "vi")
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("Đổi tên miền"), "{help}");
+    assert!(help.contains("Cách dùng:"), "{help}");
+}
+
+#[test]
+fn an_argument_error_is_explained_before_claps_own_text() {
+    let out = fpostctl()
+        .env("FPOSTCTL_LANG", "vi")
+        .arg("nope")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.starts_with("Không có lệnh này.\nerror: "), "{err}");
+
+    let english = fpostctl().arg("nope").output().unwrap();
+    let english = String::from_utf8_lossy(&english.stderr);
+    assert!(english.starts_with("error: "), "{english}");
+    assert!(err.ends_with(&*english), "{err}");
+}

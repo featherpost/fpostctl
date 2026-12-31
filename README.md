@@ -328,8 +328,9 @@ Caddy keeps running and asks every host that points to this server for
 addresses come back. A host that does not point here (or is behind
 Cloudflare's proxy) cannot be checked, and gives a warning. So does a host that
 does not answer when you did not wait for its DNS (`--skip-dns-check`, or
-"Continue anyway"): some servers cannot reach their own public address. Until
-every host answers, `update` stops at its check. The data is never touched.
+"Continue anyway"). Until every host answers, `update` stops at its check. Some
+servers cannot open their own public address: `fpostctl` then asks Caddy on the
+machine itself, warns that it did, and goes on. The data is never touched.
 
 - Caddy redirects the old addresses to the new ones, so keep their DNS records.
   `--forget-redirects` stops that; alone, it changes nothing else. With a proxy

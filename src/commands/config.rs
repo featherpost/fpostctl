@@ -179,8 +179,9 @@ fn missing(ctx: &Ctx, file: &CtlFile, name: &str) -> String {
         release::REPO
     );
     t!(
-        en: "is missing: download the original, {url}, and save it as {name} in the deployment folder. It has none of your own changes",
-        vi: "không có tệp này: hãy tải bản gốc, {url}, rồi lưu vào thư mục cài đặt với tên {name}. Bản gốc không có những chỗ bạn đã tự sửa"
+        en: "is missing: download the original, {url}, and save it as {name} in the deployment folder. It has none of your own changes, and not the shared Docker network or the extra addresses that fpostctl adds (set those again with `{publish}`)",
+        vi: "không có tệp này: hãy tải bản gốc, {url}, rồi lưu vào thư mục cài đặt với tên {name}. Bản gốc không có những chỗ bạn đã tự sửa, cũng không có Docker network dùng chung hay các địa chỉ mở thêm do fpostctl ghi (đặt lại các địa chỉ bằng `{publish}`)",
+        publish = shown::command("config publish")
     )
 }
 

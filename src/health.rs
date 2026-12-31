@@ -1,6 +1,9 @@
 //! HTTP checks of each host the blog answers on.
 
-use crate::dns;
+use std::cell::OnceCell;
+use std::net::IpAddr;
+
+use crate::dns::{self, HostDns};
 use crate::runner::{HttpResp, Runner};
 use crate::types::Proxy;
 
@@ -22,6 +25,17 @@ pub struct HostHealth {
 /// name that points here gives no answer at all, Caddy is asked on this machine: a right
 /// answer, with a valid certificate, counts, and `here_only` says how it was got.
 pub fn check_hosts(r: &dyn Runner, hosts: &[String], proxy: Proxy) -> Vec<HostHealth> {
+    check_hosts_again(r, hosts, proxy, &OnceCell::new())
+}
+
+/// [`check_hosts`] for a loop: `here` keeps this machine's addresses, for which a public
+/// service may have to be asked.
+pub(crate) fn check_hosts_again(
+    r: &dyn Runner,
+    hosts: &[String],
+    proxy: Proxy,
+    here: &OnceCell<Vec<IpAddr>>,
+) -> Vec<HostHealth> {
     hosts
         .iter()
         .map(|host| {
@@ -30,8 +44,9 @@ pub fn check_hosts(r: &dyn Runner, hosts: &[String], proxy: Proxy) -> Vec<HostHe
                 Proxy::None => r.http_get("http://127.0.0.1:3000/healthz", Some(host)),
             };
             let (answer, here_only) = match answer {
-                Err(_) if proxy == Proxy::Caddy => match answers_here(r, host) {
-                    Some(resp) => (Ok(resp), true),
+                Err(_) if proxy == Proxy::Caddy => match answers_here(r, host, here) {
+                    // A `.localhost` name has no other address.
+                    Some(resp) => (Ok(resp), !dns::is_localhost(host)),
                     None => (answer, false),
                 },
                 _ => (answer, false),
@@ -41,7 +56,7 @@ pub fn check_hosts(r: &dyn Runner, hosts: &[String], proxy: Proxy) -> Vec<HostHe
                     (200..300).contains(&resp.status),
                     format!("{} ({} ms)", resp.status, resp.millis),
                 ),
-                Err(err) => (false, err),
+                Err(err) => (false, no_answer(err)),
             };
             HostHealth {
                 host: host.clone(),
@@ -54,10 +69,29 @@ pub fn check_hosts(r: &dyn Runner, hosts: &[String], proxy: Proxy) -> Vec<HostHe
 }
 
 /// The right answer of Caddy on this machine, for a name that points here.
-fn answers_here(r: &dyn Runner, host: &str) -> Option<HttpResp> {
+fn answers_here(r: &dyn Runner, host: &str, here: &OnceCell<Vec<IpAddr>>) -> Option<HttpResp> {
     let resp = r.http_get_here(&format!("https://{host}/healthz")).ok()?;
     let right = (200..300).contains(&resp.status);
-    (right && dns::not_here(r, &[host.to_string()]).is_empty()).then_some(resp)
+    let points_here = || dns::state(r, host, here.get_or_init(|| dns::here(r))) == HostDns::Here;
+    (right && points_here()).then_some(resp)
+}
+
+/// Why a host did not answer, in words for the person where the system's own say little.
+fn no_answer(err: String) -> String {
+    if err.contains("fatal alert") {
+        // Caddy has no certificate to show for the name.
+        t!(
+            en: "no HTTPS certificate yet ({err})",
+            vi: "chưa có chứng chỉ HTTPS ({err})"
+        )
+    } else if err.contains("failed to lookup address") || err.contains("host not found") {
+        t!(
+            en: "the name does not resolve ({err})",
+            vi: "không tìm thấy tên miền này trong DNS ({err})"
+        )
+    } else {
+        err
+    }
 }
 
 /// What to know about hosts that could only be asked on this machine; their names go before it.
@@ -161,6 +195,15 @@ mod tests {
         assert_eq!(
             (got.ok, got.here_only, got.detail.as_str()),
             (false, false, "timeout")
+        );
+        let got = asked_here(
+            Err("received fatal alert: InternalError".into()),
+            "198.51.100.1",
+        );
+        assert!(
+            got.detail.starts_with("no HTTPS certificate yet"),
+            "{}",
+            got.detail
         );
         // An answer is an answer.
         let got = asked_here(resp(502, 8), "203.0.113.7");

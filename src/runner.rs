@@ -145,18 +145,7 @@ fn no_answer(e: &ureq::Error) -> String {
             vi: "không trả lời trong {} giây",
             PAGE_TIMEOUT.as_secs()
         ),
-        ureq::Error::HostNotFound => t!(
-            en: "the name does not resolve",
-            vi: "tên miền chưa có bản ghi DNS"
-        ),
-        other => match other.to_string() {
-            // Caddy has no certificate for the name to show.
-            said if said.contains("fatal alert") => t!(
-                en: "no HTTPS certificate yet ({said})",
-                vi: "chưa có chứng chỉ HTTPS ({said})"
-            ),
-            said => said,
-        },
+        other => other.to_string(),
     }
 }
 

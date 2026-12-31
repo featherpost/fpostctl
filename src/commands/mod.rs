@@ -8,7 +8,7 @@ use crate::caddy::{self, Trouble};
 use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
 use crate::files::cannot_read;
-use crate::health::{check_hosts, here_only_note};
+use crate::health::{check_hosts_again, here_only_note};
 use crate::runner::Runner;
 use crate::types::{DeployMode, Proxy};
 use crate::ui::Ui;
@@ -193,7 +193,8 @@ const HOST_POLL: Duration = Duration::from_secs(2);
 pub(crate) struct Answered {
     /// The first host's answer (`/healthz 200 (14 ms)`).
     pub detail: String,
-    /// The hosts that could only be asked on this machine; see [`check_hosts`].
+    /// The hosts that could only be asked on this machine; see
+    /// [`crate::health::check_hosts`].
     pub here_only: Vec<String>,
 }
 
@@ -249,8 +250,9 @@ fn poll_hosts(
 ) -> std::result::Result<Answered, String> {
     let step = ui.step_start(label);
     let started = r.now();
+    let here = std::cell::OnceCell::new();
     loop {
-        let checks = check_hosts(r, names, proxy);
+        let checks = check_hosts_again(r, names, proxy, &here);
         let bad: Vec<String> = checks
             .iter()
             .filter(|h| !h.ok)

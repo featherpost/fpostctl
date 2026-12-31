@@ -473,6 +473,7 @@ fn a_skipped_host_is_a_warning_but_the_old_one_must_still_answer() {
             "changed": true,
             "old_addresses": [{ "host": "blog.test", "role": "single" }],
             "skipped": ["admin.test"],
+            "here_only": [],
         })
     );
     let err = cap.err();

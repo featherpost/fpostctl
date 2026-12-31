@@ -176,7 +176,12 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
         .as_ref()
         .map(|e| hosts(e, file.mode))
         .unwrap_or_default();
-    let host_health = check_hosts(ctx.r, &host_names, file.proxy);
+    let ask_hosts = || check_hosts(ctx.r, &host_names, file.proxy);
+    let host_health = if json {
+        i18n::in_english(ask_hosts)
+    } else {
+        ask_hosts()
+    };
     let free = snapshot::free_bytes(ctx.r, &ctx.dir).ok();
     let data = env
         .as_ref()
@@ -583,6 +588,14 @@ mod tests {
         assert_eq!(v["tls"], "valid");
         let v = json_of(&dir, |r| script(r, resp(200, RELEASES)), versions);
         assert_eq!(v["newer"][0]["version"], "0.4.3");
+
+        let no_certificate = |r: &FakeRunner| {
+            let alert = "received fatal alert: InternalError";
+            r.on_http("https://", Err(alert.into()));
+        };
+        let v = json_of(&dir, no_certificate, run);
+        let detail = v["hosts"][0]["detail"].as_str().unwrap();
+        assert!(detail.starts_with("no HTTPS certificate yet"), "{detail}");
 
         // Nothing answers.
         let v = json_of(&dir, |_| {}, run);

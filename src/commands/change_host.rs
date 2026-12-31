@@ -267,6 +267,7 @@ fn result(
         "changed": changed,
         "old_addresses": old,
         "skipped": skipped,
+        "here_only": [],
     })
 }
 
@@ -928,6 +929,8 @@ struct Unchecked {
     elsewhere: Vec<String>,
     /// Without an answer, and their DNS was not confirmed before.
     silent: Vec<String>,
+    /// They work, but could only be asked on this machine.
+    here_only: Vec<String>,
 }
 
 impl Unchecked {
@@ -953,6 +956,7 @@ fn reach(ctx: &mut Ctx, names: &[String], skipped: &[String], proxy: Proxy, firs
         .filter(|name| !elsewhere.contains(name))
         .cloned()
         .partition(|name| skipped.contains(name));
+    let mut here_only = Vec::new();
     let mut wait = |asked: &[String]| {
         if asked.is_empty() {
             return None;
@@ -965,6 +969,7 @@ fn reach(ctx: &mut Ctx, names: &[String], skipped: &[String], proxy: Proxy, firs
         match answered {
             Ok(answered) => {
                 answered.tell(ctx.ui);
+                here_only.extend(answered.here_only);
                 None
             }
             Err(silent) => Some(silent),
@@ -972,7 +977,7 @@ fn reach(ctx: &mut Ctx, names: &[String], skipped: &[String], proxy: Proxy, firs
     };
     let mut unchecked = Unchecked {
         elsewhere,
-        silent: Vec::new(),
+        ..Default::default()
     };
     let silent = wait(&sure);
     if silent.is_none() && wait(&unsure).is_some() {
@@ -980,6 +985,7 @@ fn reach(ctx: &mut Ctx, names: &[String], skipped: &[String], proxy: Proxy, firs
         let silent = checks.into_iter().filter(|h| !h.ok).map(|h| h.host);
         unchecked.silent = silent.collect();
     }
+    unchecked.here_only = here_only;
     Reach { unchecked, silent }
 }
 
@@ -996,7 +1002,8 @@ fn finish(ctx: &mut Ctx, plan: &Plan, unchecked: &Unchecked) -> Result<()> {
     })?;
     let unknown = unchecked.names();
     if ctx.ui.mode == Mode::Json {
-        let value = result(&plan.after, &plan.file.old_addresses, true, &unknown);
+        let mut value = result(&plan.after, &plan.file.old_addresses, true, &unknown);
+        value["here_only"] = json!(unchecked.here_only);
         ctx.ui.json(&value);
     }
     let [blog, admin, pages] = places(&plan.after);
@@ -1017,8 +1024,8 @@ fn finish(ctx: &mut Ctx, plan: &Plan, unchecked: &Unchecked) -> Result<()> {
     if !unchecked.silent.is_empty() {
         let list = unchecked.silent.join(", ");
         ctx.ui.warn(&t!(
-            en: "{list} does not answer from this machine, and its DNS was not confirmed, so it is not known whether others can reach it. Some servers cannot open their own public address: open it in a browser to see. If it does not open there, check its DNS record, and that ports 80 and 443 are open",
-            vi: "{list} không trả lời khi gọi từ máy này, và DNS chưa được xác nhận, nên chưa biết người khác có vào được hay không. Có những máy chủ không tự gọi được IP công khai của mình: hãy mở bằng trình duyệt để xem. Nếu không mở được, hãy kiểm tra bản ghi DNS, và xem cổng 80 và 443 đã mở chưa"
+            en: "{list} does not answer from this machine, and its DNS was not confirmed, so it is not known whether others can reach it. Open it in a browser to see. If it does not open there, check its DNS record, and that ports 80 and 443 are open: Caddy needs both right to get the HTTPS certificate",
+            vi: "{list} không trả lời khi gọi từ máy này, và DNS chưa được xác nhận, nên chưa biết người khác có vào được hay không. Hãy mở bằng trình duyệt để xem. Nếu không mở được, hãy kiểm tra bản ghi DNS, và xem cổng 80 và 443 đã mở chưa: Caddy cần cả hai mới lấy được chứng chỉ HTTPS"
         ));
     }
     if !unknown.is_empty() {

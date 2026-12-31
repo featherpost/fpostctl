@@ -77,6 +77,10 @@ impl Trouble {
 pub fn trouble(r: &dyn Runner, dir: &Path, env: &EnvFile, change: Change) -> Option<Trouble> {
     let name = caddyfile_in(env);
     let used = dir.join(at_home(&name));
+    // Left there when an earlier check was stopped.
+    for left in [NEW_CADDYFILE, NO_NETWORK] {
+        let _ = std::fs::remove_file(dir.join(left));
+    }
     // In the place of a missing one, Docker makes a folder that belongs to root.
     if !used.is_file() {
         return Some(Trouble::NoFile(name));
@@ -172,8 +176,9 @@ fn said(out: &Out) -> &str {
     }
 }
 
-/// A file with this deployment's Compose configuration in which Caddy has no network: it needs
-/// none to read its own. `None` when Compose does not print the configuration.
+/// A file with the Caddy service of this deployment's Compose configuration, without a network:
+/// Caddy needs none to read its own configuration. Nothing of the app, which has the secrets.
+/// `None` when Compose does not print the configuration.
 fn without_network(r: &dyn Runner, dir: &Path) -> Result<Option<Temporary>> {
     let out = r.run(&Compose::new(r, dir).cmd(&["config", "--format", "json"]))?;
     let Ok(mut config) = serde_json::from_str::<serde_json::Value>(&out.stdout) else {
@@ -186,8 +191,13 @@ fn without_network(r: &dyn Runner, dir: &Path) -> Result<Option<Temporary>> {
         caddy.remove(key);
     }
     caddy.insert("network_mode".into(), "none".into());
+    if let Some(services) = config["services"].as_object_mut() {
+        services.retain(|name, _| name == "caddy");
+    }
+    if let Some(all) = config.as_object_mut() {
+        all.retain(|key, _| matches!(key.as_str(), "name" | "services" | "volumes"));
+    }
     let file = Temporary(std::path::absolute(dir)?.join(NO_NETWORK));
-    // It holds the secrets of `.env`.
     files::replace(&file.0, config.to_string().as_bytes(), Some(0o600))?;
     Ok(Some(file))
 }
@@ -334,6 +344,36 @@ mod tests {
     }
 
     #[test]
+    fn the_file_without_a_network_has_no_secrets_and_a_leftover_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = FakeRunner::new();
+        let config = r#"{"name":"blog","networks":{"default":{}},"services":{
+            "featherpost":{"environment":{"SESSION_SECRET":"hush"}},
+            "caddy":{"image":"caddy","ports":[],"networks":{"default":{}}}}}"#;
+        r.on(
+            "docker compose",
+            Out {
+                code: 0,
+                stdout: config.into(),
+                stderr: String::new(),
+            },
+        );
+        let file = without_network(&r, dir.path()).unwrap().unwrap();
+        let text = std::fs::read_to_string(&file.0).unwrap();
+        let written: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let want = serde_json::json!({
+            "name": "blog",
+            "services": { "caddy": { "image": "caddy", "network_mode": "none" } },
+        });
+        assert_eq!(written, want);
+        // Stopped before it could clean up.
+        std::mem::forget(file);
+        std::fs::write(dir.path().join("Caddyfile.split"), "").unwrap();
+        let _ = trouble(&r, dir.path(), &EnvFile::parse(""), Change::default());
+        assert!(!dir.path().join(NO_NETWORK).exists());
+    }
+
+    #[test]
     fn a_fixed_address_of_caddys_is_no_trouble() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("Caddyfile.split"), "").unwrap();
@@ -361,7 +401,7 @@ mod tests {
         r.on(&format!("{at} -f"), out(0, "", ""));
         let ask = || trouble(&r, dir.path(), &EnvFile::parse(""), Change::default());
         assert_eq!(ask(), None);
-        // The file with the secrets is gone.
+        // The file for it is gone.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

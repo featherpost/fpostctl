@@ -148,10 +148,15 @@ fn public_ipv4(ips: &[IpAddr]) -> Option<IpAddr> {
         .copied()
 }
 
+/// Whether `host` is a name that always is this machine.
+pub(crate) fn is_localhost(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".localhost")
+}
+
 /// Where `host` points, on a machine with the addresses `here`. `localhost` and `.localhost`
 /// names always are this machine; not every system can resolve them.
 pub fn state(r: &dyn Runner, host: &str, here: &[IpAddr]) -> HostDns {
-    if host == "localhost" || host.ends_with(".localhost") {
+    if is_localhost(host) {
         return HostDns::Here;
     }
     let all = r.resolve(host);

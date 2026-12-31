@@ -63,10 +63,17 @@ pub enum HostDns {
     Here,
     /// The name does not resolve.
     Missing,
-    /// These addresses, at least one, are not of this machine.
-    Elsewhere(Vec<IpAddr>),
+    /// Some addresses are not of this machine.
+    Elsewhere {
+        /// Those addresses, sorted, so that the resolver's order makes no difference.
+        wrong: Vec<IpAddr>,
+        /// Whether this machine's public IPv4 address is there too, so only leftovers are wrong.
+        has_right: bool,
+    },
     /// Cloudflare's proxy answers for the name.
     Cloudflare,
+    /// Only loopback addresses: this machine's own `/etc/hosts` hides what DNS says.
+    HostsFile,
 }
 
 /// How [`wait`] ended.
@@ -141,8 +148,8 @@ fn public_ipv4(ips: &[IpAddr]) -> Option<IpAddr> {
         .copied()
 }
 
-/// Where `host` points, on a machine with the addresses `here`. A `.localhost` name and a
-/// loopback address always are this machine; not every system can resolve such a name.
+/// Where `host` points, on a machine with the addresses `here`. `localhost` and `.localhost`
+/// names always are this machine; not every system can resolve them.
 pub fn state(r: &dyn Runner, host: &str, here: &[IpAddr]) -> HostDns {
     if host == "localhost" || host.ends_with(".localhost") {
         return HostDns::Here;
@@ -151,16 +158,31 @@ pub fn state(r: &dyn Runner, host: &str, here: &[IpAddr]) -> HostDns {
     if all.is_empty() {
         return HostDns::Missing;
     }
-    let wrong: Vec<IpAddr> = all
+    if all.iter().all(IpAddr::is_loopback) {
+        return HostDns::HostsFile;
+    }
+    let has_right = public_ipv4(here).is_some_and(|ip| all.contains(&ip));
+    let mut wrong: Vec<IpAddr> = all
         .into_iter()
-        .filter(|ip| !ip.is_loopback() && !here.contains(ip))
+        .filter(|ip| ip.is_loopback() || !here.contains(ip))
         .collect();
+    wrong.sort();
     if wrong.is_empty() {
         HostDns::Here
-    } else if wrong.iter().all(|ip| in_any(ip, &CLOUDFLARE)) {
+    } else if !has_right && wrong.iter().all(|ip| in_any(ip, &CLOUDFLARE)) {
         HostDns::Cloudflare
     } else {
-        HostDns::Elsewhere(wrong)
+        HostDns::Elsewhere { wrong, has_right }
+    }
+}
+
+/// Whether an A record is still to be made or changed.
+fn needs_record(state: &HostDns) -> bool {
+    match state {
+        HostDns::Missing | HostDns::Cloudflare => true,
+        HostDns::Elsewhere { has_right, .. } => !has_right,
+        // For a name in `/etc/hosts` nobody can tell.
+        HostDns::Here | HostDns::HostsFile => false,
     }
 }
 
@@ -221,7 +243,7 @@ pub(crate) fn wait(
             return Ok(DnsOutcome::Skipped(list));
         };
         if wrong != shown {
-            show_records(ui, &wrong, public, ask.is_some());
+            show_problems(ui, &wrong, public, ask.is_some());
             shown = wrong;
         }
         wrong = watch(r, ui, hosts, &here);
@@ -229,7 +251,7 @@ pub(crate) fn wait(
             return Ok(DnsOutcome::Ready);
         }
         if wrong != shown {
-            show_records(ui, &wrong, public, ask.is_some());
+            show_problems(ui, &wrong, public, ask.is_some());
             shown = wrong.clone();
         }
         let Some(ask) = ask.as_mut() else {
@@ -288,8 +310,23 @@ fn forget_cached(r: &dyn Runner) {
     let _ = r.run(&cmd("resolvectl", &["flush-caches"]));
 }
 
-/// The record each wrong host needs, then what is wrong now.
-fn show_records(ui: &mut Ui, wrong: &[Wrong], public: IpAddr, can_ask: bool) {
+/// The records to make or change, then what is wrong now with each host.
+fn show_problems(ui: &mut Ui, wrong: &[Wrong], public: IpAddr, can_ask: bool) {
+    let hosts: Vec<&str> = wrong
+        .iter()
+        .filter(|(_, state)| needs_record(state))
+        .map(|(host, _)| host.as_str())
+        .collect();
+    if !hosts.is_empty() {
+        show_records(ui, &hosts, public);
+    }
+    for (host, state) in wrong {
+        explain(ui, host, state, public, can_ask);
+    }
+}
+
+/// The A record each of `hosts` needs, as a table.
+fn show_records(ui: &mut Ui, hosts: &[&str], public: IpAddr) {
     ui.info(&t!(
         en: "These names do not point to this machine yet. Where you bought the domain, create these records, or correct the ones that are there:",
         vi: "Tên miền chưa trỏ về máy này. Vào nơi bạn mua tên miền, tạo các bản ghi sau, hoặc sửa bản ghi đang có:"
@@ -299,37 +336,41 @@ fn show_records(ui: &mut Ui, wrong: &[Wrong], public: IpAddr, can_ask: bool) {
         t!(en: "Name", vi: "Tên"),
         t!(en: "Value", vi: "Giá trị"),
     );
-    let width = wrong
+    let width = hosts
         .iter()
-        .map(|(host, _)| host.len())
+        .map(|host| host.len())
         .max()
         .unwrap_or(0)
         .max(name.chars().count());
     ui.info(&format!("  {kind:<5} {name:<width$}  {value}"));
-    for (host, _) in wrong {
+    for host in hosts {
         ui.info(&format!("  {:<5} {host:<width$}  {public}", "A"));
-    }
-    for (host, state) in wrong {
-        explain(ui, host, state, can_ask);
     }
 }
 
 /// What is wrong with one host.
-fn explain(ui: &mut Ui, host: &str, state: &HostDns, can_ask: bool) {
+fn explain(ui: &mut Ui, host: &str, state: &HostDns, public: IpAddr, can_ask: bool) {
     match state {
         HostDns::Here => {}
         HostDns::Missing => ui.warn(&t!(
             en: "{host} does not resolve yet: Caddy cannot get its certificate until it does",
             vi: "{host} chưa có bản ghi: Caddy chưa lấy được chứng chỉ HTTPS cho đến khi có"
         )),
-        HostDns::Elsewhere(ips) => {
-            let (v4, v6): (Vec<IpAddr>, Vec<IpAddr>) = ips.iter().partition(|ip| ip.is_ipv4());
+        HostDns::Elsewhere { wrong, has_right } => {
+            let (v4, v6): (Vec<IpAddr>, Vec<IpAddr>) = wrong.iter().partition(|ip| ip.is_ipv4());
             if !v4.is_empty() {
                 let list = join_ips(&v4);
-                ui.warn(&t!(
-                    en: "{host} points to {list}, not to this machine",
-                    vi: "{host} đang trỏ về {list}, không phải máy này"
-                ));
+                ui.warn(&if *has_right {
+                    t!(
+                        en: "{host} has the right A record, but an old one is still there: remove the old A record {list}",
+                        vi: "{host} đã có bản ghi A đúng, nhưng vẫn còn bản ghi cũ: hãy xóa bản ghi A cũ {list}"
+                    )
+                } else {
+                    t!(
+                        en: "{host} points to {list}, not to this machine: change its A record to {public}",
+                        vi: "{host} đang trỏ về {list}, không phải máy này: hãy sửa bản ghi A thành {public}"
+                    )
+                });
             }
             if !v6.is_empty() {
                 let list = join_ips(&v6);
@@ -339,6 +380,10 @@ fn explain(ui: &mut Ui, host: &str, state: &HostDns, can_ask: bool) {
                 ));
             }
         }
+        HostDns::HostsFile => ui.warn(&t!(
+            en: "{host} leads to this machine only inside this machine, usually because of a line in its own /etc/hosts, so its DNS cannot be checked from here. Remove that line, or check where you bought the domain that the A record is {public}",
+            vi: "{host} chỉ trỏ về máy này ở ngay trên máy này, thường do một dòng trong /etc/hosts của máy, nên không kiểm tra được DNS từ đây. Hãy xóa dòng đó, hoặc vào nơi bạn mua tên miền xem bản ghi A có đúng là {public} không"
+        )),
         HostDns::Cloudflare if can_ask => ui.warn(&t!(
             en: "{host} goes through Cloudflare's proxy: switch the proxy off in Cloudflare (grey cloud), or choose \"Continue anyway\" when asked",
             vi: "{host} đang đi qua proxy của Cloudflare: hãy tắt proxy trong Cloudflare (đám mây xám), hoặc chọn \"Vẫn tiếp tục\" khi được hỏi"
@@ -353,8 +398,8 @@ fn explain(ui: &mut Ui, host: &str, state: &HostDns, can_ask: bool) {
 fn still_wrong(wrong: &[Wrong], public: IpAddr) -> CtlError {
     let (list, minutes) = (names(wrong).join(", "), WAIT.as_secs() / 60);
     CtlError::Failed(t!(
-        en: "after {minutes} minutes these names still do not point to this machine ({public}): {list}. Correct their DNS records, then run the command again",
-        vi: "sau {minutes} phút, các tên miền này vẫn chưa trỏ về máy này ({public}): {list}. Hãy sửa bản ghi DNS, rồi chạy lại lệnh"
+        en: "DNS is still not right after {minutes} minutes for {list}: these names must point to this machine ({public}). Follow the advice above, then run the command again",
+        vi: "sau {minutes} phút, DNS vẫn chưa đúng cho {list}: các tên miền này phải trỏ về máy này ({public}). Hãy làm theo hướng dẫn ở trên, rồi chạy lại lệnh"
     ))
 }
 
@@ -384,6 +429,13 @@ mod tests {
 
     fn ips(list: &[&str]) -> Vec<IpAddr> {
         list.iter().map(|s| ip(s)).collect()
+    }
+
+    fn elsewhere(wrong: &[&str], has_right: bool) -> HostDns {
+        HostDns::Elsewhere {
+            wrong: ips(wrong),
+            has_right,
+        }
     }
 
     fn names(list: &[&str]) -> Vec<String> {
@@ -494,7 +546,7 @@ mod tests {
         assert_eq!(of(&[]), HostDns::Missing);
         assert_eq!(
             of(&["198.51.100.9", HERE]),
-            HostDns::Elsewhere(ips(&["198.51.100.9"]))
+            elsewhere(&["198.51.100.9"], true)
         );
     }
 
@@ -504,7 +556,7 @@ mod tests {
         r.on_resolve("blog.example", ips(&[HERE, "2001:db8::99"]));
         assert_eq!(
             state(&r, "blog.example", &here(&r)),
-            HostDns::Elsewhere(ips(&["2001:db8::99"]))
+            elsewhere(&["2001:db8::99"], true)
         );
         let (res, cap) = waited(&r, &["blog.example"], &[], NoPrompt::Skip);
         assert_eq!(res.unwrap(), DnsOutcome::Skipped(names(&["blog.example"])));
@@ -513,15 +565,102 @@ mod tests {
         assert!(out.contains("remove or correct"), "{out}");
     }
 
+    /// Whether the table asks for an A record of `host`.
+    fn asks_for_record(out: &str, host: &str) -> bool {
+        out.lines()
+            .any(|l| l.split_whitespace().eq(["A", host, HERE]))
+    }
+
+    const OLD: &str = "198.51.100.9";
+
     #[test]
-    fn a_loopback_name_is_here() {
-        // Debian gives the machine's own name 127.0.1.1, which no network card lists.
-        let r = FakeRunner::new();
+    fn an_old_record_beside_the_right_one_is_to_be_removed() {
+        for (lang, change, remove, again) in [
+            (
+                Lang::En,
+                "change its A record to 203.0.113.7",
+                "remove the old A record 198.51.100.9",
+                "Check again",
+            ),
+            (
+                Lang::Vi,
+                "sửa bản ghi A thành 203.0.113.7",
+                "xóa bản ghi A cũ 198.51.100.9",
+                "Kiểm tra lại",
+            ),
+        ] {
+            set(lang);
+            let r = machine(&[HERE]);
+            let mut answers = vec![ips(&[OLD])];
+            answers.extend(vec![ips(&[OLD, HERE]); 12]);
+            answers.push(ips(&[HERE]));
+            r.on_resolve_then("blog.example", answers);
+            let (res, cap) = waited(&r, &["blog.example"], &[again], NoPrompt::Fail);
+            assert_eq!(res.unwrap(), DnsOutcome::Ready);
+            let out = cap.out();
+            let (before, after) = out.split_once(remove).expect(&out);
+            assert!(before.contains(change), "{out}");
+            assert!(asks_for_record(before, "blog.example"), "{out}");
+            assert!(!asks_for_record(after, "blog.example"), "{out}");
+            assert_eq!(out.matches(change).count(), 1, "{out}");
+        }
+        set(Lang::En);
+    }
+
+    #[test]
+    fn the_order_of_the_answers_is_no_change() {
+        let r = machine(&[HERE]);
+        let (a, b) = (ips(&[OLD, "192.0.2.4"]), ips(&["192.0.2.4", OLD]));
+        r.on_resolve_then("blog.example", vec![a.clone(), b.clone(), a, b]);
+        let of = || state(&r, "blog.example", &ips(&[HERE]));
+        assert_eq!(of(), of());
+        let (_, cap) = waited(&r, &["blog.example"], &["Quit"], NoPrompt::Fail);
+        let out = cap.out();
+        assert_eq!(out.matches("not to this machine").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn only_records_to_make_or_change_are_listed() {
+        let r = machine(&[HERE]);
+        let stale = "2001:db8::99";
+        r.on_resolve("aaaa.example", ips(&[HERE, stale]));
+        r.on_resolve("old.example", ips(&[HERE, OLD]));
+        let right = ["aaaa.example", "old.example"];
+        let (_, cap) = waited(&r, &right, &["Quit"], NoPrompt::Fail);
+        let out = cap.out();
+        assert!(!out.contains("Type") && !out.contains("create"), "{out}");
+        assert!(out.contains("aaaa.example has an AAAA record"), "{out}");
+        // Next to hosts that do need one.
+        r.on_resolve("noa.example", ips(&[stale]));
+        r.on_resolve("wrong.example", ips(&[OLD]));
+        let all = [&right[..], &["noa.example", "wrong.example", "new.example"]].concat();
+        let (_, cap) = waited(&r, &all, &["Quit"], NoPrompt::Fail);
+        let out = cap.out();
+        for host in all {
+            assert_eq!(asks_for_record(&out, host), !right.contains(&host), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_name_in_the_hosts_file_is_not_checked() {
+        for address in [&["127.0.1.1"][..], &["127.0.0.1", "::1"]] {
+            let r = machine(&[HERE]);
+            r.on_resolve("blog.example", ips(address));
+            let picks = ["Continue anyway"];
+            let (res, cap) = waited(&r, &["blog.example"], &picks, NoPrompt::Fail);
+            assert_eq!(res.unwrap(), DnsOutcome::Skipped(names(&["blog.example"])));
+            let out = cap.out();
+            assert!(out.contains("/etc/hosts"), "{out}");
+            assert!(!out.contains("points to this machine"), "{out}");
+        }
+        // A loopback address in a real record does not lead here.
+        let r = machine(&[HERE]);
+        r.on_resolve("blog.example", ips(&["127.0.0.1", HERE]));
+        assert_ne!(state(&r, "blog.example", &here(&r)), HostDns::Here);
+        // `.localhost` names are for tests on this machine.
         r.on_resolve("blog.localhost", ips(&["127.0.0.1", "::1"]));
-        r.on_resolve("own.example", ips(&["127.0.1.1"]));
-        let own = ips(&["192.168.1.20"]);
-        assert_eq!(state(&r, "blog.localhost", &own), HostDns::Here);
-        assert_eq!(state(&r, "own.example", &own), HostDns::Here);
+        let (res, _) = waited(&r, &["blog.localhost"], &[], NoPrompt::Fail);
+        assert_eq!(res.unwrap(), DnsOutcome::Ready);
     }
 
     #[test]
@@ -546,7 +685,7 @@ mod tests {
         r.on_resolve("blog.example", ips(&["104.21.5.6", "198.51.100.9"]));
         assert_eq!(
             state(&r, "blog.example", &here(&r)),
-            HostDns::Elsewhere(ips(&["104.21.5.6", "198.51.100.9"]))
+            elsewhere(&["104.21.5.6", "198.51.100.9"], false)
         );
     }
 

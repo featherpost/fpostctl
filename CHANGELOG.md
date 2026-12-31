@@ -8,6 +8,8 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+## [0.1.0-rc.17] - 2027-01-01
+
 ### Added
 
 - `logs --all` shows everything that is kept, not only the last 200 lines.
@@ -18,7 +20,8 @@ changes ship in 0.1.0-rc.6.
   `sudo chmod 700 /srv/featherpost/data`.
 - Diffs also hide secrets that are commented out, `HEARTBEAT_URL`, and a password in an address
   that holds a `/`, `?` or `#`.
-- Text from elsewhere, such as release notes, can no longer control the terminal.
+- Text from elsewhere that `fpostctl` prints itself, such as release notes, can no longer
+  control the terminal.
 - Putting back a snapshot's files does not follow a link left in the deployment folder.
 
 ### Fixed
@@ -373,7 +376,8 @@ First release candidate.
 - `--host` quotes arguments for a POSIX login shell on the server (sh, bash or
   zsh).
 
-[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.16...main
+[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.17...main
+[0.1.0-rc.17]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.16...v0.1.0-rc.17
 [0.1.0-rc.16]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.15...v0.1.0-rc.16
 [0.1.0-rc.15]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.14...v0.1.0-rc.15
 [0.1.0-rc.14]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.13...v0.1.0-rc.14

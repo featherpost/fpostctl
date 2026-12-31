@@ -4,6 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::address::OldAddress;
 use crate::error::{CtlError, Result};
 use crate::i18n::Lang;
 use crate::types::{Channel, DeployMode, Proxy};
@@ -77,6 +78,9 @@ pub struct CtlFile {
     pub init_step: Option<u8>,
     pub answers: Option<InitAnswers>,
     pub state: Option<RunState>,
+    /// Names the blog had before, which the bundled Caddy redirects to today's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub old_addresses: Vec<OldAddress>,
 }
 
 impl CtlFile {
@@ -160,6 +164,7 @@ mod tests {
                 image: None,
                 pending_version: None,
             }),
+            old_addresses: Vec::new(),
         }
     }
 
@@ -211,6 +216,25 @@ mod tests {
         file.save(dir.path()).unwrap();
         let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
         assert!(text.contains("\nlang = \"vi\"\n"), "{text}");
+        assert_eq!(CtlFile::load(dir.path()).unwrap(), Some(file));
+    }
+
+    #[test]
+    fn old_addresses_round_trip_and_are_left_out_when_empty() {
+        use crate::address::OldRole;
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = sample();
+        assert!(!toml::to_string(&file).unwrap().contains("old_addresses"));
+        file.old_addresses = vec![OldAddress {
+            host: "old.example.com".into(),
+            role: OldRole::Single,
+        }];
+        file.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(
+            text.ends_with("[[old_addresses]]\nhost = \"old.example.com\"\nrole = \"single\"\n"),
+            "{text}"
+        );
         assert_eq!(CtlFile::load(dir.path()).unwrap(), Some(file));
     }
 

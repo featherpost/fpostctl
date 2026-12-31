@@ -1,4 +1,5 @@
 use super::*;
+use crate::address::{OldAddress, OldRole};
 use crate::commands::testutil::{Rig, deployment};
 use crate::runner::{HttpResp, Out};
 use crate::state::CtlFile;
@@ -339,6 +340,56 @@ fn update_keeps_the_docker_network() {
         compose.ends_with("  fpostctl-shared:\n    name: proxy\n    external: true\n"),
         "{compose}"
     );
+}
+
+/// The new Caddyfile comes with the redirects of the old names, except one the portfolio has.
+#[test]
+fn update_keeps_the_redirects() {
+    let caddyfile = crate::templates::embedded_caddyfile(crate::types::DeployMode::Split);
+    let new_file = |rig: &Rig| {
+        rig.fake.on_http(
+            &format!("{RAW}/v0.4.3/deploy/Caddyfile.split"),
+            resp(200, caddyfile),
+        )
+    };
+    let s = setup_with(&[HEALTHY], new_file);
+    let env = format!("{}PORTFOLIO_HOST=me.example\n", old_env(&s.dir));
+    std::fs::write(s.dir.join(".env"), env).unwrap();
+    let mut file = CtlFile::load(&s.dir).unwrap().unwrap();
+    file.old_addresses = [
+        ("blog.example", OldRole::Single),
+        ("old.example", OldRole::Blog),
+        ("me.example", OldRole::Blog),
+    ]
+    .map(|(host, role)| OldAddress {
+        host: host.into(),
+        role,
+    })
+    .to_vec();
+    file.save(&s.dir).unwrap();
+    let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+    let got = go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap();
+    assert_eq!(got, UpdateOutcome::Updated("0.4.3".into()));
+    let text = std::fs::read_to_string(s.dir.join("Caddyfile.split")).unwrap();
+    for want in [
+        "\t\tredir https://pages.example{uri} 302 #",
+        "\tredir /admin* https://admin.example{uri} 302 #",
+        "\nold.example { #",
+        "\tredir https://blog.example{uri} 302 #",
+    ] {
+        assert!(text.contains(want), "{want}\n{text}");
+    }
+    assert!(!text.contains("me.example"), "{text}");
+    assert!(cap.out().contains("+old.example {"), "{}", cap.out());
+    let after = CtlFile::load(&s.dir).unwrap().unwrap();
+    assert_eq!(after.old_addresses, file.old_addresses);
+
+    // Without old names the file is the release's, byte for byte.
+    let s = setup_with(&[HEALTHY], new_file);
+    let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+    go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap();
+    let text = std::fs::read_to_string(s.dir.join("Caddyfile.split")).unwrap();
+    assert_eq!(text, caddyfile);
 }
 
 #[test]

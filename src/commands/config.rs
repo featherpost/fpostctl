@@ -3,6 +3,7 @@
 use serde_json::json;
 
 use super::{Ctx, hosts, read_env};
+use crate::address::{self, Addresses, with_redirects};
 use crate::docker::{APP, Compose, Health};
 use crate::envfile::{Finding, Level, PORTFOLIO_HOST, write_private};
 use crate::error::{CtlError, Result};
@@ -491,10 +492,34 @@ fn next_steps(ctx: &Ctx, file: &CtlFile, host: &str) -> NextSteps {
     }
 }
 
+/// The deployment's Caddyfile before and after `file`'s old addresses are written into it.
+struct NewCaddyfile {
+    name: String,
+    before: String,
+    after: String,
+}
+
+fn new_caddyfile(
+    dir: &std::path::Path,
+    file: &CtlFile,
+    env: &crate::envfile::EnvFile,
+) -> Result<NewCaddyfile> {
+    let name = format!("Caddyfile.{}", file.mode.as_str());
+    let before = std::fs::read_to_string(dir.join(&name))
+        .map_err(|e| CtlError::Failed(format!("cannot read {name}: {e}")))?;
+    let now = Addresses::from_env(env, file.mode);
+    let after = with_redirects(&before, &now, &file.old_addresses)?;
+    Ok(NewCaddyfile {
+        name,
+        before,
+        after,
+    })
+}
+
 /// `config portfolio`: show the portfolio's own domain, set it or take it away, and start
 /// new containers that know it.
 pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> {
-    let file = state::require(&ctx.dir)?;
+    let mut file = state::require(&ctx.dir)?;
     let mut env = read_env(&ctx.dir)?;
     let now = env.get(PORTFOLIO_HOST).filter(|h| !h.is_empty());
     // Where the page is without a domain: on the blog in single mode, else nowhere.
@@ -559,7 +584,14 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
             ctx.ui.raw(block);
         }
     };
-    if new == now {
+    // A name the blog had before stops redirecting when the portfolio takes it.
+    let old_addresses = match &new {
+        Some(host) => address::without(&file.old_addresses, host),
+        None => file.old_addresses.clone(),
+    };
+    let was_old = old_addresses != file.old_addresses;
+    file.old_addresses = old_addresses;
+    if new == now && !was_old {
         if ctx.ui.mode == Mode::Json {
             ctx.ui.json(&result(false));
         }
@@ -574,15 +606,25 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
     env.set(PORTFOLIO_HOST, new.as_deref().unwrap_or_default());
     let after = env.to_string();
     let caddy = file.proxy == Proxy::Caddy;
+    let caddyfile = if caddy && was_old {
+        Some(new_caddyfile(&ctx.dir, &file, &env)?)
+    } else {
+        None
+    };
     if ctx.dry_run {
         ctx.ui.info("dry run: nothing is changed. Would write:");
-        let d = diff(".env", &before, &after);
-        ctx.ui.raw(&d);
+        let mut diffs = vec![diff(".env", &before, &after)];
+        if let Some(c) = &caddyfile {
+            diffs.push(diff(&c.name, &c.before, &c.after));
+        }
+        for d in &diffs {
+            ctx.ui.raw(d);
+        }
         if ctx.ui.mode == Mode::Json {
             ctx.ui.json(&json!({
                 "dry_run": true,
                 "portfolio_host": new,
-                "diffs": [d],
+                "diffs": diffs,
             }));
         }
         let more = if caddy {
@@ -607,6 +649,15 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
     {
         ctx.ui.outro_ok("Nothing was changed");
         return Ok(());
+    }
+    // `.env` last: when this stops half way, the same command does the rest.
+    if let Some(c) = &caddyfile {
+        let tmp = ctx.dir.join(format!("{}.fpostctl-tmp", c.name));
+        std::fs::write(&tmp, &c.after)?;
+        std::fs::rename(&tmp, ctx.dir.join(&c.name))?;
+    }
+    if was_old {
+        file.save(&ctx.dir)?;
     }
     write_private(&ctx.dir.join(".env"), &after)?;
     let c = Compose::new(ctx.r, &ctx.dir);
@@ -1464,6 +1515,72 @@ mod tests {
         res.unwrap();
         let o = format!("{}{}", cap.out(), cap.err());
         assert!(o.contains(&at) && !o.contains("Nobody can open"), "{o}");
+    }
+
+    #[test]
+    fn a_portfolio_can_take_an_old_name() {
+        use crate::address::{Addresses, OldAddress, OldRole, with_redirects};
+        let old = |host: &str| OldAddress {
+            host: host.into(),
+            role: OldRole::Blog,
+        };
+        let (_t, dir) = deployment(5);
+        with_caddy(&dir);
+        let mut file = CtlFile::load(&dir).unwrap().unwrap();
+        file.old_addresses = vec![old("me.example"), old("old.example")];
+        file.save(&dir).unwrap();
+        let env = crate::envfile::EnvFile::parse(&env_of(&dir));
+        let now = Addresses::from_env(&env, DeployMode::Split);
+        // With an edit of the owner, which stays.
+        let mine = format!("# mine\n{SPLIT}");
+        let caddyfile = dir.join("Caddyfile.split");
+        let before = with_redirects(&mine, &now, &file.old_addresses).unwrap();
+        std::fs::write(&caddyfile, &before).unwrap();
+        let after = with_redirects(&mine, &now, &[old("old.example")]).unwrap();
+        let read = || std::fs::read_to_string(&caddyfile).unwrap();
+        let r = FakeRunner::new();
+        r.on(&format!("{P} "), out(0, HEALTHY, ""));
+
+        // Another name leaves the file alone.
+        portfolio_run(&dir, &r, Some("new.example"), PLAIN)
+            .0
+            .unwrap();
+        assert_eq!(read(), before);
+
+        let (res, cap) = portfolio_run(&dir, &r, Some("Me.example"), (Mode::Plain, false, true));
+        res.unwrap();
+        assert!(cap.out().contains("-me.example {"), "{}", cap.out());
+        assert_eq!(read(), before);
+        assert_eq!(CtlFile::load(&dir).unwrap().unwrap(), file);
+
+        portfolio_run(&dir, &r, Some("Me.example"), PLAIN)
+            .0
+            .unwrap();
+        assert_eq!(read(), after);
+        assert!(env_of(&dir).contains("PORTFOLIO_HOST=me.example\n"));
+        let saved = CtlFile::load(&dir).unwrap().unwrap();
+        assert_eq!(saved.old_addresses, [old("old.example")]);
+
+        // Also when .env has the name already: the old block would stop Caddy.
+        file.save(&dir).unwrap();
+        std::fs::write(&caddyfile, &before).unwrap();
+        portfolio_run(&dir, &r, Some("me.example"), PLAIN)
+            .0
+            .unwrap();
+        assert_eq!(read(), after);
+
+        // With a proxy of their own only the list changes.
+        no_proxy(&dir);
+        let mut file = CtlFile::load(&dir).unwrap().unwrap();
+        file.old_addresses = vec![old("own.example")];
+        file.save(&dir).unwrap();
+        std::fs::write(&caddyfile, "theirs\n").unwrap();
+        portfolio_run(&dir, &r, Some("own.example"), PLAIN)
+            .0
+            .unwrap();
+        assert_eq!(read(), "theirs\n");
+        let saved = CtlFile::load(&dir).unwrap().unwrap();
+        assert_eq!(saved.old_addresses, []);
     }
 
     #[test]

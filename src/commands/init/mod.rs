@@ -198,6 +198,7 @@ fn flow(
         init_step: Some(done.max(1)),
         answers: Some(answers.clone()),
         state: None,
+        old_addresses: Vec::new(),
     };
     file.save(&ctx.dir)?;
 

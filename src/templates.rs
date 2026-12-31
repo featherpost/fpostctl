@@ -73,6 +73,14 @@ server {\n\
 \t}\n\
 }\n";
 
+/// The Caddyfile of `mode` of the newest release known when fpostctl was built.
+pub fn embedded_caddyfile(mode: DeployMode) -> &'static str {
+    match mode {
+        DeployMode::Split => include_str!("../deploy/Caddyfile.split"),
+        DeployMode::Single => include_str!("../deploy/Caddyfile.single"),
+    }
+}
+
 /// Ends each line of the app's `ports` that fpostctl adds for `publish`.
 const PUBLISH_MARK: &str = "# fpostctl publish";
 /// The app's own entry in the no-proxy Compose file; the published addresses follow it.

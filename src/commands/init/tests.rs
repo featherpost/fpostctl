@@ -276,6 +276,7 @@ fn stopped_at(dir: &Path, step: u8) {
         init_step: Some(step),
         answers: Some(answers(dir)),
         state: None,
+        old_addresses: Vec::new(),
     }
     .save(dir)
     .unwrap();

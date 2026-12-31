@@ -221,6 +221,7 @@ mod tests {
             init_step: None,
             answers: None,
             state: None,
+            old_addresses: Vec::new(),
         };
         let mut st = state(None);
         st.pending_version = Some("0.4.3".into());

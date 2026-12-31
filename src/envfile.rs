@@ -390,12 +390,7 @@ impl EnvFile {
                 add(Level::Error, key, "is missing".into());
                 continue;
             };
-            let valid = h
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-'))
-                && !h.starts_with(['.', '-'])
-                && !h.ends_with(['.', '-']);
-            if !valid {
+            if !is_host_name(&h) {
                 add(
                     Level::Error,
                     key,
@@ -481,6 +476,15 @@ impl EnvFile {
         }
         out
     }
+}
+
+/// Whether `h` is a lowercase host name, without scheme, port or path.
+pub(crate) fn is_host_name(h: &str) -> bool {
+    !h.is_empty()
+        && h.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-'))
+        && !h.starts_with(['.', '-'])
+        && !h.ends_with(['.', '-'])
 }
 
 /// The key of the portfolio's own domain.

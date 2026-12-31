@@ -262,6 +262,7 @@ pub(crate) mod testutil {
                 image: None,
                 pending_version: None,
             }),
+            old_addresses: Vec::new(),
         }
         .save(&dir)
         .unwrap();

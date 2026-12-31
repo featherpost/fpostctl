@@ -4,6 +4,7 @@
 #[macro_use]
 pub mod i18n;
 
+pub mod address;
 pub mod cli;
 pub mod commands;
 pub mod dir;

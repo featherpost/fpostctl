@@ -2,7 +2,8 @@
 //! the library (`fp_ctl`).
 //!
 //! Exit codes: `0` ok, `1` failed, `2` usage, `10` `update --check` or
-//! `upgrade --check` found a newer version. Errors print `error: …` on stderr.
+//! `upgrade --check` found a newer version. Errors print `error: …`
+//! (`lỗi: …` in Vietnamese) on stderr.
 
 use std::process::ExitCode;
 
@@ -16,6 +17,7 @@ use fp_ctl::dir::Source;
 use fp_ctl::error::{CtlError, Result, exit_code};
 use fp_ctl::i18n;
 use fp_ctl::runner::SystemRunner;
+use fp_ctl::t;
 use fp_ctl::ui::{Mode, Ui};
 
 /// Runs the command; the value is the process exit code.
@@ -148,7 +150,7 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("{}", t!(en: "error: {err}", vi: "lỗi: {err}"));
             ExitCode::from(exit_code(&err))
         }
     }

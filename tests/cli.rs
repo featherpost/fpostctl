@@ -11,30 +11,37 @@ fn parse(args: &[&str]) -> Cli {
     Cli::try_parse_from(std::iter::once("fpostctl").chain(args.iter().copied())).unwrap()
 }
 
+/// The built binary, in English whatever the machine's locale.
+fn fpostctl() -> Process {
+    let mut command = Process::new(env!("CARGO_BIN_EXE_fpostctl"));
+    command.env("FPOSTCTL_LANG", "en");
+    command
+}
+
+#[test]
+fn errors_are_marked_in_the_chosen_language() {
+    let out = fpostctl().env("FPOSTCTL_LANG", "vi").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.starts_with("lỗi: "), "{err}");
+}
+
 #[test]
 fn version_flag_prints_version() {
-    let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
-        .arg("--version")
-        .output()
-        .unwrap();
+    let out = fpostctl().arg("--version").output().unwrap();
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("fpostctl 0.1.0"));
 }
 
 #[test]
 fn unknown_command_exits_2() {
-    let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
-        .arg("frobnicate")
-        .output()
-        .unwrap();
+    let out = fpostctl().arg("frobnicate").output().unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
 
 #[test]
 fn no_command_without_tty_prints_help_exit_2() {
-    let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
-        .output()
-        .unwrap();
+    let out = fpostctl().output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stdout).contains("Usage:"));
     assert!(String::from_utf8_lossy(&out.stderr).starts_with("error: "));
@@ -42,7 +49,7 @@ fn no_command_without_tty_prints_help_exit_2() {
 
 #[test]
 fn host_starting_with_a_dash_is_usage() {
-    let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
+    let out = fpostctl()
         .args(["--host=-oProxyCommand=x", "status"])
         .output()
         .unwrap();
@@ -53,7 +60,7 @@ fn host_starting_with_a_dash_is_usage() {
 fn rollback_and_update_without_a_deployment_are_usage() {
     let dir = std::env::temp_dir().join(format!("fpostctl-none-{}", std::process::id()));
     for args in [&["rollback"][..], &["update", "--check"][..]] {
-        let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
+        let out = fpostctl()
             .arg("--dir")
             .arg(&dir)
             .args(args)
@@ -187,7 +194,7 @@ fn enums_are_lowercase_in_serde() {
 #[test]
 fn status_without_a_deployment_is_usage() {
     let tmp = tempfile::tempdir().unwrap();
-    let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
+    let out = fpostctl()
         .args(["status", "--dir"])
         .arg(tmp.path())
         .output()
@@ -199,7 +206,7 @@ fn status_without_a_deployment_is_usage() {
 #[test]
 fn init_without_a_terminal_is_usage_and_writes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
-    let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
+    let out = fpostctl()
         .args(["init", "--dir"])
         .arg(tmp.path())
         .output()
@@ -212,7 +219,7 @@ fn init_without_a_terminal_is_usage_and_writes_nothing() {
 #[test]
 fn the_folder_comes_from_fpostctl_dir_without_dir() {
     let tmp = tempfile::tempdir().unwrap();
-    let out = Process::new(env!("CARGO_BIN_EXE_fpostctl"))
+    let out = fpostctl()
         .env("FPOSTCTL_DIR", tmp.path())
         .arg("status")
         .output()

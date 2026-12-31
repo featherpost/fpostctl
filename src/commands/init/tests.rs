@@ -175,7 +175,7 @@ const SERVER: Machine = Machine {
 /// Run the flow with scripted answers in plain mode, on a Linux server as root, in a folder
 /// that `--dir` does not name.
 fn go(dir: &Path, r: &FakeRunner, force: bool, s: &mut Script) -> (Result<()>, Captured) {
-    let search = Search::new(r, dir, false, None);
+    let search = Search::new(r, dir, false, None, dir);
     let (res, cap, _) = go_after(dir, r, force, s, &search);
     (res, cap)
 }
@@ -1394,7 +1394,7 @@ fn a_finished_blog_in_another_folder_stops_init() {
         let (_h, blog, r) = kei(&dir);
         finished(&blog);
         let toml = std::fs::read_to_string(blog.join("fpostctl.toml")).unwrap();
-        let search = Search::new(&r, &dir, false, Some("kei"));
+        let search = Search::new(&r, &dir, false, Some("kei"), &dir);
         let mut s = script(&[]);
         let (res, _cap, _) = go_after(&dir, &r, true, &mut s, &search);
         let m = refused(res);
@@ -1413,11 +1413,24 @@ fn a_finished_blog_in_another_folder_stops_init() {
 }
 
 #[test]
+fn an_existing_blog_in_the_system_folder_stops_init() {
+    let (_t, dir) = tempdir();
+    let (_s, system) = tempdir();
+    finished(&system);
+    let r = machine(&dir, &["v0.4.2"]);
+    let search = Search::new(&r, &dir, false, None, &system);
+    let (res, _cap, _) = go_after(&dir, &r, false, &mut script(&[]), &search);
+    let m = refused(res);
+    assert!(m.contains(&format!("`--dir {}`", system.display())), "{m}");
+    assert!(is_empty(&dir));
+}
+
+#[test]
 fn a_half_way_init_in_the_sudo_users_home_is_continued_there() {
     let (_t, dir) = tempdir();
     let (_h, blog, r) = kei(&dir);
     stopped_at(&blog, 2);
-    let search = Search::new(&r, &dir, false, Some("kei"));
+    let search = Search::new(&r, &dir, false, Some("kei"), &dir);
     let mut s = script(&["Quit"]);
     let (res, cap, ended) = go_after(&dir, &r, false, &mut s, &search);
     res.unwrap();
@@ -1441,7 +1454,7 @@ fn a_half_way_init_in_the_chosen_folder_comes_first() {
     stopped_at(&dir, 3);
     let (_h, blog, r) = kei(&dir);
     stopped_at(&blog, 2);
-    let search = Search::new(&r, &dir, false, Some("kei"));
+    let search = Search::new(&r, &dir, false, Some("kei"), &dir);
     let mut s = script(&["Quit"]);
     let (res, _cap, ended) = go_after(&dir, &r, false, &mut s, &search);
     res.unwrap();
@@ -1483,12 +1496,34 @@ fn a_stopped_featherpost_container_stops_init() {
 }
 
 #[test]
+fn the_folder_of_an_existing_container_is_named_in_the_commands() {
+    let (_t, dir) = tempdir();
+    let (_b, blog) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    r.on(PS, ok(&format!("old-1\t{}\t{IMAGE}\n", blog.display())));
+    let shown = format!("`--dir {}`", blog.display());
+    let m = refused(go(&dir, &r, false, &mut script(&[])).0);
+    assert!(m.contains(&shown) && m.contains("fpostctl status"), "{m}");
+    // An init that stopped there is continued, not operated.
+    stopped_at(&blog, 5);
+    let m = refused(go(&dir, &r, false, &mut script(&[])).0);
+    let cont = format!("`fpostctl init --dir {}` continues it", blog.display());
+    assert!(m.contains(&cont) && m.contains("old-1"), "{m}");
+    assert!(!m.contains("fpostctl status"), "{m}");
+    // Without a folder there is nothing to name.
+    let r = machine(&dir, &["v0.4.2"]);
+    r.on(PS, ok(&format!("by-hand\t\t{IMAGE}\n")));
+    let m = refused(go(&dir, &r, false, &mut script(&[])).0);
+    assert!(m.contains("--dir <its folder>"), "{m}");
+}
+
+#[test]
 fn an_explicit_dir_looks_only_at_that_folder() {
     let (_t, dir) = tempdir();
     let (_h, blog, r) = kei(&dir);
     finished(&blog);
     r.on(PS, ok(&format!("old-blog-1\t/opt/blog\t{IMAGE}\n")));
-    let search = Search::new(&r, &dir, true, Some("kei"));
+    let search = Search::new(&r, &dir, true, Some("kei"), &dir);
     let mut s = script(SPLIT_CADDY);
     let (res, _cap, ended) = go_after(&dir, &r, false, &mut s, &search);
     res.unwrap();
@@ -1521,7 +1556,10 @@ fn this_folders_own_containers_are_not_another_blog() {
     r.on(PS, ok(&format!("by-hand\t\t{IMAGE}\n")));
     assert_eq!(
         in_docker(&r, &dir),
-        Some(Found::Container("by-hand".into()))
+        Some(Found::Container {
+            name: "by-hand".into(),
+            dir: None
+        })
     );
 }
 
@@ -1576,10 +1614,15 @@ fn the_same_existing_folder_is_searched_once() {
         ok("kei:x:1000:1000::/home/kei:/bin/sh\n"),
     );
     let own = Path::new("/home/kei/featherpost");
-    assert_eq!(Search::new(&r, own, false, Some("kei")).folders, [own]);
     let srv = Path::new("/srv/featherpost");
-    assert_eq!(Search::new(&r, srv, false, Some("kei")).folders, [srv, own]);
-    assert_eq!(Search::new(&r, srv, true, Some("kei")).folders, [srv]);
+    let folders =
+        |chosen: &Path, explicit| Search::new(&r, chosen, explicit, Some("kei"), srv).folders;
+    assert_eq!(folders(own, false), [own, srv]);
+    assert_eq!(folders(srv, false), [srv, own]);
+    assert_eq!(folders(srv, true), [srv]);
+    let other = Path::new("/opt/blog");
+    assert_eq!(folders(other, false), [other, srv, own]);
+    assert_eq!(folders(other, true), [other]);
 }
 
 #[test]

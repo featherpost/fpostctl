@@ -18,6 +18,7 @@ use self::existing::{Search, in_docker, refusal, refuse_if_done};
 use self::files::{data_folder, write_files};
 use self::probe::checks;
 use super::{Ctx, hosts};
+use crate::dir::SYSTEM_DIR;
 use crate::docker::{APP, Compose};
 use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
@@ -53,7 +54,13 @@ pub fn run(ctx: &mut Ctx, force: bool, explicit_dir: bool) -> Result<()> {
         ));
     }
     let sudo_user = std::env::var("SUDO_USER").ok();
-    let search = Search::new(ctx.r, &ctx.dir, explicit_dir, sudo_user.as_deref());
+    let search = Search::new(
+        ctx.r,
+        &ctx.dir,
+        explicit_dir,
+        sudo_user.as_deref(),
+        Path::new(SYSTEM_DIR),
+    );
     flow(ctx, force, &search, &mut Terminal, &Machine::here())
 }
 

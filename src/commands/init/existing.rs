@@ -22,8 +22,8 @@ pub(super) enum Found {
     Done(PathBuf),
     /// An `init` that stopped before its end, in this folder.
     HalfWay(PathBuf),
-    /// A container, running or not: its name, then its Compose folder when it has one.
-    Container(String),
+    /// A container, running or not, and its Compose folder when it has one.
+    Container { name: String, dir: Option<PathBuf> },
 }
 
 /// Where `init` looks for a blog.
@@ -35,13 +35,22 @@ pub(super) struct Search {
 }
 
 impl Search {
-    /// Everywhere a blog can be; only in `own`, the chosen folder, when `--dir` names it.
-    pub fn new(r: &dyn Runner, own: &Path, explicit_dir: bool, sudo_user: Option<&str>) -> Search {
+    /// Everywhere a blog can be: `own`, the chosen folder, then `system`, the default folder on
+    /// a server, then the home of the `sudo` user. Only `own` when `--dir` names it.
+    pub fn new(
+        r: &dyn Runner,
+        own: &Path,
+        explicit_dir: bool,
+        sudo_user: Option<&str>,
+        system: &Path,
+    ) -> Search {
         let mut folders = vec![own.to_path_buf()];
-        if !explicit_dir && let Some(home) = sudo_home(r, sudo_user) {
-            let theirs = home.join(HOME_DIR_NAME);
-            if theirs != own {
-                folders.push(theirs);
+        if !explicit_dir {
+            let theirs = sudo_home(r, sudo_user).map(|home| home.join(HOME_DIR_NAME));
+            for dir in std::iter::once(system.to_path_buf()).chain(theirs) {
+                if !folders.iter().any(|known| same_folder(known, &dir)) {
+                    folders.push(dir);
+                }
             }
         }
         Search {
@@ -94,10 +103,10 @@ pub(super) fn in_docker(r: &dyn Runner, own: &Path) -> Option<Found> {
         if !image.contains(IMAGE) || same_folder(Path::new(dir), own) {
             return None;
         }
-        Some(Found::Container(match dir {
-            "" => name.to_string(),
-            dir => format!("{name} ({dir})"),
-        }))
+        Some(Found::Container {
+            name: name.to_string(),
+            dir: (!dir.is_empty()).then(|| dir.into()),
+        })
     })
 }
 
@@ -133,18 +142,36 @@ pub(super) fn refusal(found: &Found) -> CtlError {
         Found::Done(dir) | Found::HalfWay(dir) => {
             (folder_with_details(dir), dir.display().to_string())
         }
-        Found::Container(name) => (
-            t!(
-                en: "This machine already has a Featherpost blog, in the container {name}",
-                vi: "Máy này đã có blog Featherpost, trong container {name}"
-            ),
+        Found::Container { name, dir: None } => (
+            in_container(name),
             t!(en: "<its folder>", vi: "<thư mục của blog>"),
         ),
+        Found::Container {
+            name,
+            dir: Some(dir),
+        } => {
+            let shown = dir.display().to_string();
+            let what = in_container(&format!("{name} ({shown})"));
+            if let Ok(Some(Found::HalfWay(_))) = in_folders(std::slice::from_ref(dir)) {
+                return CtlError::Usage(t!(
+                    en: "{what}, from an init that did not finish. `fpostctl init --dir {shown}` continues it. For a second blog, name another folder: `fpostctl init --dir <folder>`",
+                    vi: "{what}, từ một lần cài chưa xong. Chạy `fpostctl init --dir {shown}` để làm tiếp. Muốn có blog thứ hai, hãy ghi rõ thư mục khác: `fpostctl init --dir <thư mục>`"
+                ));
+            }
+            (what, shown)
+        }
     };
     CtlError::Usage(t!(
         en: "{what}. Use `fpostctl status`, `fpostctl update`, `fpostctl change-host`, `fpostctl config check` or `fpostctl restart`, with `--dir {dir}`. For a second blog, name another folder: `fpostctl init --dir <folder>`",
         vi: "{what}. Hãy dùng `fpostctl status`, `fpostctl update`, `fpostctl change-host`, `fpostctl config check` hoặc `fpostctl restart`, kèm `--dir {dir}`. Muốn có blog thứ hai, hãy ghi rõ thư mục khác: `fpostctl init --dir <thư mục>`"
     ))
+}
+
+fn in_container(name: &str) -> String {
+    t!(
+        en: "This machine already has a Featherpost blog, in the container {name}",
+        vi: "Máy này đã có blog Featherpost, trong container {name}"
+    )
 }
 
 /// The folder of a finished deployment, with its version, mode and proxy when known.

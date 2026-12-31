@@ -1,6 +1,6 @@
 //! `init`: the guided set-up of a new deployment. It saves its progress after each step, so a
 //! run that stopped half-way can continue, and it never replaces an existing `.env` value
-//! (above all `SESSION_SECRET`) or touches the data folder's content.
+//! that was not asked for (above all `SESSION_SECRET`) or touches the data folder's content.
 
 pub(crate) mod ask;
 mod docker_setup;

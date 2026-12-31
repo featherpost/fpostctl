@@ -102,12 +102,12 @@ fn check_ports(ctx: &mut Ctx) -> Result<()> {
     let first = busy[0];
     Err(CtlError::Failed(match busy.get(1) {
         None => t!(
-            en: "port {first} already in use: the bundled Caddy needs 80 and 443. Stop the program that uses it, or choose the proxy `None` and keep your own reverse proxy",
-            vi: "cổng {first} đang có chương trình khác dùng: Caddy kèm sẵn cần cổng 80 và 443. Hãy tắt chương trình đó, hoặc chọn `Tùy chỉnh` rồi `Không dùng Caddy` để giữ reverse proxy của bạn"
+            en: "port {first} already in use: the bundled Caddy needs 80 and 443. Stop the program that uses it, then run `fpostctl init` again. If it is your own reverse proxy and you want to keep it, run `fpostctl init` again and choose `Start over`, then `Custom`, then `None` for the reverse proxy",
+            vi: "cổng {first} đang có chương trình khác dùng: Caddy kèm sẵn cần cổng 80 và 443. Hãy tắt chương trình đó rồi chạy lại `fpostctl init`. Nếu đó là reverse proxy của bạn và bạn muốn giữ nó, hãy chạy lại `fpostctl init` rồi chọn `Làm lại từ đầu`, `Tùy chỉnh`, và `Không dùng Caddy` ở câu hỏi về reverse proxy"
         ),
         Some(second) => t!(
-            en: "port {first} and {second} already in use: the bundled Caddy needs 80 and 443. Stop the program that uses them, or choose the proxy `None` and keep your own reverse proxy",
-            vi: "cổng {first} và {second} đang có chương trình khác dùng: Caddy kèm sẵn cần cổng 80 và 443. Hãy tắt chương trình đó, hoặc chọn `Tùy chỉnh` rồi `Không dùng Caddy` để giữ reverse proxy của bạn"
+            en: "port {first} and {second} already in use: the bundled Caddy needs 80 and 443. Stop the program that uses them, then run `fpostctl init` again. If it is your own reverse proxy and you want to keep it, run `fpostctl init` again and choose `Start over`, then `Custom`, then `None` for the reverse proxy",
+            vi: "cổng {first} và {second} đang có chương trình khác dùng: Caddy kèm sẵn cần cổng 80 và 443. Hãy tắt chương trình đó rồi chạy lại `fpostctl init`. Nếu đó là reverse proxy của bạn và bạn muốn giữ nó, hãy chạy lại `fpostctl init` rồi chọn `Làm lại từ đầu`, `Tùy chỉnh`, và `Không dùng Caddy` ở câu hỏi về reverse proxy"
         ),
     }))
 }

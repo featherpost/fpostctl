@@ -170,7 +170,7 @@ impl<'a> Compose<'a> {
                     return Ok(());
                 }
                 Health::Unhealthy => {
-                    break t!(en: "{service} is unhealthy", vi: "{service} chạy không tốt");
+                    break t!(en: "{service} is unhealthy", vi: "{service} đang gặp lỗi");
                 }
                 Health::Stopped => {
                     break t!(en: "{service} stopped", vi: "{service} đã dừng");
@@ -531,7 +531,7 @@ mod tests {
         // Callers show the first line as the reason.
         assert_eq!(
             err.to_string(),
-            "featherpost chạy không tốt. 30 dòng log cuối:\ndb locked"
+            "featherpost đang gặp lỗi. 30 dòng log cuối:\ndb locked"
         );
     }
 }

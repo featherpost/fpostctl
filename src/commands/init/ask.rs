@@ -1,8 +1,9 @@
 //! Step 1 of `init`: the questions, their checks and their defaults.
 
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
-use crate::commands::{Ask, Ctx};
+use crate::commands::{Ask, Ctx, Validate};
 use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
 use crate::runner::{Runner, cmd};
@@ -13,6 +14,9 @@ use crate::templates::{
 };
 use crate::types::{DeployMode, Proxy};
 use crate::ui::Ui;
+
+/// The address in `.env.example`: it belongs to nobody, so it is never offered.
+const SAMPLE_EMAIL: &str = "you@example.com";
 
 /// The host name in a typed or pasted address: `https://Blog.Example/` gives `blog.example`.
 /// A port or a user name stays, so that [`valid_host`] refuses it.
@@ -34,16 +38,30 @@ pub(crate) fn valid_host(s: &str) -> std::result::Result<(), String> {
         && h.contains('.')
         && h.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-'))
+        && !h.contains("..")
         && !h.starts_with(['.', '-'])
         && !h.ends_with(['.', '-']);
     if ok {
         Ok(())
     } else {
         Err(t!(
-            en: "enter a lowercase host name like blog.example.com, without scheme, port or path",
-            vi: "nhập tên miền viết thường, không dấu, như blog.example.com, không kèm http://, cổng hay đường dẫn"
+            en: "enter a host name like blog.example.com, with no port, no user name and no accents (capitals and a pasted https:// are fine)",
+            vi: "nhập tên miền như blog.example.com, không dấu, không kèm cổng hay tên người dùng (chữ hoa và https:// dán kèm đều được)"
         ))
     }
+}
+
+/// [`valid_host`] for a Quick set-up, which needs a name: an IP address is refused.
+pub(super) fn valid_domain(s: &str) -> std::result::Result<(), String> {
+    let h = normalise_host(s);
+    let bare = h.trim_matches(['[', ']']);
+    if bare.parse::<IpAddr>().is_ok() || h.parse::<SocketAddr>().is_ok() {
+        return Err(t!(
+            en: "this is an IP address, but a domain name is needed, because HTTPS is set up for a name: enter one like blog.example.com",
+            vi: "đây là địa chỉ IP, nhưng cần có tên miền vì HTTPS được cấp cho tên miền: hãy nhập tên miền như blog.example.com"
+        ));
+    }
+    valid_host(s)
 }
 
 fn valid_email(e: &str) -> std::result::Result<(), String> {
@@ -76,12 +94,14 @@ pub(super) fn valid_data_path(p: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// The usage error for an answer that differs from the existing `.env`.
+/// The usage error for an answer that differs from the existing `.env`. Host names are
+/// compared as [`normalise_host`] writes them.
 fn agree(env: Option<&EnvFile>, key: &str, answer: &str) -> Result<()> {
+    let same = |v: &str| v == answer || (key.ends_with("_HOST") && normalise_host(v) == answer);
     match env.and_then(|e| e.get(key)).filter(|v| !v.is_empty()) {
-        Some(v) if v != answer => Err(CtlError::Usage(t!(
+        Some(v) if !same(&v) => Err(CtlError::Usage(t!(
             en: "the existing .env says {key}={v}; changing it is `fpostctl change-host` (not available yet). Edit .env by hand or answer the same.",
-            vi: ".env đang có ghi {key}={v}; để đổi thì dùng `fpostctl change-host` (chưa có). Hãy tự sửa .env hoặc trả lời giống như vậy."
+            vi: "Tệp .env đang ghi {key}={v}; để đổi thì dùng `fpostctl change-host` (chưa có). Hãy tự sửa .env hoặc trả lời giống như vậy."
         ))),
         _ => Ok(()),
     }
@@ -102,14 +122,28 @@ fn default_for(env: Option<&EnvFile>, key: &str, old: Option<&str>) -> Option<St
         .or_else(|| old.map(str::to_string))
 }
 
+/// The default of the email question, never the sample of `.env.example`.
+fn default_email(env: Option<&EnvFile>, prev: Option<&InitAnswers>) -> Option<String> {
+    let real = |e: &String| !e.is_empty() && e != SAMPLE_EMAIL;
+    env.and_then(|e| e.get("ACME_EMAIL"))
+        .filter(real)
+        .or_else(|| prev?.acme_email.clone().filter(real))
+}
+
 /// The data folder when nobody names another: `data` in the deployment folder.
 fn data_in(dir: &Path) -> Result<String> {
     Ok(std::path::absolute(dir)?.join("data").display().to_string())
 }
 
 /// Asks for a host name; any pasted address of it will do.
-fn ask_host(ui: &mut Ui, ask: &mut dyn Ask, prompt: &str, default: Option<&str>) -> Result<String> {
-    Ok(normalise_host(&ask.text(ui, prompt, default, valid_host)?))
+fn ask_host(
+    ui: &mut Ui,
+    ask: &mut dyn Ask,
+    prompt: &str,
+    default: Option<&str>,
+    validate: Validate,
+) -> Result<String> {
+    Ok(normalise_host(&ask.text(ui, prompt, default, validate)?))
 }
 
 /// Step 1 of a Quick set-up: only the domain and the email. The rest is one host name, the
@@ -123,6 +157,13 @@ pub(super) fn ask_quick(
     let env = existing_env(ctx)?;
     let env = env.as_ref();
     let mode = DeployMode::Single;
+    if env.and_then(|e| e.get("DEPLOY_MODE")).as_deref() == Some(DeployMode::Split.as_str()) {
+        let dir = ctx.dir.display();
+        return Err(CtlError::Usage(t!(
+            en: "{dir} is already set up for three domains, and Quick uses only one. Nothing was changed. To keep the three domains, run `fpostctl init` again and choose `Custom`",
+            vi: "{dir} đã được thiết lập cho 3 tên miền, còn kiểu Nhanh chỉ dùng 1. Chưa có gì thay đổi. Muốn giữ 3 tên miền, hãy chạy lại `fpostctl init` rồi chọn `Tùy chỉnh`"
+        )));
+    }
     agree(env, "DEPLOY_MODE", mode.as_str())?;
     let data_path = data_in(&ctx.dir)?;
     let ui = &mut *ctx.ui;
@@ -135,17 +176,13 @@ pub(super) fn ask_quick(
         ask,
         &t!(en: "Your blog's domain", vi: "Tên miền của blog"),
         default_for(env, "PUBLIC_HOST", prev.map(|p| p.public_host.as_str())).as_deref(),
+        valid_domain,
     )?;
     agree(env, "PUBLIC_HOST", &public_host)?;
     let acme_email = ask.text(
         ui,
         &t!(en: "Email for HTTPS notices", vi: "Email nhận thông báo về HTTPS"),
-        default_for(
-            env,
-            "ACME_EMAIL",
-            prev.and_then(|p| p.acme_email.as_deref()),
-        )
-        .as_deref(),
+        default_email(env, prev).as_deref(),
         valid_email,
     )?;
     Ok(InitAnswers {
@@ -202,6 +239,7 @@ pub(super) fn ask_answers(
         ask,
         &t!(en: "Public host name (the blog)", vi: "Tên miền của blog"),
         default("PUBLIC_HOST", prev.map(|p| p.public_host.as_str())).as_deref(),
+        valid_host,
     )?;
     agree(env, "PUBLIC_HOST", &public)?;
     let (mut admin, mut pages) = (None, None);
@@ -223,7 +261,7 @@ pub(super) fn ask_answers(
         ] {
             let old = default(key, old);
             let host = loop {
-                let h = ask_host(ui, ask, &prompt, old.as_deref())?;
+                let h = ask_host(ui, ask, &prompt, old.as_deref(), valid_host)?;
                 agree(env, key, &h)?;
                 if taken.contains(&h) {
                     ui.warn(&t!(
@@ -238,7 +276,7 @@ pub(super) fn ask_answers(
             *slot = Some(host);
         }
     }
-    // The message about busy ports names the second label.
+    // The message about busy ports names the second label, and others of `init`.
     let labels = [
         t!(
             en: "Bundled Caddy: automatic HTTPS, needs ports 80 and 443",
@@ -264,7 +302,7 @@ pub(super) fn ask_answers(
                 en: "Email for Let's Encrypt notices (ACME_EMAIL)",
                 vi: "Email nhận thông báo về HTTPS"
             ),
-            default("ACME_EMAIL", prev.and_then(|p| p.acme_email.as_deref())).as_deref(),
+            default_email(env, prev).as_deref(),
             valid_email,
         )?),
         Proxy::None => None,

@@ -1,5 +1,5 @@
 //! Tests of `init` with scripted answers and a scripted machine.
-use super::ask::{normalise_host, valid_host};
+use super::ask::{normalise_host, valid_domain, valid_host};
 use super::docker_setup::{DockerState, ScriptFile, detect, pretty_name};
 use super::existing::{Found, Search, in_docker, in_folders, sudo_home};
 use super::*;
@@ -1759,6 +1759,7 @@ fn pasted_addresses_become_host_names() {
         // The Kelvin sign, which lowercases to an ASCII k.
         "\u{212a}ei.example",
         "ftp://blog.example",
+        "blog..example",
         "blog",
         "https://",
         "",
@@ -1838,12 +1839,19 @@ fn quick_over_an_existing_split_env_is_refused_without_changes() {
     let mut s = script(&["Quick"]);
     let m = refused(go(&dir, &r, false, &mut s).0);
     assert!(
-        m.contains("DEPLOY_MODE=split") && m.contains("change-host"),
+        m.contains("set up for three domains")
+            && m.contains("run `fpostctl init` again and choose `Custom`"),
+        "{m}"
+    );
+    assert_eq!(r.calls()[3..], [PS]);
+    crate::i18n::set(Lang::Vi);
+    let m = refused(go(&dir, &r, false, &mut script(&["Nhanh"])).0);
+    assert!(
+        m.contains("3 tên miền") && m.contains("chạy lại `fpostctl init` rồi chọn `Tùy chỉnh`"),
         "{m}"
     );
     assert_eq!(std::fs::read_to_string(dir.join(".env")).unwrap(), env);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-    assert_eq!(r.calls()[3..], [PS]);
 }
 
 #[test]
@@ -1999,5 +2007,197 @@ fn custom_speaks_vietnamese() {
     assert_eq!(
         env_of(&dir).get("TRUSTED_PROXIES").as_deref(),
         Some("10.0.0.2")
+    );
+}
+
+#[test]
+fn the_typed_email_replaces_the_one_in_env() {
+    let quick: &[&str] = &["Quick", "", "new@blog.example"];
+    let custom: &[&str] = &[
+        "Custom",
+        "Single",
+        "",
+        "Bundled Caddy",
+        "new@blog.example",
+        "Its own",
+        "",
+    ];
+    for answers in [quick, custom] {
+        let (_t, dir) = tempdir();
+        std::fs::write(
+            dir.join(".env"),
+            "DEPLOY_MODE=single\nPUBLIC_HOST=blog.example\nACME_EMAIL=old@blog.example\n",
+        )
+        .unwrap();
+        let r = machine(&dir, &["v0.4.2"]);
+        let mut s = script(answers);
+        let (res, cap) = go(&dir, &r, false, &mut s);
+        res.unwrap();
+        let email = s.asked.iter().find(|(p, _)| p.contains("Email")).unwrap();
+        assert_eq!(email.1.as_deref(), Some("old@blog.example"));
+        assert_eq!(
+            env_of(&dir).get("ACME_EMAIL").as_deref(),
+            Some("new@blog.example")
+        );
+        assert!(!cap.out().contains("ACME_EMAIL kept"), "{}", cap.out());
+    }
+}
+
+#[test]
+fn the_sample_email_is_never_offered() {
+    let quick: &[&str] = &["Quick", "", "me@blog.example"];
+    let custom: &[&str] = &[
+        "Custom",
+        "Single",
+        "",
+        "Bundled Caddy",
+        "me@blog.example",
+        "Its own",
+        "",
+    ];
+    for answers in [quick, custom] {
+        let (_t, dir) = tempdir();
+        std::fs::write(
+            dir.join(".env"),
+            "DEPLOY_MODE=single\nPUBLIC_HOST=blog.example\nACME_EMAIL=you@example.com\n",
+        )
+        .unwrap();
+        let r = machine(&dir, &["v0.4.2"]);
+        let mut s = script(answers);
+        go(&dir, &r, false, &mut s).0.unwrap();
+        let email = s.asked.iter().find(|(p, _)| p.contains("Email")).unwrap();
+        assert_eq!(email.1, None);
+        assert_eq!(
+            env_of(&dir).get("ACME_EMAIL").as_deref(),
+            Some("me@blog.example")
+        );
+    }
+    assert!(ENV_EXAMPLE.contains("\nACME_EMAIL=you@example.com\n"));
+}
+
+#[test]
+fn quick_needs_a_name_and_custom_takes_an_ip_address() {
+    for ip in [
+        "203.0.113.7",
+        "http://203.0.113.7/",
+        "203.0.113.7:8080",
+        "2001:db8::7",
+        "http://[2001:db8::7]/",
+        "[2001:db8::7]:443",
+    ] {
+        let said = valid_domain(ip).unwrap_err();
+        assert!(said.contains("a domain name is needed"), "{ip}: {said}");
+    }
+    assert_eq!(valid_domain("https://Blog.Example/"), Ok(()));
+    assert!(valid_domain("blog..example").is_err());
+    assert_eq!(valid_host("203.0.113.7"), Ok(()));
+    crate::i18n::set(Lang::Vi);
+    let said = valid_domain("203.0.113.7").unwrap_err();
+    assert!(said.contains("cần có tên miền"), "{said}");
+}
+
+#[test]
+#[should_panic(expected = "a domain name is needed")]
+fn quick_refuses_an_ip_address_at_its_question() {
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    let _ = go(&dir, &r, false, &mut script(&["Quick", "203.0.113.7"]));
+}
+
+#[test]
+fn hosts_in_env_are_compared_without_their_spelling() {
+    let (_t, dir) = tempdir();
+    std::fs::write(
+        dir.join(".env"),
+        "DEPLOY_MODE=split\nPUBLIC_HOST=Blog.Example\nADMIN_HOST=https://admin.example/\n",
+    )
+    .unwrap();
+    let r = machine(&dir, &["v0.4.2"]);
+    let mut answers = SPLIT_CADDY.to_vec();
+    answers[2] = "";
+    answers[3] = "";
+    let (res, cap) = go(&dir, &r, false, &mut script(&answers));
+    res.unwrap();
+    // The server takes only the plain form.
+    let env = env_of(&dir);
+    assert_eq!(env.get("PUBLIC_HOST").as_deref(), Some("blog.example"));
+    assert_eq!(env.get("ADMIN_HOST").as_deref(), Some("admin.example"));
+    assert!(!cap.out().contains("_HOST kept"), "{}", cap.out());
+}
+
+#[test]
+fn a_host_changed_in_env_since_the_answers_is_kept() {
+    let (_t, dir) = tempdir();
+    stopped_at(&dir, 2);
+    std::fs::write(dir.join(".env"), "PUBLIC_HOST=old.example\n").unwrap();
+    let r = machine(&dir, &["v0.4.2"]);
+    let (res, cap) = go(&dir, &r, false, &mut script(&["Continue"]));
+    res.unwrap();
+    assert_eq!(
+        env_of(&dir).get("PUBLIC_HOST").as_deref(),
+        Some("old.example")
+    );
+    assert!(cap.out().contains("PUBLIC_HOST kept"), "{}", cap.out());
+}
+
+#[test]
+fn the_way_out_of_busy_ports_names_labels_that_are_there() {
+    const BUSY: &str = "LISTEN 0 511 0.0.0.0:80 0.0.0.0:*\nLISTEN 0 511 [::]:443 [::]:*\n";
+    let english: (&[&str], &[&str]) = (
+        QUICK,
+        &[
+            "Start over",
+            "Custom",
+            "Single",
+            "",
+            "None",
+            "On this server",
+            "Its own",
+            "",
+        ],
+    );
+    let vietnamese: (&[&str], &[&str]) = (
+        &["Nhanh", "blog.example", "me@blog.example"],
+        &[
+            "Làm lại từ đầu",
+            "Tùy chỉnh",
+            "Dùng chung",
+            "",
+            "Không dùng Caddy",
+            "Trên máy chủ này",
+            "Network riêng",
+            "",
+        ],
+    );
+    for (lang, (first, way_out)) in [(Lang::En, english), (Lang::Vi, vietnamese)] {
+        crate::i18n::set(lang);
+        for ss in [BUSY, BUSY.lines().next().unwrap()] {
+            let (_t, dir) = tempdir();
+            let r = base(&dir, &["v0.4.2"]);
+            r.on("ss -ltnH", ok(ss));
+            let m = failure(go(&dir, &r, false, &mut script(first)).0);
+            assert!(m.contains("`fpostctl init`"), "{m}");
+            let mut rest = m.as_str();
+            for label in [way_out[0], way_out[1], way_out[4]] {
+                let quoted = format!("`{label}`");
+                rest = rest.split_once(&quoted).unwrap_or_else(|| panic!("{m}")).1;
+            }
+            go(&dir, &r, false, &mut script(way_out)).0.unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_wrong_host_name_is_explained() {
+    let said = valid_host("me@blog.example").unwrap_err();
+    for word in ["no port", "no user name", "no accents", "https:// are fine"] {
+        assert!(said.contains(word), "{word}: {said}");
+    }
+    assert!(!said.contains("lowercase"), "{said}");
+    crate::i18n::set(Lang::Vi);
+    let said = valid_host("me@blog.example").unwrap_err();
+    assert!(
+        said.contains("không dấu") && !said.contains("viết thường"),
+        "{said}"
     );
 }

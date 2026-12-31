@@ -1,6 +1,6 @@
 //! Steps 4 and 5 of `init`: `.env`, the template files and the data folder.
 
-use super::ask::valid_data_path;
+use super::ask::{normalise_host, valid_data_path};
 use crate::commands::{Ctx, data_path};
 use crate::envfile::{EnvFile, write_private};
 use crate::error::{CtlError, Result};
@@ -53,8 +53,20 @@ fn new_secret() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Step 4: `.env` and the template files. A `.env` already there keeps every value; only
-/// the version is replaced and missing keys are added.
+/// Whether an answer replaces `old`, the value in an existing `.env`: the email was just
+/// asked for, and a host name may be written in another way there (`https://Blog.Example`),
+/// which the server does not take.
+fn replaces(key: &str, old: &str, answer: &str) -> bool {
+    match key {
+        "ACME_EMAIL" => !answer.is_empty(),
+        "PUBLIC_HOST" | "ADMIN_HOST" | "PAGES_HOST" => normalise_host(old) == answer,
+        _ => false,
+    }
+}
+
+/// Step 4: `.env` and the template files. A `.env` already there keeps its values, except
+/// those the answers replace (see [`replaces`], and `TRUSTED_PROXIES`) and the version;
+/// missing keys are added.
 pub(super) fn write_files(ctx: &mut Ctx, a: &InitAnswers, version: &str, tag: &str) -> Result<()> {
     let step = ctx.ui.step_start(&t!(
         en: "Writing the deployment files",
@@ -80,7 +92,7 @@ pub(super) fn write_files(ctx: &mut Ctx, a: &InitAnswers, version: &str, tag: &s
     let mut kept = Vec::new();
     for (key, value) in answer_values(a) {
         match env.get(key).filter(|v| !v.is_empty()) {
-            Some(old) if !fresh => {
+            Some(old) if !fresh && !replaces(key, &old, &value) => {
                 if old != value && !value.is_empty() {
                     kept.push(t!(
                         en: "{key} kept as `{old}` (from the existing .env)",

@@ -695,7 +695,11 @@ fn init_start_over_cannot_change_mode_or_hosts() {
         match res {
             Err(CtlError::Usage(m)) => {
                 assert!(m.contains(&format!("the existing .env says {said}")), "{m}");
-                assert!(m.contains("change-host"), "{m}");
+                assert!(
+                    m.contains("then change it with `fpostctl change-host`"),
+                    "{m}"
+                );
+                assert!(!m.contains("not available"), "{m}");
             }
             other => panic!("unexpected: {other:?}"),
         }

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use crate::VERSION;
-use crate::types::Channel;
+use crate::types::{Channel, DeployMode};
 
 #[derive(Parser, Debug)]
 #[command(name = "fpostctl", version = VERSION)]
@@ -46,6 +46,31 @@ pub enum Command {
     /// Check the configuration.
     #[command(subcommand)]
     Config(ConfigCmd),
+    /// Give the blog other addresses, or move it between one address and three. Without flags
+    /// it asks; an address that is not given stays as it is.
+    ChangeHost {
+        /// split: blog, admin and HTML pages on three host names; single: all on one.
+        #[arg(long, value_enum)]
+        mode: Option<DeployMode>,
+        /// The blog's host name, such as blog.example.com.
+        #[arg(long, value_name = "HOST")]
+        public_host: Option<String>,
+        /// The admin's host name (split mode).
+        #[arg(long, value_name = "HOST")]
+        admin_host: Option<String>,
+        /// The host name of the HTML pages (split mode).
+        #[arg(long, value_name = "HOST")]
+        pages_host: Option<String>,
+        /// Do not wait until the new names point to this machine.
+        #[arg(long)]
+        skip_dns_check: bool,
+        /// Go on when a change of mode leaves your edits in the Caddyfile unused.
+        #[arg(long)]
+        replace_caddyfile: bool,
+        /// Stop redirecting the old addresses, and forget them. Alone, it changes nothing else.
+        #[arg(long)]
+        forget_redirects: bool,
+    },
     /// Move the server to a newer version (`upgrade` is for fpostctl itself).
     Update {
         /// Only look for an update (exit 10 when there is one).

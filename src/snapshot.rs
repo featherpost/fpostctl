@@ -170,7 +170,7 @@ fn size_of(path: &Path) -> u64 {
 }
 
 /// Create the folder `path` (and its missing parents) readable by its owner only.
-fn private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
+pub(crate) fn private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new()
         .recursive(recursive)
@@ -208,7 +208,7 @@ fn inside(raw: &str) -> Option<PathBuf> {
 }
 
 /// The Caddyfile the Compose file mounts with this `.env`.
-fn caddyfile_in(env: &EnvFile) -> String {
+pub(crate) fn caddyfile_in(env: &EnvFile) -> String {
     env.get("CADDYFILE")
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "./Caddyfile.split".into())

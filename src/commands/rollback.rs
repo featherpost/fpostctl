@@ -47,6 +47,7 @@ pub(crate) fn taken_at(name: &str) -> String {
 
 fn restore_last_with(ctx: &mut Ctx, auto: bool, confirm: &mut Confirm) -> Result<Option<String>> {
     let file = state::require(&ctx.dir)?;
+    state::refuse_unfinished_change(&ctx.dir)?;
     let st = file
         .state
         .clone()

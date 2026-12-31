@@ -11,6 +11,7 @@ use crate::runner::Runner;
 use crate::types::{DeployMode, Proxy};
 use crate::ui::Ui;
 
+pub mod change_host;
 pub mod config;
 pub mod init;
 pub mod menu;

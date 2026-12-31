@@ -120,6 +120,22 @@ mod tests {
         );
         assert_eq!(cap.out(), "");
         assert_eq!(
+            remote_args(&s(&[
+                "change-host",
+                "--host",
+                "h",
+                "--public-host",
+                "a.test",
+                "--admin-host=b.test"
+            ])),
+            [
+                "'change-host'",
+                "'--public-host'",
+                "'a.test'",
+                "'--admin-host=b.test'"
+            ]
+        );
+        assert_eq!(
             remote_args(&s(&["--host=x", "run", "--", "--host", "it's"])),
             ["'run'", "'--'", "'--host'", "'it'\\''s'"]
         );

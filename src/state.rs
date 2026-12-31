@@ -12,6 +12,10 @@ use crate::types::{Channel, DeployMode, Proxy};
 /// The file name inside the deployment folder.
 pub const FILE_NAME: &str = "fpostctl.toml";
 
+/// The folder with the files from before a change of address, there from just before the first
+/// file is written until the change is finished or undone.
+pub const CHANGE_DIR: &str = ".change-host";
+
 fn default_keep_snapshots() -> u32 {
     5
 }
@@ -127,6 +131,18 @@ pub fn require(dir: &Path) -> Result<CtlFile> {
         ));
     }
     Ok(file)
+}
+
+/// A usage error while a change of address is unfinished: its files are half old and half new,
+/// and `change-host` puts back the old ones.
+pub fn refuse_unfinished_change(dir: &Path) -> Result<()> {
+    if !dir.join(CHANGE_DIR).exists() {
+        return Ok(());
+    }
+    Err(CtlError::Usage(t!(
+        en: "a change of the blog's address did not finish: run `fpostctl change-host` first, it puts the old addresses back",
+        vi: "lần đổi tên miền trước chưa xong: hãy chạy `fpostctl change-host` trước, lệnh này đưa lại các địa chỉ cũ"
+    )))
 }
 
 #[cfg(test)]

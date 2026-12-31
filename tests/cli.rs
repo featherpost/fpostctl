@@ -112,6 +112,41 @@ fn update_check_and_to_parse() {
 }
 
 #[test]
+fn change_host_parses() {
+    let args = [
+        "change-host",
+        "--mode",
+        "split",
+        "--public-host",
+        "a.test",
+        "--admin-host=b.test",
+        "--pages-host",
+        "c.test",
+        "--skip-dns-check",
+        "--replace-caddyfile",
+        "--forget-redirects",
+    ];
+    match parse(&args).command {
+        Some(Command::ChangeHost {
+            mode,
+            public_host,
+            admin_host,
+            pages_host,
+            skip_dns_check,
+            replace_caddyfile,
+            forget_redirects,
+        }) => {
+            assert_eq!(mode, Some(DeployMode::Split));
+            assert_eq!(public_host.as_deref(), Some("a.test"));
+            assert_eq!(admin_host.as_deref(), Some("b.test"));
+            assert_eq!(pages_host.as_deref(), Some("c.test"));
+            assert!(skip_dns_check && replace_caddyfile && forget_redirects);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
 fn run_takes_trailing_args() {
     let cli = parse(&["run", "--", "create-admin", "--username", "a"]);
     match cli.command {

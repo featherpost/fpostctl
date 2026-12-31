@@ -304,6 +304,7 @@ pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
         }
         return Ok(());
     }
+    state::refuse_unfinished_change(&ctx.dir)?;
     if file.proxy == Proxy::Caddy {
         return Err(CtlError::Usage(
             "the bundled Caddy reaches the app inside Docker and is published on 80 and 443; \
@@ -553,6 +554,7 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
         }
         return Ok(());
     }
+    state::refuse_unfinished_change(&ctx.dir)?;
     let new = domain
         .map(|d| env.portfolio_host(d, file.mode).map_err(CtlError::Usage))
         .transpose()?;

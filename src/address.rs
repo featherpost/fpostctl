@@ -235,6 +235,47 @@ fn rules(role: OldRole, to: &Targets) -> Vec<String> {
     }
 }
 
+/// The redirects from the `old` names as pairs of addresses (`https://a.test/p/*` to
+/// `https://pages.test/*`), for a proxy that fpostctl does not write.
+pub fn redirects_by_hand(now: &Addresses, old: &[OldAddress]) -> Result<Vec<(String, String)>> {
+    let to = Targets::of(now)?;
+    let mut out = Vec::new();
+    for o in old {
+        let mut add = |path: &str, target: String| {
+            out.push((
+                format!("https://{}{path}", o.host),
+                format!("https://{target}"),
+            ));
+        };
+        match (o.role, &to) {
+            (
+                OldRole::Single,
+                Targets::Split {
+                    public,
+                    admin,
+                    pages,
+                },
+            ) => {
+                add("/p/*", format!("{pages}/*"));
+                add("/admin*", format!("{admin}/admin*"));
+                if !now.is_live(&o.host) {
+                    add("/*", format!("{public}/*"));
+                }
+            }
+            (OldRole::Single | OldRole::Blog, Targets::Single { public })
+            | (OldRole::Blog, Targets::Split { public, .. }) => add("/*", format!("{public}/*")),
+            (OldRole::Admin, Targets::Split { admin, .. }) => add("/*", format!("{admin}/*")),
+            (OldRole::Admin, Targets::Single { public }) => {
+                add("/", format!("{public}/admin"));
+                add("/*", format!("{public}/*"));
+            }
+            (OldRole::Pages, Targets::Split { pages, .. }) => add("/*", format!("{pages}/*")),
+            (OldRole::Pages, Targets::Single { public }) => add("/*", format!("{public}/p/*")),
+        }
+    }
+    Ok(out)
+}
+
 /// A Caddyfile line without its comment.
 fn code(line: &str) -> &str {
     let line = line.trim();
@@ -487,6 +528,33 @@ mod tests {
              \tredir https://blog.test{uri} 302\n}\n\
              pages.test {\n\tredir https://blog.test/p{uri} 302\n}\n"
         );
+    }
+
+    /// The pairs for a proxy of one's own say what the Caddyfile does.
+    #[test]
+    fn redirects_by_hand_match_the_caddyfile() {
+        let every = [
+            old("one.test", OldRole::Single),
+            old("b.test", OldRole::Blog),
+            old("a.test", OldRole::Admin),
+            old("p.test", OldRole::Pages),
+        ];
+        for now in [three(), single("blog.test")] {
+            let pairs = redirects_by_hand(&now, &every).unwrap();
+            let caddyfile = written(&render(&now, &every));
+            assert_eq!(caddyfile.matches("redir ").count(), pairs.len());
+            for (_, to) in &pairs {
+                let to = match to.strip_suffix("/admin*").or(to.strip_suffix("/*")) {
+                    Some(start) => format!("redir https://{}{{uri}} 302", &start[8..]),
+                    None => format!("redir / {to} 302"),
+                };
+                let to = to.replace("redir https://admin.test", "https://admin.test");
+                assert!(caddyfile.contains(&to), "{to}: {caddyfile}");
+            }
+        }
+        // The rest of a name that is still the blog's stays there.
+        let pairs = redirects_by_hand(&three(), &[old("blog.test", OldRole::Single)]).unwrap();
+        assert_eq!(pairs.len(), 2);
     }
 
     #[test]

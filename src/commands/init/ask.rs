@@ -100,8 +100,8 @@ fn agree(env: Option<&EnvFile>, key: &str, answer: &str) -> Result<()> {
     let same = |v: &str| v == answer || (key.ends_with("_HOST") && normalise_host(v) == answer);
     match env.and_then(|e| e.get(key)).filter(|v| !v.is_empty()) {
         Some(v) if !same(&v) => Err(CtlError::Usage(t!(
-            en: "the existing .env says {key}={v}; changing it is `fpostctl change-host` (not available yet). Edit .env by hand or answer the same.",
-            vi: "Tệp .env đang ghi {key}={v}; để đổi thì dùng `fpostctl change-host` (chưa có). Hãy tự sửa .env hoặc trả lời giống như vậy."
+            en: "the existing .env says {key}={v}, and init does not change it. Answer the same to finish the installation, then change it with `fpostctl change-host`.",
+            vi: "Tệp .env đang ghi {key}={v}, và init không đổi giá trị này. Hãy trả lời giống như vậy để cài xong, rồi đổi bằng `fpostctl change-host`."
         ))),
         _ => Ok(()),
     }
@@ -136,7 +136,7 @@ fn data_in(dir: &Path) -> Result<String> {
 }
 
 /// Asks for a host name; any pasted address of it will do.
-fn ask_host(
+pub(crate) fn ask_host(
     ui: &mut Ui,
     ask: &mut dyn Ask,
     prompt: &str,

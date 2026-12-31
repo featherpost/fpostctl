@@ -129,6 +129,7 @@ These match `fpostctl --help`.
 | `config check` | Check `.env` and the Compose file. |
 | `config publish [IP:PORT ...]` | Without the bundled Caddy: show, or replace, the addresses the app is published on besides `127.0.0.1:3000`; `--none` keeps `127.0.0.1:3000` only. Starts a new app container. |
 | `config portfolio [DOMAIN]` | Show, or set, the portfolio's own domain (`PORTFOLIO_HOST` in `.env`). Split mode needs it to publish the page; in single mode the page is the blog's `/portfolio` without it. `--none` takes it away after asking. Starts a new app container, and a new Caddy when it is the bundled one, then says which DNS record and proxy settings are left to make. Needs a server that has it. |
+| `change-host` | Give the blog other host names, or move it between one address and three (`--mode split\|single`, `--public-host`, `--admin-host`, `--pages-host`; it asks when none is given). `--skip-dns-check` does not wait for DNS; `--replace-caddyfile` goes on when your edits in the Caddyfile would no longer apply; `--forget-redirects` stops redirecting the old addresses. See [Change the blog's address](#change-the-blogs-address). |
 | `update` | Move the server to a newer version. `--check` only looks (exit 10 when there is one); `--to <VERSION>` picks a version; `--channel stable\|rc` picks the release channel; `--image <REPOSITORY:TAG>` uses another image (refused while the Compose file does not read `FEATHERPOST_IMAGE`; an image built on this machine is used when it cannot be pulled). `versions` and `update --check` do not compare such an image with the releases; `update --to <VERSION>` goes back to an official one. |
 | `upgrade` | Replace `fpostctl` itself with a newer release; the server stays as it is. `--check` only looks (exit 10 when there is one); `--channel stable\|rc` picks the release channel (default: `rc` for a pre-release, else `stable`). |
 | `rollback` | Go back to the version before the last update. |
@@ -237,6 +238,34 @@ an address of its own on the physical network, and `overlay` reaches other
 hosts. The own network of another Featherpost deployment on the machine is
 left out too.
 
+## Change the blog's address
+
+```bash
+fpostctl change-host                                   # asks
+fpostctl change-host --public-host new.example.com     # the others stay as they are
+fpostctl change-host --mode split --admin-host admin.example.com --pages-host pages.example.com
+```
+
+`change-host` shows what changes and what is left for you to do, and asks before
+it starts (`--dry-run` stops there). With the bundled Caddy it then waits until
+the new names point to this server; `--yes` does not skip that. It writes
+`.env`, `fpostctl.toml` and the Caddyfile, starts new containers and asks every
+host that points to this server for `/healthz`. If one does not answer, the old
+files and addresses come back. A host that does not point here (or is behind
+Cloudflare's proxy) cannot be checked, and gives a warning. The data is never
+touched.
+
+- Caddy redirects the old addresses to the new ones, so keep their DNS records.
+  `--forget-redirects` stops that; alone, it changes nothing else. With a proxy
+  of your own, `change-host` lists the redirects to make.
+- New names keep your edits in the Caddyfile. A change of mode uses the other
+  Caddyfile: `change-host` shows the edits that would no longer apply and asks,
+  or with `--yes` or without a terminal needs `--replace-caddyfile`. The old
+  file stays in the folder, also one that `CADDYFILE` in `.env` names.
+- If a run is cut off, `.change-host/` stays in the deployment folder, and
+  `update`, `rollback`, `restore` and the `config` commands that write refuse.
+  Run `fpostctl change-host` again: it puts the old addresses back first.
+
 ## Update and rollback
 
 `fpostctl update` does this, in order:
@@ -290,7 +319,8 @@ shells are not supported.
 
 ## What it never touches
 
-- Values in `.env`, except `FEATHERPOST_VERSION` and `FEATHERPOST_IMAGE`.
+- Values in `.env`, except `FEATHERPOST_VERSION` and `FEATHERPOST_IMAGE`, and
+  what `change-host` and `config` are asked to change.
   `rollback` and `restore <snapshot>` put back the whole `.env` saved in the
   snapshot, and say so before they start.
 - `caddy.d/` (your own proxy snippets, never put back from a snapshot either)

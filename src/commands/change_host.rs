@@ -1,0 +1,1024 @@
+//! `change-host`: gives a running blog other host names, or moves it between one name
+//! (`single`) and three (`split`). Everything is worked out before the first file is written,
+//! and when the blog does not answer afterwards, the old files come back.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+
+use super::init::ask::{ask_host, normalise_host, valid_host};
+use super::init::{FIRST_ANSWER_WAIT, finish_step};
+use super::rollback::custom_image;
+use super::{Ask, Ctx, Terminal, hosts, read_env, update, wait_for_hosts, wait_for_hosts_within};
+use crate::address::{
+    self, Addresses, OldAddress, redirects_by_hand, with_current_redirects, with_redirects,
+};
+use crate::dns::{self, DnsOutcome, NoPrompt};
+use crate::docker::{APP, Compose};
+use crate::envfile::{EnvFile, PORTFOLIO_HOST, write_private};
+use crate::error::{CtlError, Result};
+use crate::release;
+use crate::snapshot::caddyfile_in;
+use crate::state::{self, CHANGE_DIR, CtlFile};
+use crate::templates::{compose_project, diff, embedded_caddyfile, proxy_requirements};
+use crate::types::{DeployMode, Proxy};
+use crate::ui::{Mode, Ui};
+
+#[cfg(test)]
+mod tests;
+mod undo;
+
+/// The bundled proxy's Compose service.
+const CADDY: &str = "caddy";
+
+/// The command line of `change-host`.
+#[derive(Clone, Default, Debug)]
+pub struct Args {
+    pub mode: Option<DeployMode>,
+    pub public_host: Option<String>,
+    pub admin_host: Option<String>,
+    pub pages_host: Option<String>,
+    pub skip_dns_check: bool,
+    pub replace_caddyfile: bool,
+    pub forget_redirects: bool,
+}
+
+impl Args {
+    fn names_an_address(&self) -> bool {
+        self.mode.is_some()
+            || self.public_host.is_some()
+            || self.admin_host.is_some()
+            || self.pages_host.is_some()
+    }
+}
+
+/// A question to the operator; injected so tests can read and answer it.
+type Confirm<'c> = dyn FnMut(&mut Ui, &str) -> Result<bool> + 'c;
+
+/// What a change writes, worked out before anything is written.
+struct Plan {
+    before: Addresses,
+    after: Addresses,
+    env: String,
+    file: CtlFile,
+    /// The bundled Caddy's file: where, and its new text.
+    caddyfile: Option<(PathBuf, String)>,
+    /// The Caddyfile that is no longer used after a change of mode.
+    unused: Option<PathBuf>,
+    /// The files as they were read, `None` for one that is not there.
+    seen: Vec<(PathBuf, Option<Vec<u8>>)>,
+}
+
+impl Plan {
+    /// The names the blog did not have before.
+    fn new_names(&self) -> Vec<String> {
+        not_in(&self.after, &self.before)
+    }
+
+    /// The names the blog gives up.
+    fn given_up(&self) -> Vec<String> {
+        not_in(&self.before, &self.after)
+    }
+}
+
+/// The names of `a` that `b` does not have.
+fn not_in(a: &Addresses, b: &Addresses) -> Vec<String> {
+    let b = b.live();
+    a.live()
+        .into_iter()
+        .filter(|host| !b.contains(host))
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn run(ctx: &mut Ctx, a: &Args) -> Result<()> {
+    let mut terminal = Terminal;
+    let ask: Option<&mut dyn Ask> = if ctx.ui.can_prompt() {
+        Some(&mut terminal)
+    } else {
+        None
+    };
+    flow(ctx, a, ask, &mut |ui, q| ui.confirm(q, false))
+}
+
+/// `ask`: `None` when nobody can answer.
+fn flow(
+    ctx: &mut Ctx,
+    a: &Args,
+    mut ask: Option<&mut dyn Ask>,
+    confirm: &mut Confirm,
+) -> Result<()> {
+    let mut file = state::require(&ctx.dir)?;
+    if let Some(st) = &file.state
+        && let Some(pending) = &st.pending_version
+    {
+        return Err(CtlError::Usage(update::unfinished(pending, st)));
+    }
+    if undo::is_there(&ctx.dir) {
+        ctx.ui.warn(&t!(
+            en: "an earlier change of the blog's address did not finish",
+            vi: "lần đổi tên miền trước chưa xong"
+        ));
+        if ctx.dry_run {
+            ctx.ui.info(&t!(
+                en: "dry run: nothing is changed. Without --dry-run, the old addresses are put back first",
+                vi: "chạy thử: không có gì thay đổi. Khi chạy thật, các địa chỉ cũ được đưa lại trước"
+            ));
+            return Ok(());
+        }
+        continue_putting_back(ctx)?;
+        file = state::require(&ctx.dir)?;
+    }
+
+    let env = read_env(&ctx.dir)?;
+    let before = Addresses::from_env(&env, file.mode);
+    if before.public.is_empty() {
+        return Err(CtlError::Usage(t!(
+            en: ".env has no PUBLIC_HOST: run `fpostctl config check`",
+            vi: ".env không có PUBLIC_HOST: hãy chạy `fpostctl config check`"
+        )));
+    }
+    let after = if a.forget_redirects && !a.names_an_address() {
+        before.clone()
+    } else {
+        choose(ctx.ui, a, reborrow(&mut ask), &before, &env)?
+    };
+    if after == before && !a.forget_redirects {
+        nothing_to_change(ctx, &after, &file.old_addresses);
+        return Ok(());
+    }
+    ctx.ui
+        .intro(&t!(en: "Change the blog's address", vi: "Đổi địa chỉ của blog"));
+    let can_ask = ask.is_some();
+    let Some(plan) = plan(ctx, a, &file, &env, before, after, can_ask, confirm)? else {
+        nothing_changed(ctx, &file, &env);
+        return Ok(());
+    };
+    if plan.after == plan.before
+        && plan.file == file
+        && plan
+            .caddyfile
+            .as_ref()
+            .is_none_or(|(path, text)| plan.reads(path, text))
+    {
+        nothing_to_change(ctx, &plan.after, &file.old_addresses);
+        return Ok(());
+    }
+
+    show(ctx, a, &plan, &env)?;
+    if ctx.dry_run {
+        ctx.ui.info(&t!(
+            en: "dry run: nothing is changed",
+            vi: "chạy thử: không có gì thay đổi"
+        ));
+        if ctx.ui.mode == Mode::Json {
+            let mut value = result(&plan.after, &plan.file.old_addresses, false, &[]);
+            value["dry_run"] = true.into();
+            ctx.ui.json(&value);
+        }
+        return Ok(());
+    }
+    let question = t!(
+        en: "Make these changes now? The blog is offline for a short moment.",
+        vi: "Thay đổi ngay bây giờ? Blog sẽ tạm ngừng trong chốc lát."
+    );
+    if !confirm(ctx.ui, &question)? {
+        nothing_changed(ctx, &file, &env);
+        return Ok(());
+    }
+
+    // Without Docker, neither the change nor putting it back would work.
+    Compose::new(ctx.r, &ctx.dir).health(APP).map_err(|e| {
+        CtlError::Failed(t!(
+            en: "{e}\nNothing was changed",
+            vi: "{e}\nChưa có gì thay đổi"
+        ))
+    })?;
+    let new = plan.new_names();
+    if file.proxy == Proxy::Caddy && !new.is_empty() && !a.skip_dns_check {
+        let outcome = dns::wait(ctx.r, ctx.ui, reborrow(&mut ask), &new, NoPrompt::Fail)?;
+        if outcome == DnsOutcome::Quit {
+            nothing_changed(ctx, &file, &env);
+            return Ok(());
+        }
+    }
+    plan.check_unchanged(&ctx.dir)?;
+    let paths: Vec<PathBuf> = plan.seen.iter().map(|(path, _)| path.clone()).collect();
+    undo::save(&ctx.dir, &paths).map_err(|e| {
+        CtlError::Failed(t!(
+            en: "cannot save the current files in {CHANGE_DIR}: {e}. Nothing was changed",
+            vi: "không lưu được các tệp hiện tại vào {CHANGE_DIR}: {e}. Chưa có gì thay đổi"
+        ))
+    })?;
+    match switch(ctx, &plan) {
+        Ok(unknown) => finish(ctx, &plan, &unknown),
+        Err(err) => Err(undo_change(ctx, &err)),
+    }
+}
+
+/// `ask` for one call, so that it can be used again.
+fn reborrow<'a>(ask: &'a mut Option<&mut dyn Ask>) -> Option<&'a mut dyn Ask> {
+    match ask {
+        Some(ask) => Some(&mut **ask),
+        None => None,
+    }
+}
+
+/// The `--json` output.
+fn result(
+    now: &Addresses,
+    old: &[OldAddress],
+    changed: bool,
+    skipped: &[String],
+) -> serde_json::Value {
+    json!({
+        "mode": now.mode,
+        "public_host": now.public,
+        "admin_host": now.admin,
+        "pages_host": now.pages,
+        "changed": changed,
+        "old_addresses": old,
+        "skipped": skipped,
+    })
+}
+
+fn nothing_to_change(ctx: &mut Ctx, now: &Addresses, old: &[OldAddress]) {
+    if ctx.ui.mode == Mode::Json {
+        ctx.ui.json(&result(now, old, false, &[]));
+    }
+    ctx.ui.outro_ok(&t!(
+        en: "The blog has these addresses already: nothing to change",
+        vi: "Blog đã dùng đúng các địa chỉ này: không cần đổi gì"
+    ));
+}
+
+/// The operator said no, or wants to go on another time.
+fn nothing_changed(ctx: &mut Ctx, file: &CtlFile, env: &EnvFile) {
+    if ctx.ui.mode == Mode::Json {
+        let now = Addresses::from_env(env, file.mode);
+        ctx.ui.json(&result(&now, &file.old_addresses, false, &[]));
+    }
+    ctx.ui
+        .outro(&t!(en: "Nothing was changed", vi: "Chưa có gì thay đổi"));
+}
+
+/// A suggestion for the name of the admin or the pages: beside the blog's name when that has
+/// three labels or more, else below it.
+fn suggested(name: &str, public: &str) -> String {
+    let parent = match public.split_once('.') {
+        Some((_, rest)) if rest.contains('.') => rest,
+        _ => public,
+    };
+    format!("{name}.{parent}")
+}
+
+/// One host name to find out.
+struct Wanted<'a> {
+    flag: &'static str,
+    given: Option<&'a str>,
+    today: Option<&'a str>,
+    /// Offered when there is none today.
+    suggestion: Option<String>,
+    prompt: String,
+}
+
+/// The new addresses: from the flags, with today's for those that are not given, or from the
+/// answers when there are no flags.
+fn choose(
+    ui: &mut Ui,
+    a: &Args,
+    mut ask: Option<&mut dyn Ask>,
+    before: &Addresses,
+    env: &EnvFile,
+) -> Result<Addresses> {
+    let by_flags = a.names_an_address();
+    let mode = match (a.mode, reborrow(&mut ask)) {
+        (Some(mode), _) => mode,
+        (None, _) if by_flags => before.mode,
+        (None, Some(ask)) => ask_mode(ui, ask, before.mode)?,
+        (None, None) => {
+            return Err(CtlError::Usage(t!(
+                en: "without a terminal, say what to change with --mode, --public-host, --admin-host or --pages-host: an address that is not given stays as it is",
+                vi: "khi không có terminal, hãy ghi rõ cần đổi gì bằng --mode, --public-host, --admin-host hoặc --pages-host: địa chỉ nào không ghi thì giữ nguyên"
+            )));
+        }
+    };
+    if mode == DeployMode::Single {
+        for (flag, given) in [
+            ("--admin-host", &a.admin_host),
+            ("--pages-host", &a.pages_host),
+        ] {
+            if given.is_some() {
+                return Err(CtlError::Usage(t!(
+                    en: "{flag} is only for three addresses: add --mode split",
+                    vi: "{flag} chỉ dùng khi có 3 tên miền: hãy thêm --mode split"
+                )));
+            }
+        }
+    }
+
+    let mut missing = Vec::new();
+    let mut taken = Vec::new();
+    let mut find = |ui: &mut Ui, wanted: Wanted| -> Result<String> {
+        let host = one_host(ui, by_flags, reborrow(&mut ask), &wanted, &taken, env)?;
+        match &host {
+            Some(host) => taken.push(host.clone()),
+            None => missing.push(wanted.flag),
+        }
+        Ok(host.unwrap_or_default())
+    };
+    let public = find(
+        ui,
+        Wanted {
+            flag: "--public-host",
+            given: a.public_host.as_deref(),
+            today: Some(&before.public),
+            suggestion: None,
+            prompt: t!(en: "Public host name (the blog)", vi: "Tên miền của blog"),
+        },
+    )?;
+    let (mut admin, mut pages) = (None, None);
+    if mode == DeployMode::Split {
+        admin = Some(find(
+            ui,
+            Wanted {
+                flag: "--admin-host",
+                given: a.admin_host.as_deref(),
+                today: before.admin.as_deref(),
+                suggestion: Some(suggested("admin", &public)),
+                prompt: t!(en: "Admin host name", vi: "Tên miền của trang admin"),
+            },
+        )?);
+        pages = Some(find(
+            ui,
+            Wanted {
+                flag: "--pages-host",
+                given: a.pages_host.as_deref(),
+                today: before.pages.as_deref(),
+                suggestion: Some(suggested("pages", &public)),
+                prompt: t!(en: "HTML pages host name", vi: "Tên miền của các trang HTML"),
+            },
+        )?);
+    }
+    if !missing.is_empty() {
+        let list = missing.join(", ");
+        return Err(CtlError::Usage(t!(
+            en: "three addresses need names for the admin and the HTML pages too: add {list}",
+            vi: "dùng 3 tên miền thì cần cả tên cho trang admin và trang HTML: hãy thêm {list}"
+        )));
+    }
+    Ok(Addresses {
+        mode,
+        public,
+        admin,
+        pages,
+    })
+}
+
+fn ask_mode(ui: &mut Ui, ask: &mut dyn Ask, today: DeployMode) -> Result<DeployMode> {
+    let modes = [DeployMode::Split, DeployMode::Single];
+    let labels = [
+        t!(
+            en: "Three addresses: blog, admin and HTML pages apart (safer)",
+            vi: "3 tên miền: tách riêng blog, admin và trang HTML (an toàn hơn)"
+        ),
+        t!(
+            en: "One address: admin under /admin, HTML pages under /p/",
+            vi: "1 tên miền: admin ở /admin, trang HTML ở /p/"
+        ),
+    ];
+    let mut shown = Vec::new();
+    for (mode, label) in modes.iter().zip(labels) {
+        shown.push(if *mode == today {
+            t!(en: "{label} - as it is now", vi: "{label} - như hiện nay")
+        } else {
+            label
+        });
+    }
+    let question = t!(en: "How is the blog reached?", vi: "Mở blog bằng địa chỉ nào?");
+    let refs: Vec<&str> = shown.iter().map(String::as_str).collect();
+    Ok(modes[ask.choose(ui, &question, &refs)?])
+}
+
+/// A host name that differs from those `taken`; `None` when it is missing and nobody can be
+/// asked.
+fn one_host(
+    ui: &mut Ui,
+    by_flags: bool,
+    ask: Option<&mut dyn Ask>,
+    wanted: &Wanted,
+    taken: &[String],
+    env: &EnvFile,
+) -> Result<Option<String>> {
+    let flag = wanted.flag;
+    let known = match wanted.given {
+        Some(given) => {
+            valid_host(given).map_err(|e| CtlError::Usage(format!("{flag} {given}: {e}")))?;
+            Some(normalise_host(given))
+        }
+        None if by_flags => wanted.today.map(str::to_string),
+        None => None,
+    };
+    if let Some(host) = known {
+        return match clash(&host, taken, env) {
+            Some(why) => Err(CtlError::Usage(format!("{flag}: {why}"))),
+            None => Ok(Some(host)),
+        };
+    }
+    let Some(ask) = ask else { return Ok(None) };
+    let suggestion = wanted
+        .suggestion
+        .as_deref()
+        .filter(|s| clash(s, taken, env).is_none());
+    loop {
+        let default = wanted.today.or(suggestion);
+        let host = ask_host(ui, ask, &wanted.prompt, default, valid_host)?;
+        match clash(&host, taken, env) {
+            Some(why) => ui.warn(&why),
+            None => return Ok(Some(host)),
+        }
+    }
+}
+
+/// Why `host` cannot be one of the blog's names.
+fn clash(host: &str, taken: &[String], env: &EnvFile) -> Option<String> {
+    let portfolio = env.get(PORTFOLIO_HOST).unwrap_or_default();
+    if taken.iter().any(|t| t == host) {
+        Some(t!(
+            en: "{host} is already used: each host name must differ",
+            vi: "{host} đã được dùng: mỗi tên miền phải khác nhau"
+        ))
+    } else if portfolio.trim().eq_ignore_ascii_case(host) {
+        Some(t!(
+            en: "{host} is the portfolio's domain ({PORTFOLIO_HOST}): choose another name",
+            vi: "{host} đang là tên miền của portfolio ({PORTFOLIO_HOST}): hãy chọn tên khác"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Works out every file of the change; `None` when the operator keeps the edited Caddyfile.
+#[allow(clippy::too_many_arguments)]
+fn plan(
+    ctx: &mut Ctx,
+    a: &Args,
+    file: &CtlFile,
+    env: &EnvFile,
+    before: Addresses,
+    after: Addresses,
+    can_ask: bool,
+    confirm: &mut Confirm,
+) -> Result<Option<Plan>> {
+    let mut seen = Vec::new();
+    for name in [".env", "docker-compose.yml", state::FILE_NAME] {
+        seen.push((PathBuf::from(name), Some(read(&ctx.dir, Path::new(name))?)));
+    }
+    let portfolio = env.get(PORTFOLIO_HOST).filter(|h| !h.trim().is_empty());
+    let old_addresses = if a.forget_redirects {
+        Vec::new()
+    } else {
+        let portfolio = portfolio.as_deref().map(str::trim);
+        address::remember(&before, &after, &file.old_addresses, portfolio)
+    };
+    let new_file = CtlFile {
+        mode: after.mode,
+        old_addresses,
+        ..file.clone()
+    };
+
+    let mut new_env = env.clone();
+    // A line that already has the value keeps its comment and quotes.
+    let mut set = |key: &str, value: &str| {
+        if new_env.get(key).unwrap_or_default() != value {
+            new_env.set(key, value);
+        }
+    };
+    set("DEPLOY_MODE", after.mode.as_str());
+    set("PUBLIC_HOST", &after.public);
+    set("ADMIN_HOST", after.admin.as_deref().unwrap_or_default());
+    set("PAGES_HOST", after.pages.as_deref().unwrap_or_default());
+
+    let (mut caddyfile, mut unused) = (None, None);
+    if file.proxy == Proxy::Caddy {
+        let today = PathBuf::from(caddyfile_in(env));
+        let bytes = read(&ctx.dir, &today)?;
+        let text = String::from_utf8(bytes.clone()).map_err(|_| {
+            let name = today.display();
+            CtlError::Failed(t!(
+                en: "{name} is not a text file. Nothing was changed",
+                vi: "{name} không phải tệp văn bản. Chưa có gì thay đổi"
+            ))
+        })?;
+        seen.push((today.clone(), Some(bytes)));
+        let redirected = |text: &str, env: &EnvFile| {
+            with_current_redirects(text, env, after.mode, &new_file.old_addresses)
+        };
+        if before.mode == after.mode {
+            let text = redirected(&text, &new_env)?;
+            caddyfile = Some((today, text));
+        } else {
+            let mine = with_redirects(&text, &before, &[])?;
+            let (own, target) = originals(ctx, file, before.mode, after.mode);
+            let path = PathBuf::from(format!("./Caddyfile.{}", after.mode.as_str()));
+            let same_file = ctx.dir.join(&path) == ctx.dir.join(&today);
+            let new = redirected(&target, &new_env)?;
+            if mine != own && !go_on_without_edits(ctx, a, &today, &own, &mine, can_ask, confirm)? {
+                return Ok(None);
+            }
+            if !same_file {
+                let there = std::fs::read(ctx.dir.join(&path)).ok();
+                if let Some(there) = &there {
+                    show_replaced(
+                        ctx,
+                        &path,
+                        &String::from_utf8_lossy(there),
+                        &target,
+                        &before,
+                    );
+                }
+                seen.push((path.clone(), there));
+                new_env.set("CADDYFILE", &path.display().to_string());
+                unused = Some(today);
+            }
+            caddyfile = Some((path, new));
+        }
+    }
+    Ok(Some(Plan {
+        before,
+        after,
+        env: new_env.to_string(),
+        file: new_file,
+        caddyfile,
+        unused,
+        seen,
+    }))
+}
+
+fn read(dir: &Path, path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(dir.join(path)).map_err(|e| {
+        let name = path.display();
+        CtlError::Failed(t!(
+            en: "cannot read {name}: {e}. Nothing was changed",
+            vi: "không đọc được {name}: {e}. Chưa có gì thay đổi"
+        ))
+    })
+}
+
+/// The running version's Caddyfiles of both modes as they are published; those built into
+/// fpostctl when they cannot be had.
+fn originals(ctx: &mut Ctx, file: &CtlFile, from: DeployMode, to: DeployMode) -> (String, String) {
+    let own_image =
+        custom_image(&ctx.dir).is_some() || file.state.as_ref().is_some_and(|s| s.image.is_some());
+    let version = file.state.as_ref().map(|s| s.version.as_str());
+    let tag = format!("v{}", version.unwrap_or_default().trim_start_matches('v'));
+    let get = |mode: DeployMode| {
+        let path = format!("deploy/Caddyfile.{}", mode.as_str());
+        release::file_at(ctx.r, &tag, &path)
+    };
+    let why = if own_image {
+        t!(
+            en: "The blog runs an image of its own",
+            vi: "Blog đang chạy image riêng"
+        )
+    } else {
+        match get(from).and_then(|own| Ok((own, get(to)?))) {
+            Ok(both) => return both,
+            Err(e) => e.to_string(),
+        }
+    };
+    ctx.ui.info(&t!(
+        en: "{why}: using the Caddyfile built into fpostctl",
+        vi: "{why}: dùng Caddyfile có sẵn trong fpostctl"
+    ));
+    (
+        embedded_caddyfile(from).to_string(),
+        embedded_caddyfile(to).to_string(),
+    )
+}
+
+/// Shows the owner's edits in the Caddyfile that a change of mode leaves behind, and whether
+/// to go on.
+fn go_on_without_edits(
+    ctx: &mut Ctx,
+    a: &Args,
+    path: &Path,
+    original: &str,
+    mine: &str,
+    can_ask: bool,
+    confirm: &mut Confirm,
+) -> Result<bool> {
+    let name = path.display().to_string();
+    ctx.ui.warn(&t!(
+        en: "{name} was edited (the lines with + and -), and the new Caddyfile does not have these edits:",
+        vi: "{name} đã được sửa (các dòng có + và -), và Caddyfile mới không có những chỗ sửa này:"
+    ));
+    for line in diff(&name, original, mine).lines() {
+        ctx.ui.raw(line);
+    }
+    if a.replace_caddyfile {
+        return Ok(true);
+    }
+    if ctx.dry_run {
+        ctx.ui.warn(&t!(
+            en: "without --dry-run this needs --replace-caddyfile, or your answer at a terminal",
+            vi: "khi chạy thật cần thêm --replace-caddyfile, hoặc câu trả lời của bạn trong terminal"
+        ));
+        return Ok(true);
+    }
+    if ctx.ui.yes || !can_ask {
+        return Err(CtlError::Usage(t!(
+            en: "{name} was edited, and the edits shown above would no longer apply: add --replace-caddyfile to go on without them. Nothing was changed",
+            vi: "{name} đã được sửa, và những chỗ sửa ở trên sẽ không còn tác dụng: thêm --replace-caddyfile để vẫn tiếp tục. Chưa có gì thay đổi"
+        )));
+    }
+    confirm(
+        ctx.ui,
+        &t!(
+            en: "Go on without your edits in {name}? You can add them to the new Caddyfile afterwards.",
+            vi: "Tiếp tục mà không có những chỗ bạn đã sửa trong {name}? Sau đó bạn có thể thêm lại vào Caddyfile mới."
+        ),
+    )
+}
+
+/// Shows what goes from a Caddyfile of the new mode that is still there from an earlier time.
+fn show_replaced(ctx: &mut Ctx, path: &Path, there: &str, target: &str, before: &Addresses) {
+    let clean = with_redirects(there, before, &[]).unwrap_or_else(|_| there.to_string());
+    if clean == target {
+        return;
+    }
+    let name = path.display().to_string();
+    ctx.ui.warn(&t!(
+        en: "{name} is there from an earlier time, and will be replaced:",
+        vi: "{name} còn lại từ trước, và sẽ bị thay thế:"
+    ));
+    for line in diff(&name, &clean, target).lines() {
+        ctx.ui.raw(line);
+    }
+}
+
+impl Plan {
+    /// Whether the file at `path` already has `text`.
+    fn reads(&self, path: &Path, text: &str) -> bool {
+        self.seen
+            .iter()
+            .any(|(p, bytes)| p == path && bytes.as_deref() == Some(text.as_bytes()))
+    }
+
+    /// An error when a file is not as it was read: waiting for DNS can take long, and what
+    /// somebody wrote in the meantime must not be lost.
+    fn check_unchanged(&self, dir: &Path) -> Result<()> {
+        for (path, bytes) in &self.seen {
+            if std::fs::read(dir.join(path)).ok() != *bytes {
+                let name = path.display();
+                return Err(CtlError::Failed(t!(
+                    en: "{name} was changed in the meantime: run the command again. Nothing was changed",
+                    vi: "{name} vừa bị thay đổi trong lúc chờ: hãy chạy lại lệnh. Chưa có gì được đổi"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&self, dir: &Path) -> Result<()> {
+        if let Some((path, text)) = &self.caddyfile {
+            replace(&dir.join(path), text)?;
+        }
+        self.file.save(dir)?;
+        write_private(&dir.join(".env"), &self.env)
+    }
+}
+
+/// Writes a file in one step; one that is there keeps its mode.
+fn replace(path: &Path, text: &str) -> Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".fpostctl-tmp");
+    let tmp = path.with_file_name(name);
+    std::fs::write(&tmp, text)?;
+    if let Ok(old) = path.metadata() {
+        std::fs::set_permissions(&tmp, old.permissions())?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Where the blog, the admin and the HTML pages are.
+fn places(a: &Addresses) -> [String; 3] {
+    let public = &a.public;
+    match a.mode {
+        DeployMode::Single => [
+            format!("https://{public}"),
+            format!("https://{public}/admin"),
+            format!("https://{public}/p/"),
+        ],
+        DeployMode::Split => [Some(public), a.admin.as_ref(), a.pages.as_ref()]
+            .map(|host| format!("https://{}", host.map_or("", String::as_str))),
+    }
+}
+
+/// The host name the admin is on.
+fn admin_host(a: &Addresses) -> &str {
+    a.admin.as_deref().unwrap_or(&a.public)
+}
+
+/// Says what changes and what is left to do.
+fn show(ctx: &mut Ctx, a: &Args, plan: &Plan, env: &EnvFile) -> Result<()> {
+    let (before, after) = (&plan.before, &plan.after);
+    let ui = &mut *ctx.ui;
+    let names = [
+        t!(en: "Blog", vi: "Blog"),
+        t!(en: "Admin", vi: "Trang admin"),
+        t!(en: "HTML pages", vi: "Trang HTML"),
+    ];
+    for ((name, old), new) in names.iter().zip(places(before)).zip(places(after)) {
+        ui.info(&if old == new {
+            t!(en: "{name}: {new} (stays)", vi: "{name}: {new} (giữ nguyên)")
+        } else {
+            format!("{name}: {old} -> {new}")
+        });
+    }
+
+    let to_split = before.mode != after.mode && after.mode == DeployMode::Split;
+    let to_single = before.mode != after.mode && after.mode == DeployMode::Single;
+    let admin = admin_host(after);
+    let is_set = |key: &str| env.get(key).is_some_and(|v| !v.trim().is_empty());
+    if admin != admin_host(before) {
+        ui.info(&t!(
+            en: "Everyone has to sign in again, because the admin's address changes.",
+            vi: "Mọi người phải đăng nhập lại, vì địa chỉ trang admin thay đổi."
+        ));
+    }
+    if to_single {
+        ui.warn(&t!(
+            en: "the admin loses its own address, and with it one layer of protection",
+            vi: "trang admin không còn địa chỉ riêng, nên bớt đi một lớp bảo vệ"
+        ));
+    }
+    if admin != admin_host(before) && is_set("GOOGLE_CLIENT_ID") {
+        ui.info(&t!(
+            en: "Google sign-in and Google Drive backups: add these two addresses in Google Cloud, under the authorized redirect URIs of your OAuth client:",
+            vi: "Đăng nhập bằng Google và sao lưu lên Google Drive: hãy thêm hai địa chỉ này trong Google Cloud, ở mục Authorized redirect URIs của OAuth client:"
+        ));
+        ui.raw(&format!("  https://{admin}/admin/auth/google/callback"));
+        ui.raw(&format!(
+            "  https://{admin}/admin/settings/backup/drive/callback"
+        ));
+    }
+    if to_split && !is_set(PORTFOLIO_HOST) {
+        ui.info(&t!(
+            en: "The portfolio, if you use it, is hidden until it has a domain of its own: `fpostctl config portfolio <domain>`",
+            vi: "Trang portfolio, nếu bạn có dùng, sẽ bị ẩn cho đến khi có tên miền riêng: `fpostctl config portfolio <tên miền>`"
+        ));
+    }
+    let given_up = plan.given_up();
+    if a.forget_redirects {
+        let mut gone = given_up;
+        for o in &state::require(&ctx.dir)?.old_addresses {
+            if !gone.contains(&o.host) {
+                gone.push(o.host.clone());
+            }
+        }
+        if !gone.is_empty() {
+            let list = gone.join(", ");
+            ui.warn(&t!(
+                en: "old links that start with {list} no longer lead to their new address",
+                vi: "các link cũ bắt đầu bằng {list} sẽ không còn dẫn tới địa chỉ mới"
+            ));
+        }
+    } else if !given_up.is_empty() {
+        let list = given_up.join(", ");
+        ui.info(&t!(
+            en: "Keep the DNS records of {list}: links people saved go through them to the new address.",
+            vi: "Giữ bản ghi DNS của {list}: các link người đọc đã lưu cần chúng để tới địa chỉ mới."
+        ));
+    }
+    if let (Some((now, _)), Some(then)) = (&plan.caddyfile, &plan.unused) {
+        let (now, then) = (now.display(), then.display());
+        ui.info(&t!(
+            en: "Caddy will read {now}; {then} stays on disk, unused.",
+            vi: "Caddy sẽ đọc {now}; {then} vẫn nằm trên máy nhưng không dùng nữa."
+        ));
+    }
+    if plan.file.proxy == Proxy::None && before != after {
+        show_proxy_work(ctx, plan)?;
+    }
+    Ok(())
+}
+
+/// What the operator's own reverse proxy must do for the new addresses.
+fn show_proxy_work(ctx: &mut Ctx, plan: &Plan) -> Result<()> {
+    let compose = std::fs::read_to_string(ctx.dir.join("docker-compose.yml"))?;
+    ctx.ui.info(&t!(
+        en: "Your reverse proxy must send the new addresses to the blog:",
+        vi: "Reverse proxy của bạn phải chuyển các địa chỉ mới tới blog:"
+    ));
+    let needs = proxy_requirements(
+        &compose,
+        &plan.file.publish,
+        plan.file.network.as_deref(),
+        &compose_project(&ctx.dir),
+    );
+    ctx.ui.raw(needs.trim_end());
+    let env = EnvFile::parse(&plan.env);
+    let old = address::old_in_use(&plan.file.old_addresses, &env);
+    let pairs = redirects_by_hand(&plan.after, &old)?;
+    if !pairs.is_empty() {
+        ctx.ui.info(&t!(
+            en: "So that old links keep working, make these redirects (302) in your reverse proxy:",
+            vi: "Để link cũ vẫn dùng được, hãy tạo các chuyển hướng (302) này trong reverse proxy:"
+        ));
+        for (from, to) in pairs {
+            ctx.ui.raw(&format!("  {from} -> {to}"));
+        }
+    }
+    Ok(())
+}
+
+/// Writes the files, starts new containers and asks every host. The value is the hosts that
+/// could not be asked.
+fn switch(ctx: &mut Ctx, plan: &Plan) -> Result<Vec<String>> {
+    let step = ctx.ui.step_start(&t!(
+        en: "Writing the new addresses",
+        vi: "Đang ghi các địa chỉ mới"
+    ));
+    let written = plan.write(&ctx.dir);
+    finish_step(ctx.ui, step, written)?;
+    let caddy = plan.file.proxy == Proxy::Caddy;
+    restart(ctx, APP)?;
+    Compose::new(ctx.r, &ctx.dir).wait_healthy(APP, ctx.ui)?;
+    if caddy {
+        restart(ctx, CADDY)?;
+    }
+    let names: Vec<String> = plan.after.live().iter().map(|h| h.to_string()).collect();
+    // Caddy gets a certificate for a new name first.
+    let first = caddy && !plan.new_names().is_empty();
+    let reach = reach(ctx, &names, plan.file.proxy, first);
+    match reach.silent {
+        Some(silent) => Err(CtlError::Failed(silent)),
+        None => Ok(reach.unknown),
+    }
+}
+
+/// A new container of `service`, which reads the current files.
+fn restart(ctx: &mut Ctx, service: &str) -> Result<()> {
+    let step = ctx.ui.step_start(&t!(
+        en: "Restarting {service}",
+        vi: "Đang khởi động lại {service}"
+    ));
+    let started = Compose::new(ctx.r, &ctx.dir).recreate(service);
+    finish_step(ctx.ui, step, started)
+}
+
+/// Whether the hosts answer.
+struct Reach {
+    /// Not asked: with Caddy, a name that does not point to this machine may lead to another
+    /// server, whose answer says nothing about this blog.
+    unknown: Vec<String>,
+    /// Which of the others do not answer.
+    silent: Option<String>,
+}
+
+fn reach(ctx: &mut Ctx, names: &[String], proxy: Proxy, first: bool) -> Reach {
+    let unknown = match proxy {
+        Proxy::Caddy => dns::not_here(ctx.r, names),
+        Proxy::None => Vec::new(),
+    };
+    let asked: Vec<String> = names
+        .iter()
+        .filter(|name| !unknown.contains(name))
+        .cloned()
+        .collect();
+    let silent = if asked.is_empty() {
+        None
+    } else if first {
+        wait_for_hosts_within(ctx.r, ctx.ui, &asked, proxy, FIRST_ANSWER_WAIT).err()
+    } else {
+        wait_for_hosts(ctx.r, ctx.ui, &asked, proxy).err()
+    };
+    Reach { unknown, silent }
+}
+
+/// The new addresses are in use: ends the change and says where the blog is.
+fn finish(ctx: &mut Ctx, plan: &Plan, unknown: &[String]) -> Result<()> {
+    undo::finish(&ctx.dir, ctx.ui).map_err(|e| {
+        let folder = ctx.dir.join(CHANGE_DIR);
+        let folder = folder.display();
+        CtlError::Failed(t!(
+            en: "the blog has its new addresses, but {folder} could not be removed: {e}. Delete that folder by hand, or the next `fpostctl change-host` puts the old addresses back",
+            vi: "blog đã dùng địa chỉ mới, nhưng không xóa được {folder}: {e}. Hãy tự xóa thư mục đó, nếu không lần chạy `fpostctl change-host` sau sẽ đưa lại các địa chỉ cũ"
+        ))
+    })?;
+    if ctx.ui.mode == Mode::Json {
+        let value = result(&plan.after, &plan.file.old_addresses, true, unknown);
+        ctx.ui.json(&value);
+    }
+    let [blog, admin, _] = places(&plan.after);
+    ctx.ui.info(&t!(en: "Blog: {blog}", vi: "Blog: {blog}"));
+    ctx.ui
+        .info(&t!(en: "Admin: {admin}", vi: "Trang admin: {admin}"));
+    if !unknown.is_empty() {
+        let list = unknown.join(", ");
+        ctx.ui.warn(&t!(
+            en: "it could not be confirmed that {list} can be reached: as far as can be told from here, it does not point to this machine. Correct its DNS record; behind Cloudflare's proxy, open it in a browser to see",
+            vi: "chưa xác nhận được là vào được {list}: theo những gì máy này thấy, tên này chưa trỏ về máy này. Hãy sửa bản ghi DNS của nó; nếu dùng proxy của Cloudflare, hãy mở bằng trình duyệt để xem"
+        ));
+        ctx.ui.outro(&t!(
+            en: "The new addresses are set up, but not all of them could be checked",
+            vi: "Đã đặt địa chỉ mới, nhưng chưa kiểm tra được hết"
+        ));
+    } else if plan.file.proxy == Proxy::None {
+        ctx.ui.outro_ok(&t!(
+            en: "The blog's addresses are changed. Now change your reverse proxy as shown above",
+            vi: "Đã đổi địa chỉ của blog. Bây giờ hãy sửa reverse proxy của bạn như hướng dẫn ở trên"
+        ));
+    } else {
+        ctx.ui.outro_ok(&t!(
+            en: "The blog's addresses are changed",
+            vi: "Đã đổi địa chỉ của blog"
+        ));
+    }
+    Ok(())
+}
+
+fn first_line(err: &CtlError) -> String {
+    let text = err.to_string();
+    text.lines().next().unwrap_or_default().to_string()
+}
+
+/// The change failed: puts the old files back and gives the error to end with.
+fn undo_change(ctx: &mut Ctx, err: &CtlError) -> CtlError {
+    ctx.ui.warn(&t!(
+        en: "the change failed: {err}",
+        vi: "đổi địa chỉ không thành công: {err}"
+    ));
+    let reason = first_line(err);
+    CtlError::Failed(match put_back(ctx) {
+        Ok(None) => t!(
+            en: "the addresses were not changed ({reason}). Everything was put back: the blog has its old addresses again",
+            vi: "chưa đổi được địa chỉ ({reason}). Mọi thứ đã được đưa lại như cũ: blog dùng lại các địa chỉ cũ"
+        ),
+        Ok(Some(bad)) => t!(
+            en: "the addresses were not changed ({reason}). Everything was put back, but {bad}. `fpostctl status` shows how the blog is doing",
+            vi: "chưa đổi được địa chỉ ({reason}). Mọi thứ đã được đưa lại như cũ, nhưng {bad}. Xem tình trạng blog bằng `fpostctl status`"
+        ),
+        Err(e) => {
+            let left = still_unfinished(ctx, &e);
+            t!(
+                en: "the addresses could not be changed ({reason}). {left}",
+                vi: "chưa đổi được địa chỉ ({reason}). {left}"
+            )
+        }
+    })
+}
+
+/// What to say when the old files could not be put back.
+fn still_unfinished(ctx: &Ctx, err: &CtlError) -> String {
+    let folder = ctx.dir.join(CHANGE_DIR);
+    let folder = folder.display();
+    t!(
+        en: "Putting the old addresses back failed: {err}\nThe blog may be offline. The old files are safe in {folder}. Once the problem is solved, run `fpostctl change-host` again: it goes on putting them back",
+        vi: "Đưa lại các địa chỉ cũ không thành công: {err}\nBlog có thể đang không vào được. Các tệp cũ vẫn còn trong {folder}. Khi đã xử lý xong lỗi, hãy chạy lại `fpostctl change-host`: lệnh sẽ tiếp tục đưa chúng trở lại"
+    )
+}
+
+/// A run before this one did not finish: puts its old files back.
+fn continue_putting_back(ctx: &mut Ctx) -> Result<()> {
+    match put_back(ctx) {
+        Ok(problem) => {
+            ctx.ui.info(&t!(
+                en: "The blog has its old addresses again",
+                vi: "Blog đã dùng lại các địa chỉ cũ"
+            ));
+            if let Some(bad) = problem {
+                ctx.ui.warn(&bad);
+            }
+            Ok(())
+        }
+        Err(e) => Err(CtlError::Failed(still_unfinished(ctx, &e))),
+    }
+}
+
+/// Puts the saved files back, starts new containers from them and ends the change. `Some` says
+/// what is wrong with the blog although it is all back: that does not keep the change
+/// unfinished, or `update` and `restore`, which may help, would be refused.
+fn put_back(ctx: &mut Ctx) -> Result<Option<String>> {
+    let step = ctx.ui.step_start(&t!(
+        en: "Putting the old files back",
+        vi: "Đang đưa lại các tệp cũ"
+    ));
+    let files = undo::put_back_files(&ctx.dir);
+    finish_step(ctx.ui, step, files)?;
+    let file = state::require(&ctx.dir)?;
+    let env = read_env(&ctx.dir)?;
+    restart(ctx, APP)?;
+    let healthy = Compose::new(ctx.r, &ctx.dir).wait_healthy(APP, ctx.ui);
+    if file.proxy == Proxy::Caddy {
+        restart(ctx, CADDY)?;
+    }
+    let problem = match healthy {
+        Err(e) => Some(first_line(&e)),
+        Ok(()) => reach(ctx, &hosts(&env, file.mode), file.proxy, false).silent,
+    };
+    undo::finish(&ctx.dir, ctx.ui)?;
+    Ok(problem)
+}

@@ -51,6 +51,7 @@ pub fn run(
     }
     let file = file.map(|f| existing_file(&f)).transpose()?;
     state::require(&ctx.dir)?;
+    state::refuse_unfinished_change(&ctx.dir)?;
 
     let source = match (snapshot, file, from) {
         (Some(name), _, _) => Source::Snapshot(find_snapshot(&ctx.dir, &name)?),

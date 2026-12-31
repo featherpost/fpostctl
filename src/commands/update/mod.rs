@@ -89,6 +89,7 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
     if args.check {
         return check(ctx, &st.version, current.as_ref(), channel);
     }
+    state::refuse_unfinished_change(&ctx.dir)?;
     // An update that did not finish: only finishing it (or `rollback`) goes on from here.
     let finishing = match &st.pending_version {
         Some(pending) => {
@@ -399,7 +400,7 @@ pub(crate) fn finish_command(pending: &str) -> String {
 }
 
 /// What to do about the update to `pending` that did not finish.
-fn unfinished(pending: &str, st: &RunState) -> String {
+pub(crate) fn unfinished(pending: &str, st: &RunState) -> String {
     let finish = finish_command(pending);
     match &st.last_update_snapshot {
         Some(snap) => format!(

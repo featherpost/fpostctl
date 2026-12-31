@@ -37,7 +37,7 @@ use crate::ui::Ui;
 const STEPS: u8 = 7;
 
 /// How long the hosts may take to answer through a new Caddy, which gets certificates first.
-const FIRST_ANSWER_WAIT: Duration = Duration::from_secs(120);
+pub(super) const FIRST_ANSWER_WAIT: Duration = Duration::from_secs(120);
 
 /// How many log lines are searched for the set-up link: waiting for the hosts and visitors
 /// may have added many after it.
@@ -404,7 +404,7 @@ fn create_network(ctx: &mut Ctx, name: &str, subnet: Option<&str>) -> Result<()>
     Ok(())
 }
 
-fn finish_step(ui: &mut Ui, step: crate::ui::StepId, res: Result<()>) -> Result<()> {
+pub(super) fn finish_step(ui: &mut Ui, step: crate::ui::StepId, res: Result<()>) -> Result<()> {
     match res {
         Ok(()) => {
             ui.step_ok(step, "");

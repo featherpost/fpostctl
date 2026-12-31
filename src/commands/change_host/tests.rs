@@ -1,0 +1,1079 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::address::Addresses;
+use crate::address::{OldAddress, OldRole, with_redirects};
+use crate::commands::testutil::{Rig, deployment};
+use crate::commands::{Validate, config, restore, rollback, update};
+use crate::envfile::EnvFile;
+use crate::i18n::{Lang, set};
+use crate::runner::{HttpResp, Out};
+use crate::state::CtlFile;
+use crate::templates::embedded_caddyfile;
+use crate::types::Proxy;
+use crate::ui::{Captured, Mode};
+
+const HERE: &str = "203.0.113.7";
+const HEALTHY: &str =
+    "{\"Service\":\"featherpost\",\"State\":\"running\",\"Health\":\"healthy\"}\n";
+const COMPOSE: &str = include_str!("../../../deploy/docker-compose.yml");
+const NO_PROXY: &str = include_str!("../../../deploy/docker-compose.no-proxy.yml");
+const EDIT: &str = "\t@blocked not remote_ip 198.51.100.1\n\trespond @blocked 403\n";
+
+fn out(code: i32, stdout: &str, stderr: &str) -> Out {
+    Out {
+        code,
+        stdout: stdout.into(),
+        stderr: stderr.into(),
+    }
+}
+
+fn http(status: u16, body: &str) -> std::result::Result<HttpResp, String> {
+    Ok(HttpResp {
+        status,
+        body: body.into(),
+        millis: 5,
+    })
+}
+
+/// A running blog: blog.test, in split mode also admin.test and pages.test.
+fn blog(mode: DeployMode, proxy: Proxy) -> (tempfile::TempDir, PathBuf) {
+    let (tmp, dir) = deployment(5);
+    let mut file = CtlFile::load(&dir).unwrap().unwrap();
+    file.mode = mode;
+    file.proxy = proxy;
+    file.save(&dir).unwrap();
+    let (admin, pages) = match mode {
+        DeployMode::Split => ("admin.test", "pages.test"),
+        DeployMode::Single => ("", ""),
+    };
+    let caddyfile = match proxy {
+        Proxy::Caddy => format!("CADDYFILE=./Caddyfile.{}\n", mode.as_str()),
+        Proxy::None => String::new(),
+    };
+    let env = format!(
+        "# mine\nDEPLOY_MODE={}\nPUBLIC_HOST=blog.test # the blog\nADMIN_HOST={admin}\n\
+         PAGES_HOST={pages}\nSESSION_SECRET=hunter2-very-secret\n{caddyfile}",
+        mode.as_str()
+    );
+    std::fs::write(dir.join(".env"), env).unwrap();
+    match proxy {
+        Proxy::Caddy => {
+            std::fs::write(dir.join("docker-compose.yml"), COMPOSE).unwrap();
+            let name = format!("Caddyfile.{}", mode.as_str());
+            std::fs::write(dir.join(name), embedded_caddyfile(mode)).unwrap();
+            std::fs::create_dir(dir.join("caddy.d")).unwrap();
+            std::fs::write(dir.join("caddy.d/custom.caddy"), "# mine\n").unwrap();
+        }
+        Proxy::None => std::fs::write(dir.join("docker-compose.yml"), NO_PROXY).unwrap(),
+    }
+    (tmp, dir)
+}
+
+/// Docker, GitHub and DNS all work, every `.test` name points here and answers.
+fn rig(dir: &Path) -> Rig {
+    let r = Rig::new(dir);
+    r.fake.on(
+        "ip -j addr",
+        out(
+            0,
+            &format!("[{{\"addr_info\":[{{\"local\":\"{HERE}\"}}]}}]"),
+            "",
+        ),
+    );
+    r.fake.on("docker compose", out(0, HEALTHY, ""));
+    for mode in [DeployMode::Split, DeployMode::Single] {
+        let url = format!(
+            "https://raw.githubusercontent.com/featherpost/featherpost/v0.4.2/deploy/Caddyfile.{}",
+            mode.as_str()
+        );
+        r.fake.on_http(&url, http(200, embedded_caddyfile(mode)));
+    }
+    r.fake
+        .on_http("http://127.0.0.1:3000/healthz", http(200, ""));
+    for host in ["blog", "admin", "pages", "new"] {
+        points_here(&r, &format!("{host}.test"));
+        r.fake
+            .on_http(&format!("https://{host}.test/healthz"), http(200, ""));
+    }
+    r
+}
+
+fn points_here(r: &Rig, host: &str) {
+    r.fake.on_resolve(host, vec![HERE.parse().unwrap()]);
+}
+
+/// [`rig`] where these hosts do not answer.
+fn rig_without(dir: &Path, silent: &[&str]) -> Rig {
+    let r = rig(dir);
+    let quiet = Rig::new(dir);
+    quiet.fake.on(
+        "ip -j addr",
+        out(
+            0,
+            &format!("[{{\"addr_info\":[{{\"local\":\"{HERE}\"}}]}}]"),
+            "",
+        ),
+    );
+    quiet.fake.on("docker compose", out(0, HEALTHY, ""));
+    for host in ["blog", "admin", "pages", "new"] {
+        let host = format!("{host}.test");
+        points_here(&quiet, &host);
+        let status = if silent.contains(&host.as_str()) {
+            502
+        } else {
+            200
+        };
+        quiet
+            .fake
+            .on_http(&format!("https://{host}/healthz"), http(status, ""));
+    }
+    drop(r);
+    quiet
+}
+
+/// Every file under the folder with its bytes, without `data/`.
+fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, at: &Path, all: &mut BTreeMap<String, Vec<u8>>) {
+        for e in std::fs::read_dir(at).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                all.insert(
+                    format!("{}/", path.strip_prefix(root).unwrap().display()),
+                    vec![],
+                );
+                walk(root, &path, all);
+            } else {
+                let name = path.strip_prefix(root).unwrap().display().to_string();
+                all.insert(name, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut all = BTreeMap::new();
+    walk(dir, dir, &mut all);
+    all
+}
+
+/// Answers questions in order: a label by its start, a text as it is (`""` takes the default).
+struct Script {
+    answers: Vec<&'static str>,
+    /// Prompt and default of each text question.
+    asked: Vec<(String, Option<String>)>,
+}
+
+impl Ask for Script {
+    fn choose(&mut self, _: &mut Ui, prompt: &str, labels: &[&str]) -> Result<usize> {
+        assert!(!self.answers.is_empty(), "no answer for {prompt}");
+        let a = self.answers.remove(0);
+        Ok(labels
+            .iter()
+            .position(|l| l.starts_with(a))
+            .unwrap_or_else(|| panic!("no `{a}` in {labels:?}")))
+    }
+
+    fn text(
+        &mut self,
+        _: &mut Ui,
+        prompt: &str,
+        default: Option<&str>,
+        validate: Validate,
+    ) -> Result<String> {
+        self.asked
+            .push((prompt.into(), default.map(str::to_string)));
+        assert!(!self.answers.is_empty(), "no answer for {prompt}");
+        let a = self.answers.remove(0);
+        let a = if a.is_empty() { default.unwrap() } else { a };
+        validate(a).unwrap();
+        Ok(a.to_string())
+    }
+}
+
+fn script(answers: &[&'static str]) -> Script {
+    Script {
+        answers: answers.to_vec(),
+        asked: Vec::new(),
+    }
+}
+
+/// Without a terminal, with `--yes`.
+fn go_with(dir: &Path, r: &Rig, a: &Args, mode: Mode, dry_run: bool) -> (Result<()>, Captured) {
+    let (mut ui, cap) = Ui::capture(mode, true);
+    let mut ctx = Ctx {
+        dir: dir.to_path_buf(),
+        r,
+        ui: &mut ui,
+        dry_run,
+    };
+    let res = flow(&mut ctx, a, None, &mut |ui, q| ui.confirm(q, false));
+    (res, cap)
+}
+
+fn go(dir: &Path, r: &Rig, a: &Args) -> (Result<()>, Captured) {
+    go_with(dir, r, a, Mode::Plain, false)
+}
+
+/// At a terminal: `answers` to the questions, `yes` to each confirmation, whose texts are
+/// returned with what was on the screen before the last one.
+struct Asked {
+    res: Result<()>,
+    cap: Captured,
+    script: Script,
+    questions: Vec<String>,
+    before: String,
+}
+
+fn at_terminal(
+    dir: &Path,
+    r: &Rig,
+    a: &Args,
+    answers: &[&'static str],
+    confirms: &[bool],
+) -> Asked {
+    let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+    let mut ctx = Ctx {
+        dir: dir.to_path_buf(),
+        r,
+        ui: &mut ui,
+        dry_run: false,
+    };
+    let mut s = script(answers);
+    let mut confirms = confirms.to_vec();
+    let mut questions = Vec::new();
+    let mut before = String::new();
+    let res = flow(&mut ctx, a, Some(&mut s), &mut |_, q| {
+        questions.push(q.to_string());
+        before = cap.out();
+        Ok(confirms.remove(0))
+    });
+    assert!(s.answers.is_empty(), "not asked: {:?}", s.answers);
+    Asked {
+        res,
+        cap,
+        script: s,
+        questions,
+        before,
+    }
+}
+
+fn to_split() -> Args {
+    Args {
+        mode: Some(DeployMode::Split),
+        admin_host: Some("admin.test".into()),
+        pages_host: Some("pages.test".into()),
+        ..Args::default()
+    }
+}
+
+fn to_single() -> Args {
+    Args {
+        mode: Some(DeployMode::Single),
+        ..Args::default()
+    }
+}
+
+fn rename() -> Args {
+    Args {
+        public_host: Some("new.test".into()),
+        ..Args::default()
+    }
+}
+
+fn env_of(dir: &Path) -> EnvFile {
+    EnvFile::parse(&std::fs::read_to_string(dir.join(".env")).unwrap())
+}
+
+fn text(dir: &Path, name: &str) -> String {
+    std::fs::read_to_string(dir.join(name)).unwrap()
+}
+
+fn append(path: &Path, more: &str) {
+    let old = std::fs::read_to_string(path).unwrap();
+    std::fs::write(path, old + more).unwrap();
+}
+
+/// The `up` calls, by service.
+fn started(r: &Rig) -> Vec<String> {
+    r.events()
+        .iter()
+        .filter_map(|e| e.split(" up -d --force-recreate ").nth(1))
+        .map(str::to_string)
+        .collect()
+}
+
+fn usage(res: Result<()>) -> String {
+    match res {
+        Err(CtlError::Usage(m)) => m,
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+fn failed(res: Result<()>) -> String {
+    match res {
+        Err(CtlError::Failed(m)) => m,
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+fn old(host: &str, role: OldRole) -> OldAddress {
+    OldAddress {
+        host: host.into(),
+        role,
+    }
+}
+
+#[test]
+fn one_to_three_writes_env_state_and_caddyfile() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let r = rig(&dir);
+    let (res, cap) = go(&dir, &r, &to_split());
+    res.unwrap();
+    let env = env_of(&dir);
+    for (key, want) in [
+        ("DEPLOY_MODE", "split"),
+        ("PUBLIC_HOST", "blog.test"),
+        ("ADMIN_HOST", "admin.test"),
+        ("PAGES_HOST", "pages.test"),
+        ("CADDYFILE", "./Caddyfile.split"),
+        ("SESSION_SECRET", "hunter2-very-secret"),
+    ] {
+        assert_eq!(env.get(key).as_deref(), Some(want), "{key}");
+    }
+    assert!(text(&dir, ".env").contains("PUBLIC_HOST=blog.test # the blog\n"));
+    let file = CtlFile::load(&dir).unwrap().unwrap();
+    assert_eq!(file.mode, DeployMode::Split);
+    assert_eq!(
+        file.old_addresses,
+        [old("blog.test", OldRole::Single)],
+        "its old links to /p/ and /admin"
+    );
+    let caddyfile = text(&dir, "Caddyfile.split");
+    assert!(caddyfile.contains("redir /admin* https://admin.test{uri} 302"));
+    assert_eq!(started(&r), ["featherpost", "caddy"]);
+    let out = cap.out();
+    assert!(out.contains("https://admin.test"), "{out}");
+    assert!(!out.contains("hunter2"), "{out}");
+    assert!(!dir.join(".change-host").exists());
+    assert!(!dir.join(".change-host.tmp").exists());
+}
+
+#[test]
+fn three_to_one_blanks_the_other_hosts() {
+    let (_t, dir) = blog(DeployMode::Split, Proxy::Caddy);
+    let r = rig(&dir);
+    let (res, cap) = go(&dir, &r, &to_single());
+    res.unwrap();
+    let env = env_of(&dir);
+    for (key, want) in [
+        ("DEPLOY_MODE", "single"),
+        ("ADMIN_HOST", ""),
+        ("PAGES_HOST", ""),
+        ("CADDYFILE", "./Caddyfile.single"),
+    ] {
+        assert_eq!(env.get(key).as_deref(), Some(want), "{key}");
+    }
+    let file = CtlFile::load(&dir).unwrap().unwrap();
+    assert_eq!(
+        file.old_addresses,
+        [
+            old("admin.test", OldRole::Admin),
+            old("pages.test", OldRole::Pages)
+        ]
+    );
+    assert!(text(&dir, "Caddyfile.single").contains("\nadmin.test {"));
+    let out = cap.out();
+    assert!(out.contains("layer of protection"), "{out}");
+    assert!(
+        out.contains("DNS records of admin.test, pages.test"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_host_that_does_not_answer_puts_everything_back() {
+    for (from, args, silent) in [
+        (DeployMode::Single, to_split(), "admin.test"),
+        (DeployMode::Split, to_single(), "blog.test"),
+        (DeployMode::Split, rename(), "new.test"),
+    ] {
+        let (_t, dir) = blog(from, Proxy::Caddy);
+        let before = files(&dir);
+        let r = rig_without(&dir, &[silent]);
+        let (res, _) = go(&dir, &r, &args);
+        let m = failed(res);
+        assert!(m.contains(&format!("{silent} does not answer: 502")), "{m}");
+        assert!(m.contains("put back"), "{m}");
+        assert_eq!(files(&dir), before);
+        assert_eq!(
+            started(&r),
+            ["featherpost", "caddy", "featherpost", "caddy"]
+        );
+    }
+}
+
+#[test]
+fn an_app_that_does_not_start_puts_everything_back() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let before = files(&dir);
+    let r = rig(&dir);
+    r.on(" ps ", out(0, HEALTHY, ""));
+    r.on(" ps ", out(0, &HEALTHY.replace("healthy", "unhealthy"), ""));
+    r.on(" ps ", out(0, HEALTHY, ""));
+    let (res, cap) = go(&dir, &r, &to_split());
+    let m = failed(res);
+    assert!(m.contains("featherpost is unhealthy"), "{m}");
+    assert!(cap.out().contains("Last 30 log lines"), "{}", cap.out());
+    assert_eq!(files(&dir), before);
+    assert_eq!(started(&r), ["featherpost", "featherpost", "caddy"]);
+}
+
+#[test]
+fn a_skipped_host_is_a_warning_but_the_old_one_must_still_answer() {
+    let args = Args {
+        skip_dns_check: true,
+        ..to_split()
+    };
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let r = rig(&dir);
+    r.fake.on_resolve("admin.test", vec![]);
+    let (res, cap) = go_with(&dir, &r, &args, Mode::Json, false);
+    res.unwrap();
+    let v: serde_json::Value = serde_json::from_str(cap.out().trim()).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "mode": "split",
+            "public_host": "blog.test",
+            "admin_host": "admin.test",
+            "pages_host": "pages.test",
+            "changed": true,
+            "old_addresses": [{ "host": "blog.test", "role": "single" }],
+            "skipped": ["admin.test"],
+        })
+    );
+    let err = cap.err();
+    assert!(
+        err.contains("warning: ") && err.contains("admin.test"),
+        "{err}"
+    );
+    assert!(!err.contains("ok: The blog's addresses"), "{err}");
+    let asked = r
+        .events()
+        .contains(&"GET https://admin.test/healthz".into());
+    assert!(!asked, "another server may answer there");
+
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let before = files(&dir);
+    let r = rig_without(&dir, &["blog.test"]);
+    r.fake.on_resolve("admin.test", vec![]);
+    let (res, _) = go(&dir, &r, &args);
+    assert!(failed(res).contains("blog.test does not answer"));
+    assert_eq!(files(&dir), before);
+}
+
+/// The record can go wrong between the wait and the end.
+#[test]
+fn a_name_that_leaves_this_machine_again_is_not_asked() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let r = rig_without(&dir, &["new.test"]);
+    r.fake.on_resolve_then(
+        "new.test",
+        vec![
+            vec![HERE.parse().unwrap()],
+            vec!["198.51.100.9".parse().unwrap()],
+        ],
+    );
+    let (res, cap) = go(&dir, &r, &rename());
+    res.unwrap();
+    assert_eq!(env_of(&dir).get("PUBLIC_HOST").as_deref(), Some("new.test"));
+    let out = cap.out();
+    assert!(
+        out.contains("warning: ") && !out.contains("ok: The blog"),
+        "{out}"
+    );
+}
+
+/// What a run that died after writing its files leaves behind.
+fn interrupted(dir: &Path) {
+    let r = rig_without(dir, &["admin.test"]);
+    r.on("force-recreate featherpost", out(0, "", ""));
+    r.on("force-recreate featherpost", out(1, "", "no docker"));
+    let (res, cap) = go(dir, &r, &to_split());
+    let m = failed(res);
+    for want in [
+        "admin.test does not answer",
+        "no docker",
+        ".change-host",
+        "run `fpostctl change-host` again",
+    ] {
+        assert!(m.contains(want), "{want}: {m}\n{}", cap.out());
+    }
+}
+
+#[test]
+fn an_interrupted_run_is_put_back_first() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let before = files(&dir);
+    interrupted(&dir);
+    assert!(dir.join(".change-host").is_dir());
+    // As if it had died before anything was put back, and once more half way through.
+    std::fs::write(dir.join("Caddyfile.split"), "half").unwrap();
+    std::fs::write(dir.join(".env"), "DEPLOY_MODE=split\n").unwrap();
+    let mut file = CtlFile::load(&dir).unwrap().unwrap();
+    file.mode = DeployMode::Split;
+    file.save(&dir).unwrap();
+
+    let r = rig(&dir);
+    let (res, cap) = go_with(&dir, &r, &to_split(), Mode::Plain, true);
+    res.unwrap();
+    assert!(cap.out().contains("did not finish"), "{}", cap.out());
+    assert_eq!(text(&dir, "Caddyfile.split"), "half", "a dry run");
+    assert!(r.events().is_empty(), "{:?}", r.events());
+
+    // The addresses of before are asked for: once put back, there is nothing to change.
+    let (res, cap) = go(&dir, &r, &to_single());
+    res.unwrap();
+    let out = cap.out();
+    let (first, then) = out.split_once("did not finish").unwrap();
+    assert!(first.is_empty() || first == "warning: an earlier change of the blog's address ");
+    assert!(then.contains("nothing to change"), "{out}");
+    assert_eq!(files(&dir), before);
+    assert_eq!(started(&r), ["featherpost", "caddy"]);
+}
+
+#[test]
+fn a_half_made_or_half_removed_folder_is_not_an_unfinished_change() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let tmp = dir.join(".change-host.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    std::fs::write(tmp.join(".env"), "PUBLIC_HOST=wrong.test\n").unwrap();
+    let (res, cap) = go(&dir, &rig(&dir), &rename());
+    res.unwrap();
+    assert!(!cap.out().contains("did not finish"), "{}", cap.out());
+    assert!(!tmp.exists());
+    assert_eq!(env_of(&dir).get("PUBLIC_HOST").as_deref(), Some("new.test"));
+}
+
+#[test]
+fn the_saved_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let open = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(dir.join(".env"), open).unwrap();
+    interrupted(&dir);
+    let mode = |p: &str| dir.join(p).metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(".change-host"), 0o700);
+    assert_eq!(mode(".change-host/.env"), 0o600);
+    // Caddy runs without the right to read other users' private files.
+    assert_eq!(mode("Caddyfile.single"), 0o644);
+}
+
+#[test]
+fn an_edited_caddyfile_is_refused_without_the_flag() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    append(&dir.join("Caddyfile.single"), EDIT);
+    let before = files(&dir);
+    let r = rig(&dir);
+    let (res, cap) = go(&dir, &r, &to_split());
+    let m = usage(res);
+    assert!(m.contains("--replace-caddyfile"), "{m}");
+    assert!(
+        cap.out().contains("+\trespond @blocked 403"),
+        "{}",
+        cap.out()
+    );
+    assert_eq!(files(&dir), before);
+    assert!(started(&r).is_empty());
+
+    // At a terminal it is a question of its own, before the general one.
+    let asked = at_terminal(&dir, &r, &to_split(), &[], &[false]);
+    asked.res.unwrap();
+    assert_eq!(asked.questions.len(), 1);
+    assert!(asked.questions[0].contains("Caddyfile.single"));
+    assert_eq!(files(&dir), before);
+
+    let args = Args {
+        replace_caddyfile: true,
+        ..to_split()
+    };
+    let (res, _) = go(&dir, &r, &args);
+    res.unwrap();
+    assert!(!text(&dir, "Caddyfile.split").contains("@blocked not remote_ip 198"));
+    assert!(text(&dir, "Caddyfile.single").contains(EDIT));
+}
+
+/// Redirects that fpostctl wrote are no edits.
+#[test]
+fn there_and_back_again_asks_nothing_about_the_caddyfile() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let r = rig(&dir);
+    for args in [to_split(), to_single(), to_split()] {
+        let (res, cap) = go(&dir, &r, &args);
+        res.unwrap();
+        assert!(!cap.out().contains("+++"), "{}", cap.out());
+    }
+    // One left in the folder with edits is replaced, but not unseen.
+    append(&dir.join("Caddyfile.single"), EDIT);
+    let (res, cap) = go(&dir, &r, &to_single());
+    res.unwrap();
+    assert!(
+        cap.out().contains("-\trespond @blocked 403"),
+        "{}",
+        cap.out()
+    );
+}
+
+#[test]
+fn a_rename_keeps_edits_in_the_caddyfile() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let path = dir.join("Caddyfile.single");
+    append(&path, EDIT);
+    let mine = text(&dir, "Caddyfile.single");
+    let r = rig(&dir);
+    let (res, _) = go(&dir, &r, &rename());
+    res.unwrap();
+    let now = text(&dir, "Caddyfile.single");
+    assert!(now.starts_with(&mine), "{now}");
+    assert!(now.contains("\nblog.test {"), "{now}");
+    assert!(!r.events().iter().any(|e| e.contains("githubusercontent")));
+}
+
+#[test]
+fn a_custom_caddyfile_path_stays_only_for_a_rename() {
+    let custom = |mode| {
+        let (t, dir) = blog(mode, Proxy::Caddy);
+        std::fs::create_dir(dir.join("conf")).unwrap();
+        let name = format!("Caddyfile.{}", mode.as_str());
+        std::fs::rename(dir.join(name), dir.join("conf/my.caddyfile")).unwrap();
+        let env = text(&dir, ".env");
+        let line = format!("./Caddyfile.{}", mode.as_str());
+        std::fs::write(dir.join(".env"), env.replace(&line, "conf/my.caddyfile")).unwrap();
+        (t, dir)
+    };
+    let (_t, dir) = custom(DeployMode::Single);
+    let (res, _) = go(&dir, &rig(&dir), &rename());
+    res.unwrap();
+    let env = env_of(&dir);
+    assert_eq!(env.get("CADDYFILE").as_deref(), Some("conf/my.caddyfile"));
+    assert!(text(&dir, "conf/my.caddyfile").contains("\nblog.test {"));
+    assert!(!dir.join("Caddyfile.single").exists());
+
+    let (_t, dir) = custom(DeployMode::Single);
+    let mine = text(&dir, "conf/my.caddyfile");
+    let (res, cap) = go(&dir, &rig(&dir), &to_split());
+    res.unwrap();
+    let env = env_of(&dir);
+    assert_eq!(env.get("CADDYFILE").as_deref(), Some("./Caddyfile.split"));
+    assert_eq!(text(&dir, "conf/my.caddyfile"), mine);
+    let out = cap.out();
+    assert!(
+        out.contains("conf/my.caddyfile stays on disk, unused"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_caddyfile_that_cannot_take_the_redirects_stops_before_any_change() {
+    let (_t, dir) = blog(DeployMode::Split, Proxy::Caddy);
+    let path = dir.join("Caddyfile.split");
+    let shared = text(&dir, "Caddyfile.split")
+        .replace("{$PUBLIC_HOST} {", "{$PUBLIC_HOST}, {$ADMIN_HOST} {");
+    let mut file = CtlFile::load(&dir).unwrap().unwrap();
+    file.old_addresses = vec![old("blog.test", OldRole::Single)];
+    file.save(&dir).unwrap();
+    let addresses = Addresses::from_env(&env_of(&dir), DeployMode::Split);
+    let marked = with_redirects(
+        embedded_caddyfile(DeployMode::Split),
+        &addresses,
+        &[old("a.test", OldRole::Admin)],
+    )
+    .unwrap();
+    let edited = marked.replacen(
+        "a.test { # fpostctl redirects\n",
+        "a.test { # fpostctl redirects\n\tlog\n",
+        1,
+    );
+    assert_ne!(edited, marked);
+    let args = Args {
+        admin_host: Some("new.test".into()),
+        ..Args::default()
+    };
+    for (caddyfile, said) in [(shared, "of its own"), (edited, "`log`")] {
+        std::fs::write(&path, caddyfile).unwrap();
+        let before = files(&dir);
+        let r = rig(&dir);
+        let (res, _) = go(&dir, &r, &args);
+        let m = failed(res);
+        assert!(m.contains(said), "{m}");
+        assert_eq!(files(&dir), before);
+        assert!(started(&r).is_empty());
+    }
+}
+
+#[test]
+fn yes_does_not_skip_dns() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let before = files(&dir);
+    let r = rig(&dir);
+    r.fake.on_resolve("admin.test", vec![]);
+    let (res, _) = go(&dir, &r, &to_split());
+    let m = failed(res);
+    assert!(
+        m.contains("DNS is still not right") && m.contains("admin.test"),
+        "{m}"
+    );
+    assert_eq!(files(&dir), before);
+    assert!(started(&r).is_empty());
+
+    let asked = at_terminal(&dir, &r, &to_split(), &["Quit"], &[true]);
+    asked.res.unwrap();
+    let out = asked.cap.out();
+    assert!(out.contains("Nothing was changed"), "{out}");
+    assert_eq!(files(&dir), before);
+}
+
+#[test]
+fn offline_uses_the_built_in_caddyfile() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    // This rig knows no GitHub.
+    let r = rig_without(&dir, &[]);
+    let (res, cap) = go(&dir, &r, &to_split());
+    res.unwrap();
+    assert!(cap.out().contains("built into fpostctl"), "{}", cap.out());
+    assert!(text(&dir, "Caddyfile.split").contains("{$ADMIN_HOST} {"));
+
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    append(&dir.join(".env"), "FEATHERPOST_IMAGE=me/blog\n");
+    let r = rig(&dir);
+    let (res, cap) = go(&dir, &r, &to_split());
+    res.unwrap();
+    assert!(cap.out().contains("built into fpostctl"), "{}", cap.out());
+    assert!(!r.events().iter().any(|e| e.contains("githubusercontent")));
+}
+
+#[test]
+fn an_unfinished_update_refuses() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let mut file = CtlFile::load(&dir).unwrap().unwrap();
+    file.state.as_mut().unwrap().pending_version = Some("0.4.3".into());
+    file.save(&dir).unwrap();
+    let before = files(&dir);
+    let r = rig(&dir);
+    let (res, _) = go(&dir, &r, &rename());
+    assert!(usage(res).contains("0.4.3 did not finish"));
+    assert_eq!(files(&dir), before);
+    assert!(r.events().is_empty());
+}
+
+#[test]
+fn google_portfolio_and_sign_in_notes_come_before_the_question() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    append(&dir.join(".env"), "GOOGLE_CLIENT_ID=abc\n");
+    let before = files(&dir);
+    let r = rig(&dir);
+    let asked = at_terminal(&dir, &r, &to_split(), &[], &[false]);
+    asked.res.unwrap();
+    for want in [
+        "sign in again",
+        "https://admin.test/admin/auth/google/callback",
+        "https://admin.test/admin/settings/backup/drive/callback",
+        "fpostctl config portfolio <domain>",
+    ] {
+        assert!(asked.before.contains(want), "{want}: {}", asked.before);
+    }
+    assert!(!asked.before.contains("layer of protection"));
+    assert_eq!(files(&dir), before);
+
+    // None of it when only the pages move.
+    let (_t, dir) = blog(DeployMode::Split, Proxy::Caddy);
+    append(&dir.join(".env"), "GOOGLE_CLIENT_ID=abc\n");
+    let args = Args {
+        pages_host: Some("new.test".into()),
+        ..Args::default()
+    };
+    let asked = at_terminal(&dir, &rig(&dir), &args, &[], &[true]);
+    asked.res.unwrap();
+    for not in ["sign in again", "callback", "portfolio"] {
+        assert!(!asked.before.contains(not), "{not}: {}", asked.before);
+    }
+    assert!(asked.before.contains("DNS records of pages.test"));
+}
+
+#[test]
+fn without_caddy_the_proxy_is_left_to_its_owner() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::None);
+    let r = rig(&dir);
+    let (res, cap) = go(&dir, &r, &to_split());
+    res.unwrap();
+    for e in r.fake.calls() {
+        assert!(!e.contains("caddy") && !e.starts_with("resolve"), "{e}");
+    }
+    assert_eq!(started(&r), ["featherpost"]);
+    assert_eq!(env_of(&dir).get("CADDYFILE"), None);
+    assert!(!dir.join("Caddyfile.split").exists());
+    let out = cap.out();
+    for want in [
+        "Nginx example",
+        "https://blog.test/p/* -> https://pages.test/*",
+        "https://blog.test/admin* -> https://admin.test/admin*",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+}
+
+#[test]
+fn dry_run_changes_nothing() {
+    for proxy in [Proxy::Caddy, Proxy::None] {
+        let (_t, dir) = blog(DeployMode::Single, proxy);
+        let before = files(&dir);
+        let r = rig(&dir);
+        let (res, cap) = go_with(&dir, &r, &to_split(), Mode::Plain, true);
+        res.unwrap();
+        assert_eq!(files(&dir), before);
+        for e in r.fake.calls() {
+            assert!(e.starts_with("GET https://raw."), "{e}");
+        }
+        let out = cap.out();
+        assert!(out.contains("https://admin.test"), "{out}");
+        assert!(out.contains("nothing is changed"), "{out}");
+    }
+    // An edited Caddyfile is shown, not refused.
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    append(&dir.join("Caddyfile.single"), EDIT);
+    let (res, cap) = go_with(&dir, &rig(&dir), &to_split(), Mode::Plain, true);
+    res.unwrap();
+    assert!(cap.out().contains("--replace-caddyfile"), "{}", cap.out());
+}
+
+#[test]
+fn forget_redirects_empties_the_list_and_the_caddyfile() {
+    let forget = Args {
+        forget_redirects: true,
+        ..Args::default()
+    };
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let r = rig(&dir);
+    go(&dir, &r, &rename()).0.unwrap();
+    assert!(text(&dir, "Caddyfile.single").contains("fpostctl redirects"));
+    // Alone it keeps the addresses and needs no other flag.
+    let (res, cap) = go(&dir, &r, &forget);
+    res.unwrap();
+    assert!(cap.out().contains("blog.test"), "{}", cap.out());
+    assert_eq!(
+        text(&dir, "Caddyfile.single"),
+        embedded_caddyfile(DeployMode::Single)
+    );
+    let file = CtlFile::load(&dir).unwrap().unwrap();
+    assert_eq!(file.old_addresses, []);
+    assert_eq!(env_of(&dir).get("PUBLIC_HOST").as_deref(), Some("new.test"));
+    let (res, cap) = go(&dir, &r, &forget);
+    res.unwrap();
+    assert!(cap.out().contains("nothing to change"), "{}", cap.out());
+
+    // With a change of address the name given up is forgotten too.
+    let args = Args {
+        public_host: Some("blog.test".into()),
+        ..forget
+    };
+    go(&dir, &r, &args).0.unwrap();
+    assert!(!text(&dir, "Caddyfile.single").contains("fpostctl redirects"));
+}
+
+#[test]
+fn data_is_never_touched() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let r = rig(&dir);
+    go(&dir, &r, &to_split()).0.unwrap();
+    let r2 = rig_without(&dir, &["blog.test"]);
+    go(&dir, &r2, &to_single()).0.unwrap_err();
+    for e in r.events().iter().chain(&r2.events()) {
+        assert!(!e.contains("tar ") && !e.contains("docker run"), "{e}");
+    }
+    assert_eq!(text(&dir, "caddy.d/custom.caddy"), "# mine\n");
+}
+
+#[test]
+fn the_same_addresses_change_nothing() {
+    let (_t, dir) = blog(DeployMode::Split, Proxy::Caddy);
+    let before = files(&dir);
+    let r = rig(&dir);
+    let args = Args {
+        public_host: Some("https://Blog.test/".into()),
+        ..to_split()
+    };
+    let (res, cap) = go_with(&dir, &r, &args, Mode::Json, false);
+    res.unwrap();
+    let v: serde_json::Value = serde_json::from_str(cap.out().trim()).unwrap();
+    assert_eq!(v["changed"], false);
+    assert_eq!(files(&dir), before);
+    assert!(r.events().is_empty(), "{:?}", r.events());
+}
+
+#[test]
+fn missing_and_wrong_flags_are_named() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    append(&dir.join(".env"), "PORTFOLIO_HOST=me.test\n");
+    let before = files(&dir);
+    let r = rig(&dir);
+    let host = |h: &str| Some(h.to_string());
+    let split = |admin: Option<String>, pages: Option<String>| Args {
+        mode: Some(DeployMode::Split),
+        admin_host: admin,
+        pages_host: pages,
+        ..Args::default()
+    };
+    for (args, want) in [
+        (Args::default(), &["--mode", "--public-host"][..]),
+        (split(None, None), &["--admin-host", "--pages-host"]),
+        (split(host("a.test"), None), &["--pages-host"]),
+        (split(host("a.test"), host("A.test")), &["a.test", "differ"]),
+        (split(host("me.test"), host("p.test")), &["PORTFOLIO_HOST"]),
+        (split(host("a b"), host("p.test")), &["--admin-host"]),
+        (
+            Args {
+                admin_host: host("a.test"),
+                ..Args::default()
+            },
+            &["--admin-host", "--mode split"],
+        ),
+    ] {
+        let m = usage(go(&dir, &r, &args).0);
+        for w in want {
+            assert!(m.contains(w), "{w}: {m}");
+        }
+    }
+    let m = usage(go(&dir, &r, &split(host("a.test"), None)).0);
+    assert!(!m.contains("--admin-host"), "{m}");
+    assert_eq!(files(&dir), before);
+    assert!(r.events().is_empty());
+}
+
+#[test]
+fn the_questions_suggest_names() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let r = rig(&dir);
+    for host in ["www.blog.test", "admin.blog.test", "pages.blog.test"] {
+        points_here(&r, host);
+        r.fake
+            .on_http(&format!("https://{host}/healthz"), http(200, ""));
+    }
+    // A name that is taken is asked for again.
+    let answers = ["Three", "www.blog.test", "www.blog.test", "", ""];
+    let asked = at_terminal(&dir, &r, &Args::default(), &answers, &[true]);
+    asked.res.unwrap();
+    let defaults: Vec<Option<&str>> = asked.script.asked.iter().map(|a| a.1.as_deref()).collect();
+    assert_eq!(
+        defaults,
+        [
+            Some("blog.test"),
+            Some("admin.blog.test"),
+            Some("admin.blog.test"),
+            Some("pages.blog.test"),
+        ]
+    );
+    let env = env_of(&dir);
+    assert_eq!(env.get("PAGES_HOST").as_deref(), Some("pages.blog.test"));
+    assert_eq!(suggested("admin", "blog.test"), "admin.blog.test");
+    assert_eq!(suggested("pages", "blog.example.com"), "pages.example.com");
+}
+
+#[test]
+fn a_file_that_changes_meanwhile_stops_the_change() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let r = rig(&dir);
+    let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+    let mut ctx = Ctx {
+        dir: dir.clone(),
+        r: &r,
+        ui: &mut ui,
+        dry_run: false,
+    };
+    let env = dir.join(".env");
+    let res = flow(&mut ctx, &rename(), None, &mut |_, _| {
+        append(&env, "NEW=1\n");
+        Ok(true)
+    });
+    let m = failed(res);
+    assert!(
+        m.contains(".env") && m.contains("Nothing was changed"),
+        "{m}"
+    );
+    assert!(started(&r).is_empty());
+    assert_eq!(env_of(&dir).get("NEW").as_deref(), Some("1"));
+    assert!(!dir.join(".change-host").exists());
+}
+
+#[test]
+fn without_docker_nothing_is_written() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let before = files(&dir);
+    let r = rig(&dir);
+    r.on(" ps ", out(1, "", "cannot connect to the Docker daemon"));
+    let (res, _) = go(&dir, &r, &rename());
+    let m = failed(res);
+    assert!(
+        m.contains("Docker daemon") && m.contains("Nothing was changed"),
+        "{m}"
+    );
+    assert_eq!(files(&dir), before);
+}
+
+#[test]
+fn the_portfolios_name_is_not_redirected() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    append(&dir.join(".env"), "PORTFOLIO_HOST=me.test\n");
+    let mut file = CtlFile::load(&dir).unwrap().unwrap();
+    file.old_addresses = vec![old("me.test", OldRole::Blog)];
+    file.save(&dir).unwrap();
+    go(&dir, &rig(&dir), &rename()).0.unwrap();
+    let caddyfile = text(&dir, "Caddyfile.single");
+    assert!(caddyfile.contains("\nblog.test {") && !caddyfile.contains("me.test"));
+}
+
+#[test]
+fn other_commands_wait_for_an_unfinished_change() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    interrupted(&dir);
+    let before = files(&dir);
+    let r = rig(&dir);
+    let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+    let mut ctx = Ctx {
+        dir: dir.clone(),
+        r: &r,
+        ui: &mut ui,
+        dry_run: false,
+    };
+    let publish = config::PublishArgs {
+        addresses: vec!["10.0.0.5:3000".into()],
+        none: false,
+        proxy: vec![],
+        allow_public: false,
+    };
+    let results = [
+        update::run(&mut ctx, false, None, None, None).map(drop),
+        rollback::run(&mut ctx),
+        restore::run(&mut ctx, Some("x".into()), None, None),
+        config::portfolio(&mut ctx, Some("me.test"), false),
+        config::publish(&mut ctx, &publish),
+    ];
+    for res in results {
+        assert!(usage(res).contains("fpostctl change-host"));
+    }
+    assert!(r.events().is_empty(), "{:?}", r.events());
+    assert_eq!(files(&dir), before);
+}
+
+#[test]
+fn change_host_speaks_vietnamese() {
+    set(Lang::Vi);
+    let (_t, dir) = blog(DeployMode::Split, Proxy::Caddy);
+    let (res, cap) = go(&dir, &rig(&dir), &to_single());
+    res.unwrap();
+    let out = cap.out();
+    for want in ["đăng nhập lại", "Giữ bản ghi DNS", "Trang admin"] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    let (res, _) = go(&dir, &rig(&dir), &Args::default());
+    assert!(usage(res).contains("--public-host"));
+    set(Lang::En);
+}

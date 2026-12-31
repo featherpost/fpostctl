@@ -2,7 +2,7 @@
 
 use semver::Version;
 
-use super::{Ctx, human_bytes, init, restore, rollback, service, status, update};
+use super::{Ctx, change_host, human_bytes, init, restore, rollback, service, status, update};
 use crate::docker::{APP, Compose};
 use crate::error::{CtlError, Result};
 use crate::release;
@@ -20,6 +20,7 @@ pub enum Action {
     Restore,
     Rollback,
     Restart,
+    ChangeHost,
     Quit,
 }
 
@@ -38,6 +39,10 @@ pub fn items(state: &RunState, newer: Option<&str>, rollback_ready: bool) -> Vec
         out.push((Action::Rollback, format!("Roll back to {prev}")));
     }
     out.push((Action::Restart, "Restart".into()));
+    out.push((
+        Action::ChangeHost,
+        t!(en: "Change domain\u{2026}", vi: "Đổi tên miền\u{2026}"),
+    ));
     out.push((Action::Quit, "Quit".into()));
     out
 }
@@ -131,6 +136,7 @@ pub fn run(ctx: &mut Ctx, explicit_dir: bool) -> Result<()> {
         Action::Restore => restore::run(ctx, None, None, None),
         Action::Rollback => rollback::run(ctx),
         Action::Restart => service::restart(ctx),
+        Action::ChangeHost => change_host::run(ctx, &change_host::Args::default()),
         Action::Quit => Ok(()),
     }
 }
@@ -166,9 +172,11 @@ mod tests {
                 Action::Snapshot,
                 Action::Restore,
                 Action::Restart,
+                Action::ChangeHost,
                 Action::Quit
             ]
         );
+        assert_eq!(none[5].1, "Change domain\u{2026}");
         let all = items(&state(Some("0.4.0")), Some("0.4.3"), true);
         assert_eq!(all[0], (Action::Update, "Update to 0.4.3".to_string()));
         assert!(all.contains(&(Action::Rollback, "Roll back to 0.4.0".to_string())));

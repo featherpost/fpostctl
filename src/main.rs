@@ -11,7 +11,8 @@ use clap::{CommandFactory, Parser};
 use fp_ctl::cli::{Cli, Command, ConfigCmd};
 use fp_ctl::commands::update::UpdateOutcome;
 use fp_ctl::commands::{
-    Ctx, config, init, menu, remote, restore, rollback, service, status, update, upgrade,
+    Ctx, change_host, config, init, menu, remote, restore, rollback, service, status, update,
+    upgrade,
 };
 use fp_ctl::dir::Source;
 use fp_ctl::error::{CtlError, Result, exit_code};
@@ -112,6 +113,26 @@ fn run(cli: Cli) -> Result<u8> {
             ..
         } => config::print_proxy_config(&mut ctx)?,
         Command::Init { force, .. } => init::run(&mut ctx, force, explicit_dir)?,
+        Command::ChangeHost {
+            mode,
+            public_host,
+            admin_host,
+            pages_host,
+            skip_dns_check,
+            replace_caddyfile,
+            forget_redirects,
+        } => change_host::run(
+            &mut ctx,
+            &change_host::Args {
+                mode,
+                public_host,
+                admin_host,
+                pages_host,
+                skip_dns_check,
+                replace_caddyfile,
+                forget_redirects,
+            },
+        )?,
         Command::Update {
             check,
             to,

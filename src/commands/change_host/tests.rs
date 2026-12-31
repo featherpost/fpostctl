@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use super::*;
 use crate::address::Addresses;
 use crate::address::{OldAddress, OldRole, with_redirects};
-use crate::commands::testutil::{Rig, deployment, same_json};
+use crate::commands::testutil::{CADDY_TYPO, Rig, deployment, same_json};
 use crate::commands::{Validate, config, restore, rollback, service, status, update};
 use crate::envfile::EnvFile;
 use crate::i18n::{Lang, set};
@@ -714,22 +714,17 @@ fn a_folder_docker_made_does_not_block_a_change() {
     assert!(new.is_file());
 }
 
-/// What the real Caddy prints for a wrong line in a file of `caddy.d/`.
-const CADDY_SAYS: &str = "{\"level\":\"info\",\"ts\":1.5,\"msg\":\"using config from file\"}\n\
-     {\"level\":\"error\",\"ts\":1.5,\"msg\":\"adapting config using caddyfile: \
-     /etc/caddy/custom/custom.caddy:5: unrecognized directive: heder\"}\n";
-
 /// Caddy still runs with what it read before the typo; a new container would not start.
 #[test]
 fn a_caddyfile_that_caddy_cannot_read_stops_the_change_before_it_starts() {
     let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
     let before = files(&dir);
     let r = rig(&dir);
-    r.on("caddy validate", out(1, "", CADDY_SAYS));
+    r.on("caddy validate", out(1, "", CADDY_TYPO));
     let (res, _) = go(&dir, &r, &rename());
     let m = failed(res);
     assert!(
-        m.contains("custom.caddy:5: unrecognized directive: heder"),
+        m.contains("custom.caddy:1: unrecognized directive: heder"),
         "{m}"
     );
     assert!(m.contains("Nothing was changed"), "{m}");
@@ -744,20 +739,71 @@ fn a_caddyfile_that_caddy_cannot_read_stops_the_change_before_it_starts() {
 fn a_new_container_reads_the_caddyfile_not_the_running_one() {
     let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
     let r = rig(&dir);
-    r.on(
-        "exec -T caddy",
-        out(1, "", "Error: reading config from file: no such file\n"),
-    );
     let (res, cap) = go(&dir, &r, &rename());
     assert!(res.is_ok(), "{res:?} {}", cap.out());
     let asked = r.events().iter().position(|e| {
-        e.contains("run --rm --no-deps -T caddy caddy validate --config /etc/caddy/Caddyfile")
+        e.contains(
+            "run --rm --no-deps -T --entrypoint caddy caddy validate --config /etc/caddy/Caddyfile",
+        )
     });
     let first_start = r
         .events()
         .iter()
         .position(|e| e.contains("--force-recreate"));
     assert!(asked.is_some() && asked < first_start, "{:?}", r.events());
+}
+
+/// The wait for DNS can take hours, and the owner may edit files meanwhile.
+#[test]
+fn a_typo_made_while_waiting_for_dns_stops_the_change() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let before = files(&dir);
+    let r = rig(&dir);
+    r.on("caddy validate", out(0, "Valid configuration\n", ""));
+    r.on("caddy validate", out(1, "", CADDY_TYPO));
+    let (res, _) = go(&dir, &r, &rename());
+    let m = failed(res);
+    assert!(
+        m.contains("heder") && m.contains("Nothing was changed"),
+        "{m}"
+    );
+    assert_eq!(files(&dir), before);
+    assert!(started(&r).is_empty());
+}
+
+#[test]
+fn a_missing_caddy_d_stops_the_change_before_docker_makes_one() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    std::fs::remove_dir_all(dir.join("caddy.d")).unwrap();
+    let r = rig(&dir);
+    let (res, _) = go(&dir, &r, &rename());
+    let m = failed(res);
+    assert!(
+        m.contains("caddy.d") && m.contains("Nothing was changed"),
+        "{m}"
+    );
+    assert!(!r.events().iter().any(|e| e.contains(" run ")));
+    assert!(started(&r).is_empty());
+}
+
+/// Putting back is the way out: a typo in `caddy.d` must not stand in its way.
+#[test]
+fn putting_back_does_not_ask_whether_caddy_can_read_its_configuration() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let before = files(&dir);
+    interrupted(&dir);
+    assert_ne!(files(&dir), before);
+    let r = rig(&dir);
+    r.on("caddy validate", out(1, "", CADDY_TYPO));
+    let (res, _) = go(&dir, &r, &rename());
+    assert!(failed(res).contains("heder"));
+    assert_eq!(files(&dir), before);
+    let put_back = r
+        .events()
+        .iter()
+        .position(|e| e.contains("--force-recreate"));
+    let asked = r.events().iter().position(|e| e.contains("caddy validate"));
+    assert!(put_back.is_some() && put_back < asked, "{:?}", r.events());
 }
 
 /// No host can be asked, so only Caddy's container can tell.

@@ -660,6 +660,21 @@ mod tests {
     }
 
     #[test]
+    fn a_typo_for_caddy_does_not_stop_a_restore() {
+        let (_t, dir) = deployment(5);
+        let fail = Out {
+            code: 1,
+            stdout: String::new(),
+            stderr: crate::commands::testutil::CADDY_TYPO.into(),
+        };
+        versioned_snapshot(&dir);
+        let r = rig(&dir);
+        r.on("caddy validate", fail);
+        local_go(&dir, &r, &mut |_, _| Ok(true)).unwrap();
+        assert!(!r.events().iter().any(|e| e.contains("caddy validate")));
+    }
+
+    #[test]
     fn declined_local_restore_changes_nothing() {
         let (_t, dir) = deployment(5);
         versioned_snapshot(&dir);

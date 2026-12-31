@@ -43,8 +43,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
-      # The redirects from old addresses, in a real Caddy.
-      - run: cargo test --locked --test redirects -- --ignored
+      # The redirects from old addresses and the check of the configuration, in a real Caddy.
+      - run: cargo test --locked --test redirects --test caddy_check -- --ignored
 
   installer:
     name: install.sh · ${{ matrix.image }} · ${{ matrix.runner }}

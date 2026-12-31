@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use std::time::Duration;
 
-use crate::docker::Compose;
+use crate::caddy::{self, Trouble};
 use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
 use crate::files::cannot_read;
@@ -95,15 +95,50 @@ impl Ask for Terminal {
 }
 
 /// Before Caddy gets a new container: an error when it could not start with the files as they
-/// are. Putting the old files back would not help then, since the wrong line was there before.
-pub(crate) fn refuse_unreadable_caddyfile(ctx: &Ctx) -> Result<()> {
-    match Compose::new(ctx.r, &ctx.dir).caddy_refuses()? {
-        None => Ok(()),
-        Some(why) => Err(CtlError::Failed(t!(
-            en: "Caddy cannot read its configuration: {why}\nNothing was changed. The blog still runs with what Caddy read before. Correct that line (your own lines are in the folder caddy.d), then run the command again",
-            vi: "Caddy không đọc được cấu hình: {why}\nChưa có gì thay đổi. Blog vẫn chạy với cấu hình Caddy đã đọc trước đó. Hãy sửa dòng đó (các dòng bạn tự thêm nằm trong thư mục caddy.d), rồi chạy lại lệnh"
-        ))),
+/// are and `change`. Putting the old files back would not help then, since the mistake was there
+/// before. Never for a rollback, a restore or putting back: those are the way out.
+pub(crate) fn refuse_unreadable_caddyfile(
+    ctx: &mut Ctx,
+    env: &EnvFile,
+    change: caddy::Change,
+) -> Result<()> {
+    let Some(trouble) = check_caddyfile(ctx, env, change) else {
+        return Ok(());
+    };
+    let (about, wrong) = trouble.told();
+    Err(CtlError::Failed(match trouble {
+        Trouble::Refused(why) => t!(
+            en: "Caddy cannot read its configuration: {why}\nNothing was changed. Correct this, then run the command again. Your own lines are in the folder caddy.d; the mistake can also be in .env or in the Caddyfile",
+            vi: "Caddy không đọc được cấu hình: {why}\nChưa có gì thay đổi. Hãy sửa lỗi này rồi chạy lại lệnh. Các dòng bạn tự thêm nằm trong thư mục caddy.d; lỗi cũng có thể nằm trong .env hoặc Caddyfile"
+        ),
+        Trouble::NotAsked(_) => t!(
+            en: "{wrong}\nNothing was changed",
+            vi: "{wrong}\nChưa có gì thay đổi"
+        ),
+        Trouble::NoFile(_) | Trouble::NoFolder => t!(
+            en: "{about}: {wrong}\nNothing was changed",
+            vi: "{about}: {wrong}\nChưa có gì thay đổi"
+        ),
+    }))
+}
+
+/// [`caddy::trouble`], shown as a step: a new container takes a moment, and longer when Docker
+/// has to fetch the image.
+pub(crate) fn check_caddyfile(
+    ctx: &mut Ctx,
+    env: &EnvFile,
+    change: caddy::Change,
+) -> Option<Trouble> {
+    let step = ctx.ui.step_start(&t!(
+        en: "Checking Caddy's configuration",
+        vi: "Đang kiểm tra cấu hình Caddy"
+    ));
+    let trouble = caddy::trouble(ctx.r, &ctx.dir, env, change);
+    match trouble {
+        None => ctx.ui.step_ok(step, ""),
+        Some(_) => ctx.ui.step_fail(step, ""),
     }
+    trouble
 }
 
 /// The deployment's `.env`.
@@ -428,6 +463,19 @@ pub(crate) mod testutil {
         std::fs::create_dir_all(dir.join("data")).unwrap();
         (tmp, dir)
     }
+
+    /// What Compose and Caddy really print when a new container of Caddy finds a wrong line in a
+    /// file of `caddy.d/`.
+    pub const CADDY_TYPO: &str = " Container blog-caddy-run-95be0c142530 Creating \n \
+        Container blog-caddy-run-95be0c142530 Created \n\
+        {\"level\":\"info\",\"ts\":1798727525.4,\"msg\":\"using config from file\",\"file\":\"/etc/caddy/Caddyfile\"}\n\
+        {\"level\":\"error\",\"ts\":1798727525.4,\"msg\":\"adapting config using caddyfile: \
+        /etc/caddy/custom/custom.caddy:1: unrecognized directive: heder\"}\n";
+
+    /// What Compose prints (shortened) when Caddy's image is not here and cannot be pulled.
+    pub const NO_IMAGE: &str = " Image caddy:2.11-alpine Pulling \n \
+        Image caddy:2.11-alpine Error failed to resolve reference \"caddy:2.11-alpine\": connection refused\n\
+        Error response from daemon: failed to resolve reference \"caddy:2.11-alpine\": connection refused\n";
 
     /// What `run` prints with `--json`, once it is certain that it prints the same bytes in both
     /// languages.

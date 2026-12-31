@@ -146,31 +146,6 @@ impl<'a> Compose<'a> {
             .map(drop)
     }
 
-    /// Why a new Caddy container could not start with the files as they are, or `None`. The
-    /// running one cannot tell: it keeps what it read at its start, and a Caddyfile that was
-    /// replaced since is not the one it has.
-    pub fn caddy_refuses(&self) -> Result<Option<String>> {
-        let out = self.r.run(&self.cmd(&[
-            "run",
-            "--rm",
-            "--no-deps",
-            "-T",
-            "caddy",
-            "caddy",
-            "validate",
-            "--config",
-            "/etc/caddy/Caddyfile",
-        ]))?;
-        if out.code == 0 {
-            return Ok(None);
-        }
-        let said = match out.stderr.trim() {
-            "" => out.stdout.trim(),
-            err => err,
-        };
-        Ok(Some(caddy_error(said).unwrap_or_else(|| said.to_string())))
-    }
-
     /// `--all` so a container that exited shows as such instead of as missing.
     pub fn health(&self, service: &str) -> Result<Health> {
         let out = self.run_ok(&["ps", "--all", "--format", "json", service])?;
@@ -312,26 +287,6 @@ impl<'a> Compose<'a> {
     }
 }
 
-/// The last error in what Caddy printed: the message of its JSON log line, or the text after
-/// `Error:`. `None` when there is neither.
-fn caddy_error(said: &str) -> Option<String> {
-    said.lines().rev().find_map(|line| {
-        let line = line.trim();
-        if let Some(text) = line.strip_prefix("Error:") {
-            return Some(text.trim().to_string());
-        }
-        let log: serde_json::Value = serde_json::from_str(line).ok()?;
-        if log["level"] != "error" {
-            return None;
-        }
-        let msg = log["msg"].as_str()?;
-        Some(match log["error"].as_str() {
-            Some(error) => format!("{msg}: {error}"),
-            None => msg.to_string(),
-        })
-    })
-}
-
 /// Reads `docker compose ps --format json`: one object per line, or one array (older Compose).
 fn parse_health(service: &str, text: &str) -> Result<Health> {
     let bad = |err: serde_json::Error| {
@@ -353,7 +308,16 @@ fn parse_health(service: &str, text: &str) -> Result<Health> {
     let field = |v: &serde_json::Value, k: &str| {
         v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
     };
-    let Some(item) = items.iter().find(|v| field(v, "Service") == service) else {
+    // `compose run` makes a container of the service too, beside the one that serves.
+    let one_off = |v: &serde_json::Value| {
+        field(v, "Labels")
+            .split(',')
+            .any(|l| l == "com.docker.compose.oneoff=True")
+    };
+    let Some(item) = items
+        .iter()
+        .find(|v| field(v, "Service") == service && !one_off(v))
+    else {
         return Ok(Health::Missing);
     };
     Ok(
@@ -516,6 +480,14 @@ mod tests {
         let restarting = "{\"Service\":\"featherpost\",\"State\":\"restarting\",\"Health\":\"\"}";
         assert_eq!(parse_health(APP, restarting).unwrap(), Health::Restarting);
         assert!(parse_health(APP, "not json").is_err());
+        // What `compose run` started is not the service.
+        let one_off = "{\"Service\":\"caddy\",\"State\":\"running\",\"Health\":\"\",\
+            \"Labels\":\"a=b,com.docker.compose.oneoff=True,com.docker.compose.service=caddy\"}\n";
+        assert_eq!(parse_health("caddy", one_off).unwrap(), Health::Missing);
+        let service = "{\"Service\":\"caddy\",\"State\":\"restarting\",\"Health\":\"\",\
+            \"Labels\":\"com.docker.compose.oneoff=False\"}\n";
+        let both = format!("{one_off}{service}");
+        assert_eq!(parse_health("caddy", &both).unwrap(), Health::Restarting);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 pub mod i18n;
 
 pub mod address;
+pub mod caddy;
 pub mod cli;
 pub mod cli_help;
 pub mod commands;

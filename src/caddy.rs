@@ -1,0 +1,292 @@
+//! Asks a new container of the bundled Caddy whether it can read its configuration.
+
+use std::path::{Path, PathBuf};
+
+use crate::docker::Compose;
+use crate::envfile::{EnvFile, PORTFOLIO_HOST};
+use crate::error::Result;
+use crate::files;
+use crate::runner::Runner;
+use crate::snapshot::caddyfile_in;
+
+/// Where the Compose file mounts the Caddyfile.
+const CADDYFILE: &str = "/etc/caddy/Caddyfile";
+/// What the Compose file gives Caddy when `.env` has no `PORTFOLIO_HOST`.
+const NO_PORTFOLIO: &str = "http://portfolio.invalid";
+/// Holds a Caddyfile that is not in use yet, while Caddy is asked about it.
+const NEW_CADDYFILE: &str = ".Caddyfile.fpostctl-check";
+
+/// What a command is about to change. Caddy is asked about its configuration with this change,
+/// so that a command which repairs it is not refused.
+#[derive(Clone, Copy, Default)]
+pub struct Change<'a> {
+    /// The new `PORTFOLIO_HOST`; an empty one takes it away.
+    pub portfolio: Option<&'a str>,
+    /// The new text of the Caddyfile.
+    pub caddyfile: Option<&'a str>,
+}
+
+/// Why a new Caddy container would not start, or why nobody knows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// The Caddyfile, as `CADDYFILE` names it, is not a file.
+    NoFile(String),
+    /// The Compose file mounts `caddy.d/`, which is not there.
+    NoFolder,
+    /// Caddy's own words.
+    Refused(String),
+    /// Caddy could not be asked: what Docker said.
+    NotAsked(String),
+}
+
+impl Trouble {
+    /// What it is about, and what is wrong with it.
+    pub fn told(&self) -> (String, String) {
+        match self {
+            Trouble::NoFile(path) => (
+                path.clone(),
+                t!(
+                    en: "Caddy's configuration (CADDYFILE in .env) is missing, or is not a file",
+                    vi: "không có tệp cấu hình Caddy này (CADDYFILE trong .env), hoặc đây không phải là tệp"
+                ),
+            ),
+            Trouble::NoFolder => (
+                "caddy.d".into(),
+                t!(
+                    en: "this folder is missing: create it, it may be empty",
+                    vi: "không có thư mục này: hãy tạo lại, để trống cũng được"
+                ),
+            ),
+            Trouble::Refused(why) => ("caddy".into(), why.clone()),
+            Trouble::NotAsked(why) => (
+                "caddy".into(),
+                t!(
+                    en: "could not check Caddy's configuration: {why}",
+                    vi: "không kiểm tra được cấu hình Caddy: {why}"
+                ),
+            ),
+        }
+    }
+}
+
+/// What keeps a new Caddy container from starting with the files as they are and `change`, or
+/// `None`. The running one cannot tell: it keeps what it read at its start, and a Caddyfile that
+/// was replaced since is not the one it has.
+pub fn trouble(r: &dyn Runner, dir: &Path, env: &EnvFile, change: Change) -> Option<Trouble> {
+    let name = caddyfile_in(env);
+    let used = dir.join(&name);
+    // In the place of a missing one, Docker makes a folder that belongs to root.
+    if !used.is_file() {
+        return Some(Trouble::NoFile(name));
+    }
+    if mounts_caddy_d(dir) && !dir.join("caddy.d").exists() {
+        return Some(Trouble::NoFolder);
+    }
+    ask(r, dir, &used, change).unwrap_or_else(|e| Some(Trouble::NotAsked(e.to_string())))
+}
+
+/// Whether the Compose file has `caddy.d/` in its short form, for which Docker makes the folder.
+fn mounts_caddy_d(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("docker-compose.yml")).is_ok_and(|text| {
+        text.lines()
+            .map(str::trim)
+            .any(|l| !l.starts_with('#') && l.contains("./caddy.d:"))
+    })
+}
+
+/// Removes the file when dropped.
+struct Temporary(PathBuf);
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn ask(r: &dyn Runner, dir: &Path, used: &Path, change: Change) -> Result<Option<Trouble>> {
+    let mut args: Vec<String> = ["run", "--rm", "--no-deps", "-T"].map(String::from).into();
+    if let Some(host) = change.portfolio {
+        let host = if host.is_empty() { NO_PORTFOLIO } else { host };
+        args.extend(["-e".into(), format!("{PORTFOLIO_HOST}={host}")]);
+    }
+    let mut _new = None;
+    if let Some(text) = change.caddyfile {
+        // In this folder, which Docker can mount, and as readable as the one in use.
+        let path = std::path::absolute(dir)?.join(NEW_CADDYFILE);
+        let mode = std::os::unix::fs::PermissionsExt::mode(&used.metadata()?.permissions());
+        files::replace(&path, text.as_bytes(), Some(mode & 0o777))?;
+        args.extend(["-v".into(), format!("{}:{CADDYFILE}:ro", path.display())]);
+        _new = Some(Temporary(path));
+    }
+    // The entrypoint by name: a custom image may have another one.
+    args.extend(
+        [
+            "--entrypoint",
+            "caddy",
+            "caddy",
+            "validate",
+            "--config",
+            CADDYFILE,
+        ]
+        .map(String::from),
+    );
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = r.run(&Compose::new(r, dir).cmd(&args))?;
+    if out.code == 0 {
+        return Ok(None);
+    }
+    let said = match out.stderr.trim() {
+        "" => &out.stdout,
+        _ => &out.stderr,
+    };
+    Ok(Some(match caddy_error(said) {
+        Some(why) => Trouble::Refused(why),
+        None => Trouble::NotAsked(
+            docker_error(said)
+                .unwrap_or_else(|| t!(en: "exit code {}", vi: "mã thoát {}", out.code)),
+        ),
+    }))
+}
+
+/// A line of Caddy's log.
+fn caddy_log(line: &str) -> Option<serde_json::Value> {
+    let log: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    (log["level"].is_string() && log["msg"].is_string()).then_some(log)
+}
+
+/// The last error in what Caddy printed: the message of its log line, or the text after
+/// `Error:`. `None` when there is neither, or when Caddy did not get to run: Docker can print
+/// `Error:` too, but no log line.
+fn caddy_error(said: &str) -> Option<String> {
+    if !said.lines().any(|l| caddy_log(l).is_some()) {
+        return None;
+    }
+    said.lines().rev().find_map(|line| {
+        if let Some(text) = line.trim().strip_prefix("Error:") {
+            return Some(text.trim().to_string());
+        }
+        let log = caddy_log(line)?;
+        if log["level"] != "error" {
+            return None;
+        }
+        let msg = log["msg"].as_str()?;
+        Some(match log["error"].as_str() {
+            Some(error) => format!("{msg}: {error}"),
+            None => msg.to_string(),
+        })
+    })
+}
+
+/// The reason in what Compose printed: its first line that is not progress (which Compose
+/// starts with a space), a warning or Caddy's log.
+fn docker_error(said: &str) -> Option<String> {
+    said.lines()
+        .find(|l| {
+            !l.trim().is_empty()
+                && !l.starts_with(' ')
+                && !l.starts_with("time=")
+                && caddy_log(l).is_none()
+        })
+        .map(|l| l.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::testutil::{CADDY_TYPO, NO_IMAGE};
+    use crate::runner::Out;
+    use crate::runner::fake::FakeRunner;
+
+    /// The trouble when the check ends with `code` and prints `stderr`.
+    fn after(code: i32, stderr: &str) -> Option<Trouble> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Caddyfile.split"), "").unwrap();
+        let r = FakeRunner::new();
+        r.on(
+            "docker compose",
+            Out {
+                code,
+                stdout: String::new(),
+                stderr: stderr.into(),
+            },
+        );
+        trouble(&r, dir.path(), &EnvFile::parse(""), Change::default())
+    }
+
+    fn refused(why: &str) -> Option<Trouble> {
+        Some(Trouble::Refused(why.into()))
+    }
+
+    fn not_asked(why: &str) -> Option<Trouble> {
+        Some(Trouble::NotAsked(why.into()))
+    }
+
+    #[test]
+    fn caddys_own_error_is_found_among_its_log_lines() {
+        assert_eq!(after(0, CADDY_TYPO), None);
+        assert_eq!(
+            after(1, CADDY_TYPO),
+            refused(
+                "adapting config using caddyfile: /etc/caddy/custom/custom.caddy:1: \
+                 unrecognized directive: heder"
+            )
+        );
+        // The reason in a field of its own.
+        assert_eq!(
+            after(
+                1,
+                "{\"level\":\"error\",\"msg\":\"loading module\",\"error\":\"no such module\"}\n\
+                 {\"level\":\"info\",\"msg\":\"servers shutting down\"}\n"
+            ),
+            refused("loading module: no such module")
+        );
+        assert_eq!(
+            after(
+                1,
+                "{\"level\":\"info\",\"msg\":\"using config from file\"}\nError: bad directive\n"
+            ),
+            refused("bad directive")
+        );
+    }
+
+    #[test]
+    fn a_failure_of_docker_is_not_caddys() {
+        assert_eq!(
+            after(1, NO_IMAGE),
+            not_asked(
+                "Error response from daemon: failed to resolve reference \
+                 \"caddy:2.11-alpine\": connection refused"
+            )
+        );
+        assert_eq!(
+            after(1, "Error: failed to bind host port\n"),
+            not_asked("Error: failed to bind host port")
+        );
+        assert_eq!(
+            after(
+                1,
+                "time=\"2026-12-31\" level=warning msg=\"version is obsolete\"\n\
+                 yaml: line 2: did not find expected node content\n"
+            ),
+            not_asked("yaml: line 2: did not find expected node content")
+        );
+        // Such as a container that was killed.
+        assert_eq!(
+            after(
+                137,
+                "{\"level\":\"info\",\"msg\":\"using config from file\"}\n"
+            ),
+            not_asked("exit code 137")
+        );
+    }
+
+    #[test]
+    fn a_docker_that_cannot_be_run_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Caddyfile.split"), "").unwrap();
+        let r = FakeRunner::new();
+        r.absent("docker");
+        let res = trouble(&r, dir.path(), &EnvFile::parse(""), Change::default());
+        assert!(matches!(res, Some(Trouble::NotAsked(_))), "{res:?}");
+    }
+}

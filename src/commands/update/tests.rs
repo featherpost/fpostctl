@@ -990,6 +990,24 @@ fn failed_preflight_runs_nothing() {
     assert_eq!(state(&s.dir).version, "0.4.2");
 }
 
+/// Caddy is down because of the typo; the update would fail for it and be rolled back.
+#[test]
+fn a_line_caddy_cannot_read_stops_the_update() {
+    use crate::commands::testutil::CADDY_TYPO;
+    let restarting = "{\"Service\":\"caddy\",\"State\":\"restarting\",\"Health\":\"\"}\n";
+    let s = setup_with(&[HEALTHY], |rig| {
+        rig.on("caddy validate", fail(CADDY_TYPO));
+        rig.on("--format json caddy", ok(restarting));
+    });
+    let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+    let err = go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap_err();
+    let m = err.to_string();
+    assert!(m.contains("custom.caddy:1: unrecognized directive"), "{m}");
+    assert!(m.contains("nothing was changed"), "{m}");
+    assert!(!s.rig.labels().contains(&"tar files"));
+    assert_eq!(state(&s.dir).version, "0.4.2");
+}
+
 const IMAGE_COMPOSE: &str = "services:\n  featherpost:\n    image: ${FEATHERPOST_IMAGE:-ghcr.io/featherpost/featherpost}:${FEATHERPOST_VERSION}\n";
 
 #[test]

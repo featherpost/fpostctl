@@ -16,6 +16,7 @@ use super::{
 use crate::address::{
     self, Addresses, OldAddress, redirects_by_hand, with_current_redirects, with_redirects,
 };
+use crate::caddy::Change;
 use crate::dns::{self, DnsOutcome, NoPrompt};
 use crate::docker::{APP, Compose};
 use crate::envfile::{EnvFile, PORTFOLIO_HOST, write_private};
@@ -206,7 +207,7 @@ fn flow(
         ))
     })?;
     if file.proxy == Proxy::Caddy {
-        refuse_unreadable_caddyfile(ctx)?;
+        refuse_unreadable_caddyfile(ctx, &env, Change::default())?;
     }
     let new = plan.new_names();
     // The names to go on with although nobody knows where they point.
@@ -215,14 +216,19 @@ fn flow(
     } else if a.skip_dns_check {
         new
     } else {
-        match dns::wait(ctx.r, ctx.ui, reborrow(&mut ask), &new, NoPrompt::Fail)? {
+        let skipped = match dns::wait(ctx.r, ctx.ui, reborrow(&mut ask), &new, NoPrompt::Fail)? {
             DnsOutcome::Ready => Vec::new(),
             DnsOutcome::Skipped(names) => names,
             DnsOutcome::Quit => {
                 nothing_changed(ctx, &file, &env);
                 return Ok(());
             }
+        };
+        // That can take hours, in which the owner may have edited a file.
+        if file.proxy == Proxy::Caddy {
+            refuse_unreadable_caddyfile(ctx, &env, Change::default())?;
         }
+        skipped
     };
     plan.check_unchanged(&ctx.dir)?;
     let paths: Vec<PathBuf> = plan.seen.iter().map(|(path, _)| path.clone()).collect();

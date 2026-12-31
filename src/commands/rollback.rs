@@ -558,6 +558,23 @@ mod tests {
     }
 
     #[test]
+    fn a_typo_for_caddy_does_not_stop_a_rollback() {
+        let (_t, dir) = deployment(5);
+        let fail = Out {
+            code: 1,
+            stdout: String::new(),
+            stderr: crate::commands::testutil::CADDY_TYPO.into(),
+        };
+        set_state(&dir, "0.4.3", Some("0.4.2"), Some(NAME));
+        make_snapshot(&dir);
+        let r = rig(&dir);
+        r.on("caddy validate", fail);
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+        go(&dir, &r, &mut ui, false, &mut |_, _| Ok(true)).unwrap();
+        assert!(!r.events().iter().any(|e| e.contains("caddy validate")));
+    }
+
+    #[test]
     fn automatic_rollback_asks_nothing() {
         let (_t, dir) = deployment(5);
         set_state(&dir, "0.4.3", Some("0.4.2"), Some(NAME));

@@ -2,8 +2,9 @@
 
 use serde_json::json;
 
-use super::{Ctx, hosts, read_env, refuse_unreadable_caddyfile};
+use super::{Ctx, check_caddyfile, hosts, read_env, refuse_unreadable_caddyfile};
 use crate::address::{self, Addresses, with_redirects};
+use crate::caddy::{self, Change, Trouble};
 use crate::docker::{APP, Compose, Health};
 use crate::envfile::{Finding, Level, PORTFOLIO_HOST, write_private};
 use crate::error::{CtlError, Result};
@@ -148,10 +149,19 @@ fn container_trust(ctx: &Ctx, env: &crate::envfile::EnvFile, file: &CtlFile) -> 
 pub fn findings(ctx: &Ctx) -> Result<Vec<Finding>> {
     let file = state::require(&ctx.dir)?;
     let env = read_env(&ctx.dir)?;
-    findings_in(ctx, &file, &env)
+    let trouble = (file.proxy == Proxy::Caddy)
+        .then(|| caddy::trouble(ctx.r, &ctx.dir, &env, Change::default()))
+        .flatten();
+    findings_in(ctx, &file, &env, trouble.as_ref())
 }
 
-fn findings_in(ctx: &Ctx, file: &CtlFile, env: &crate::envfile::EnvFile) -> Result<Vec<Finding>> {
+/// `trouble`: what is wrong with the configuration of the bundled Caddy.
+fn findings_in(
+    ctx: &Ctx,
+    file: &CtlFile,
+    env: &crate::envfile::EnvFile,
+    trouble: Option<&Trouble>,
+) -> Result<Vec<Finding>> {
     let missing = || {
         t!(
             en: "is missing: run {init}",
@@ -177,17 +187,22 @@ fn findings_in(ctx: &Ctx, file: &CtlFile, env: &crate::envfile::EnvFile) -> Resu
             c.health("caddy"),
             Ok(Health::Healthy | Health::Starting | Health::Unhealthy)
         );
-        if running {
-            if let Some(why) = c.caddy_refuses()? {
-                out.push(finding(Level::Error, "caddy", why));
+        match trouble {
+            // Told below.
+            Some(Trouble::NoFile(_)) if caddyfile_name(env) == name => {}
+            Some(trouble) => {
+                let (key, message) = trouble.told();
+                out.push(finding(Level::Error, &key, message));
             }
-        } else {
+            None => {}
+        }
+        if !running {
             out.push(finding(
                 Level::Warning,
                 name,
                 t!(
-                    en: "caddy is not running: Caddyfile not validated",
-                    vi: "caddy không chạy: chưa kiểm tra được Caddyfile"
+                    en: "caddy is not running",
+                    vi: "caddy không chạy"
                 ),
             ));
         }
@@ -235,11 +250,25 @@ fn findings_in(ctx: &Ctx, file: &CtlFile, env: &crate::envfile::EnvFile) -> Resu
 pub fn check(ctx: &mut Ctx) -> Result<()> {
     let file = state::require(&ctx.dir)?;
     let env = read_env(&ctx.dir)?;
+    if ctx.ui.mode != Mode::Json {
+        ctx.ui.intro(&t!(
+            en: "Featherpost config check",
+            vi: "Kiểm tra cấu hình Featherpost"
+        ));
+    }
+    let find = |ctx: &mut Ctx| {
+        let trouble = if file.proxy == Proxy::Caddy {
+            check_caddyfile(ctx, &env, Change::default())
+        } else {
+            None
+        };
+        findings_in(ctx, &file, &env, trouble.as_ref())
+    };
     // The messages are values in `--json`, in English.
     let list = if ctx.ui.mode == Mode::Json {
-        i18n::in_english(|| findings_in(ctx, &file, &env))
+        i18n::in_english(|| find(ctx))
     } else {
-        findings_in(ctx, &file, &env)
+        find(ctx)
     }?;
     let errors = list.iter().filter(|f| f.level == Level::Error).count();
     let word = |l: Level| {
@@ -259,10 +288,6 @@ pub fn check(ctx: &mut Ctx) -> Result<()> {
         ctx.ui.json(&value);
     } else {
         let ui = &mut *ctx.ui;
-        ui.intro(&t!(
-            en: "Featherpost config check",
-            vi: "Kiểm tra cấu hình Featherpost"
-        ));
         for f in &list {
             let (key, message) = (&f.key, &f.message);
             match f.level {
@@ -878,7 +903,11 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
         return Ok(());
     }
     if caddy {
-        refuse_unreadable_caddyfile(ctx)?;
+        let change = Change {
+            portfolio: Some(new.as_deref().unwrap_or_default()),
+            caddyfile: caddyfile.as_ref().map(|c| c.after.as_str()),
+        };
+        refuse_unreadable_caddyfile(ctx, &env, change)?;
     }
     let state_before = std::fs::read(ctx.dir.join(FILE_NAME))?;
     // `.env` last: when this stops half way, the same command does the rest.
@@ -1043,6 +1072,7 @@ pub fn print_proxy_config(ctx: &mut Ctx) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::testutil::{CADDY_TYPO, NO_IMAGE};
     use crate::commands::testutil::{deployment, same_json};
     use crate::error::CtlError;
     use crate::runner::fake::FakeRunner;
@@ -1118,8 +1148,8 @@ mod tests {
         std::fs::write(dir.join("Caddyfile.split"), "blog.example {}\n").unwrap();
         let r = FakeRunner::new();
         r.on(
-            &format!("{P} {} run --rm --no-deps -T caddy", dir.display()),
-            out(1, "", "Error: bad directive"),
+            &format!("{P} {} run --rm --no-deps -T", dir.display()),
+            out(1, "", CADDY_TYPO),
         );
         r.on(&format!("{P} "), out(0, CADDY_PS, ""));
         r.on_http(
@@ -1134,7 +1164,8 @@ mod tests {
         let o = cap.out();
         for want in [
             "docker-compose.yml",
-            "caddy: bad directive",
+            "error: caddy: adapting config using caddyfile: /etc/caddy/custom/custom.caddy:1: \
+             unrecognized directive: heder\n",
             "blog.example",
             "connection refused",
             "DEPLOY_MODE",
@@ -1150,7 +1181,7 @@ mod tests {
         good(&dir);
         let r = FakeRunner::new();
         script_ok(&r);
-        // `exec` shares the prefix with ps; the same scripted answer (exit 0) is fine
+        // The check of the Caddyfile and `ps` share a prefix: one answer (exit 0) does for both.
         let (res, cap) = ctx_run(dir, &r, Mode::Plain);
         res.unwrap_or_else(|e| panic!("{e}\n{}", cap.out()));
         assert!(!cap.out().contains("hunter2"));
@@ -1183,10 +1214,85 @@ mod tests {
         res.unwrap_or_else(|e| panic!("{e}\n{}", cap.out()));
         assert!(
             cap.out()
-                .contains("caddy is not running: Caddyfile not validated"),
+                .contains("warning: Caddyfile.split: caddy is not running\n"),
             "{}",
             cap.out()
         );
+        assert_eq!(caddy_checks(&r).len(), 1);
+    }
+
+    /// The commands that asked a new container of Caddy.
+    fn caddy_checks(r: &FakeRunner) -> Vec<String> {
+        let mut calls = r.calls();
+        calls.retain(|c| c.contains(" caddy validate "));
+        calls
+    }
+
+    /// A good deployment where Caddy is `state` and a new container of it prints `said`.
+    fn check_with(state: &str, said: &str) -> String {
+        let (_t, dir) = deployment(5);
+        good(&dir);
+        let r = FakeRunner::new();
+        r.on(&format!("{P} {} ps", dir.display()), caddy_is(state));
+        r.on(&format!("{P} {} run", dir.display()), out(1, "", said));
+        script_ok(&r);
+        let (res, cap) = ctx_run(dir, &r, Mode::Plain);
+        assert!(res.is_err(), "{}", cap.out());
+        cap.out()
+    }
+
+    /// The typo is what keeps Caddy down, so this is when the line must be named.
+    #[test]
+    fn check_names_the_line_that_keeps_caddy_from_starting() {
+        for state in ["restarting", "exited"] {
+            let o = check_with(state, CADDY_TYPO);
+            assert!(o.contains("custom.caddy:1: unrecognized directive"), "{o}");
+            assert!(o.contains("caddy is not running\n"), "{o}");
+        }
+    }
+
+    #[test]
+    fn check_does_not_blame_the_caddyfile_for_docker() {
+        let o = check_with("running", NO_IMAGE);
+        assert!(
+            o.contains(
+                "error: caddy: could not check Caddy's configuration: Error response from daemon: \
+                 failed to resolve reference"
+            ),
+            "{o}"
+        );
+        assert!(!o.contains("Pulling"), "{o}");
+    }
+
+    /// Docker would make a folder, owned by root, in the place of what is missing.
+    #[test]
+    fn check_runs_nothing_when_a_mounted_file_or_folder_is_missing() {
+        for (name, want) in [
+            ("Caddyfile.split", "error: Caddyfile.split: is missing"),
+            ("mine/Caddyfile", "error: ./mine/Caddyfile: "),
+            ("caddy.d", "error: caddy.d: "),
+        ] {
+            let (_t, dir) = deployment(5);
+            with_caddy(&dir);
+            if name == "mine/Caddyfile" {
+                // A folder that Docker made earlier is no better.
+                std::fs::create_dir_all(dir.join(name)).unwrap();
+                let env = env_of(&dir) + "CADDYFILE=./mine/Caddyfile\n";
+                std::fs::write(dir.join(".env"), env).unwrap();
+            } else if name == "caddy.d" {
+                std::fs::remove_dir(dir.join(name)).unwrap();
+            } else {
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
+            let r = FakeRunner::new();
+            script_ok(&r);
+            let (res, cap) = ctx_run(dir, &r, Mode::Plain);
+            let o = cap.out();
+            assert!(res.is_err(), "{o}");
+            assert!(o.contains(want), "missing `{want}` in:\n{o}");
+            assert_eq!(o.matches("error: ").count(), 1, "{o}");
+            assert!(caddy_checks(&r).is_empty(), "{:?}", r.calls());
+        }
     }
 
     #[test]
@@ -1745,6 +1851,7 @@ mod tests {
         good(dir);
         std::fs::write(dir.join("docker-compose.yml"), CADDY_COMPOSE).unwrap();
         std::fs::write(dir.join("Caddyfile.split"), SPLIT).unwrap();
+        std::fs::create_dir(dir.join("caddy.d")).unwrap();
     }
 
     fn recreated(r: &FakeRunner) -> Vec<String> {
@@ -1949,22 +2056,88 @@ mod tests {
         let before = files();
         let r = crate::commands::testutil::Rig::new(&dir);
         r.fake.on(&format!("{P} "), out(0, HEALTHY, ""));
-        r.on(
-            "caddy validate",
-            out(
-                1,
-                "",
-                "Error: custom.caddy:5: unrecognized directive: heder\n",
-            ),
-        );
+        r.on("caddy validate", out(1, "", CADDY_TYPO));
         let (res, _) = portfolio_run(&dir, &r, Some("me.example"), PLAIN);
         let m = res.unwrap_err().to_string();
-        assert!(
-            m.contains("directive: heder") && m.contains("Nothing was changed"),
-            "{m}"
-        );
+        for want in ["directive: heder", "Nothing was changed", "caddy.d", ".env"] {
+            assert!(m.contains(want), "missing `{want}` in: {m}");
+        }
+        assert!(!m.contains("still runs"), "{m}");
         assert_eq!(files(), before);
         assert!(!r.events().iter().any(|e| e.contains("--force-recreate")));
+    }
+
+    #[test]
+    fn a_docker_failure_stops_the_portfolio_without_blaming_the_caddyfile() {
+        for (lang, could_not, nothing) in [
+            (Lang::En, "could not check", "Nothing was changed"),
+            (Lang::Vi, "không kiểm tra được", "Chưa có gì thay đổi"),
+        ] {
+            i18n::set(lang);
+            let (_t, dir) = deployment(5);
+            with_caddy(&dir);
+            let before = env_of(&dir);
+            let r = crate::commands::testutil::Rig::new(&dir);
+            r.fake.on(&format!("{P} "), out(0, HEALTHY, ""));
+            r.on("caddy validate", out(1, "", NO_IMAGE));
+            let m = portfolio_run(&dir, &r, Some("me.example"), PLAIN)
+                .0
+                .unwrap_err()
+                .to_string();
+            assert!(m.contains(could_not) && m.contains(nothing), "{m}");
+            assert!(m.contains("Error response from daemon"), "{m}");
+            assert!(!m.contains("caddy.d") && !m.contains("Pulling"), "{m}");
+            assert_eq!(env_of(&dir), before);
+        }
+    }
+
+    /// A wrong domain in `.env` is what this command repairs, so the old one is not asked about.
+    #[test]
+    fn the_portfolio_is_checked_with_the_domain_it_gets() {
+        for (lang, step) in [
+            (Lang::En, "ok: Checking Caddy's configuration\n"),
+            (Lang::Vi, "ok: Đang kiểm tra cấu hình Caddy\n"),
+        ] {
+            i18n::set(lang);
+            let (_t, dir) = deployment(5);
+            with_caddy(&dir);
+            let env = env_of(&dir) + "PORTFOLIO_HOST=blog.example\n";
+            std::fs::write(dir.join(".env"), env).unwrap();
+            let r = FakeRunner::new();
+            r.on(&format!("{P} "), out(0, HEALTHY, ""));
+            let yes = (Mode::Plain, true, false);
+            for (domain, value) in [
+                ("me.example", "me.example"),
+                ("none", "http://portfolio.invalid"),
+            ] {
+                let (res, cap) = portfolio_run(&dir, &r, Some(domain), yes);
+                res.unwrap();
+                assert!(cap.out().contains(step), "{}", cap.out());
+                let asked = caddy_checks(&r).pop().unwrap();
+                let with = format!(" -e PORTFOLIO_HOST={value} ");
+                assert!(asked.contains(&with), "{asked}");
+                // The Caddyfile stays as it is, so the mounted one is right.
+                assert!(!asked.contains(" -v "), "{asked}");
+            }
+        }
+        assert!(CADDY_COMPOSE.contains("${PORTFOLIO_HOST:-http://portfolio.invalid}"));
+    }
+
+    /// Today's Caddyfile still redirects the name, and Caddy takes no name twice.
+    #[test]
+    fn a_portfolio_that_takes_an_old_name_is_checked_with_the_new_caddyfile() {
+        let (_t, dir) = deployment(5);
+        let used = with_own_caddyfile(&dir);
+        let r = FakeRunner::new();
+        r.on(&format!("{P} "), out(0, HEALTHY, ""));
+        portfolio_run(&dir, &r, Some("me.example"), PLAIN)
+            .0
+            .unwrap();
+        let asked = caddy_checks(&r).pop().unwrap();
+        let (_, mount) = asked.split_once(" -v ").unwrap();
+        let (file, _) = mount.split_once(":/etc/caddy/Caddyfile:ro ").unwrap();
+        assert_ne!(std::path::Path::new(file), used);
+        assert!(!std::path::Path::new(file).exists(), "{file} is left");
     }
 
     #[test]
@@ -2304,7 +2477,7 @@ mod tests {
             "Kiểm tra cấu hình Featherpost\n",
             "lỗi: DEPLOY_MODE: chưa được đặt\n",
             "lỗi: docker-compose.yml: không có tệp này: hãy chạy fpostctl init\n",
-            "cảnh báo: Caddyfile.split: caddy không chạy: chưa kiểm tra được Caddyfile\n",
+            "cảnh báo: Caddyfile.split: caddy không chạy\n",
             "lỗi: Caddyfile.split: không có tệp này: hãy chạy fpostctl init\n",
             "lỗi: blog.example: kiểm tra không đạt: connection refused\n",
         ] {

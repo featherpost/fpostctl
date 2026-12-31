@@ -7,8 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::ask::Ask;
-use crate::commands::Ctx;
+use crate::commands::{Ask, Ctx};
 use crate::docker::Compose;
 use crate::error::{CtlError, Result};
 use crate::runner::{Out, Runner, cmd};

@@ -1,8 +1,8 @@
 //! Tests of `init` with scripted answers and a scripted machine.
-use super::ask::Validate;
 use super::docker_setup::{DockerState, ScriptFile, detect, pretty_name};
 use super::existing::{Found, Search, in_docker, in_folders, sudo_home};
 use super::*;
+use crate::commands::Validate;
 use crate::commands::testutil::deployment;
 use crate::envfile::{EnvFile, Level};
 use crate::runner::fake::FakeRunner;
@@ -133,7 +133,12 @@ fn base(dir: &Path, tags: &[&str]) -> FakeRunner {
         ok("Docker Compose version v2.30.0"),
     );
     r.on("docker info", ok("27.3.1\n"));
-    for h in ["blog.example", "admin.example", "pages.example"] {
+    for h in [
+        "blog.example",
+        "admin.example",
+        "pages.example",
+        "old.example",
+    ] {
         r.on_resolve(h, vec![HERE.parse().unwrap()]);
     }
     r.on("docker run --rm", ok(""));
@@ -495,24 +500,52 @@ fn init_no_stable_release_uses_rc_channel() {
 }
 
 #[test]
-fn init_dns_mismatch_is_warning_not_error() {
+fn init_waits_for_dns_and_can_continue_anyway() {
     let (_t, dir) = tempdir();
     let r = machine(&dir, &["v0.4.2"]);
     r.on_resolve("admin.example", vec!["198.51.100.9".parse().unwrap()]);
     r.on_resolve("pages.example", vec![]);
-    let mut s = script(SPLIT_CADDY);
+    let mut s = script(&[SPLIT_CADDY, &["Continue anyway"]].concat());
     let (res, cap) = go(&dir, &r, false, &mut s);
     res.unwrap();
+    assert!(s.answers.is_empty());
     let out = cap.out();
+    for host in ["admin.example", "pages.example"] {
+        let record = |l: &str| l.split_whitespace().eq(["A", host, HERE]);
+        assert!(out.lines().any(record), "{host}: {out}");
+    }
     assert!(
-        out.contains("warning: admin.example points to 198.51.100.9"),
+        out.contains("admin.example points to 198.51.100.9"),
         "{out}"
     );
-    assert!(
-        out.contains("warning: pages.example does not resolve"),
-        "{out}"
-    );
+    assert!(out.contains("pages.example does not resolve"), "{out}");
     assert!(!out.contains("warning: blog.example"), "{out}");
+    assert_eq!(count(&r, "sleep 10000ms"), 12);
+    assert!(CtlFile::load(&dir).unwrap().unwrap().state.is_some());
+}
+
+#[test]
+fn init_that_quits_at_dns_checks_it_again_later() {
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    r.on_resolve("admin.example", vec![]);
+    let mut s = script(&[SPLIT_CADDY, &["Quit and continue later"]].concat());
+    let (res, cap) = go(&dir, &r, false, &mut s);
+    res.unwrap();
+    let hint = format!("fpostctl init --dir {}", dir.display());
+    assert!(cap.out().contains(&hint), "{}", cap.out());
+    assert_eq!(CtlFile::load(&dir).unwrap().unwrap().init_step, Some(1));
+    assert!(!dir.join(".env").exists());
+
+    // Still wrong: the check runs again.
+    let mut s = script(&["Continue from step 2", "Quit and continue later"]);
+    go(&dir, &r, false, &mut s).0.unwrap();
+    assert!(s.answers.is_empty());
+    assert_eq!(CtlFile::load(&dir).unwrap().unwrap().init_step, Some(1));
+
+    r.on_resolve("admin.example", vec![HERE.parse().unwrap()]);
+    let mut s = script(&["Continue from step 2"]);
+    go(&dir, &r, false, &mut s).0.unwrap();
     assert!(CtlFile::load(&dir).unwrap().unwrap().state.is_some());
 }
 

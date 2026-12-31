@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::commands::Ctx;
+use crate::commands::{Ask, Ctx};
 use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
 use crate::runner::{Runner, cmd};
@@ -13,66 +13,6 @@ use crate::templates::{
 };
 use crate::types::{DeployMode, Proxy};
 use crate::ui::Ui;
-
-/// Checks a typed answer; the error is shown under the prompt.
-pub(crate) type Validate = fn(&str) -> std::result::Result<(), String>;
-
-/// Where the answers come from: the terminal, or a script in tests.
-pub(crate) trait Ask {
-    /// The index of the chosen label.
-    fn choose(&mut self, ui: &mut Ui, prompt: &str, labels: &[&str]) -> Result<usize>;
-    fn text(
-        &mut self,
-        ui: &mut Ui,
-        prompt: &str,
-        default: Option<&str>,
-        validate: Validate,
-    ) -> Result<String>;
-    /// A text question that may be left empty.
-    fn text_optional(
-        &mut self,
-        ui: &mut Ui,
-        prompt: &str,
-        default: Option<&str>,
-        validate: Validate,
-    ) -> Result<String> {
-        self.text(ui, prompt, default, validate)
-    }
-}
-
-/// The operator at the terminal.
-pub(super) struct Terminal;
-
-impl Ask for Terminal {
-    fn choose(&mut self, ui: &mut Ui, prompt: &str, labels: &[&str]) -> Result<usize> {
-        let items: Vec<(usize, String)> = labels
-            .iter()
-            .enumerate()
-            .map(|(i, l)| (i, l.to_string()))
-            .collect();
-        ui.select(prompt, &items)
-    }
-
-    fn text(
-        &mut self,
-        ui: &mut Ui,
-        prompt: &str,
-        default: Option<&str>,
-        validate: Validate,
-    ) -> Result<String> {
-        ui.input(prompt, default, validate)
-    }
-
-    fn text_optional(
-        &mut self,
-        ui: &mut Ui,
-        prompt: &str,
-        default: Option<&str>,
-        validate: Validate,
-    ) -> Result<String> {
-        ui.input_optional(prompt, default, validate)
-    }
-}
 
 fn valid_host(h: &str) -> std::result::Result<(), String> {
     let ok = !h.is_empty()

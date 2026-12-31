@@ -12,13 +12,14 @@ mod tests;
 
 use std::path::Path;
 
-use self::ask::{Ask, Terminal, ask_answers};
+use self::ask::ask_answers;
 use self::docker_setup::{Machine, ensure_docker};
 use self::existing::{Search, in_docker, refusal, refuse_if_done};
 use self::files::{data_folder, write_files};
 use self::probe::checks;
-use super::{Ctx, hosts};
+use super::{Ask, Ctx, Terminal, hosts};
 use crate::dir::SYSTEM_DIR;
+use crate::dns::DnsOutcome;
 use crate::docker::{APP, Compose};
 use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
@@ -157,7 +158,15 @@ fn flow(
     file.save(&ctx.dir)?;
 
     if done < 2 {
-        checks(ctx, &answers)?;
+        if checks(ctx, ask, &answers)? == DnsOutcome::Quit {
+            let dir = std::path::absolute(&ctx.dir)?;
+            let dir = dir.display();
+            ctx.ui.outro_ok(&t!(
+                en: "Stopped here, your answers are saved. To continue: `fpostctl init --dir {dir}`",
+                vi: "Đã dừng, các câu trả lời đã được lưu. Để làm tiếp: `fpostctl init --dir {dir}`"
+            ));
+            return Ok(());
+        }
         progress(&mut file, &ctx.dir, 2)?;
     }
     let version = if done < 4 {

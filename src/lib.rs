@@ -7,6 +7,7 @@ pub mod i18n;
 pub mod cli;
 pub mod commands;
 pub mod dir;
+pub mod dns;
 pub mod docker;
 pub mod envfile;
 pub mod error;

@@ -191,7 +191,7 @@ pub mod fake {
     pub struct FakeRunner {
         scripts: RefCell<Vec<(String, Vec<Out>)>>,
         http: RefCell<Vec<HttpScript>>,
-        dns: RefCell<HashMap<String, Vec<IpAddr>>>,
+        dns: RefCell<HashMap<String, Vec<Vec<IpAddr>>>>,
         calls: RefCell<Vec<String>>,
         clock: RefCell<jiff::Timestamp>,
         /// Docker runs where the host folders are not shared (a VM): helpers write nothing here.
@@ -239,7 +239,12 @@ pub mod fake {
         }
 
         pub fn on_resolve(&self, host: &str, ips: Vec<IpAddr>) {
-            self.dns.borrow_mut().insert(host.to_string(), ips);
+            self.on_resolve_then(host, vec![ips]);
+        }
+
+        /// The addresses of `host`, one answer after the other; the last one repeats.
+        pub fn on_resolve_then(&self, host: &str, answers: Vec<Vec<IpAddr>>) {
+            self.dns.borrow_mut().insert(host.to_string(), answers);
         }
 
         /// Docker in a VM that does not share the host folders: a helper's `mv /out/…` leaves
@@ -339,7 +344,11 @@ pub mod fake {
 
         fn resolve(&self, host: &str) -> Vec<IpAddr> {
             self.calls.borrow_mut().push(format!("resolve {host}"));
-            self.dns.borrow().get(host).cloned().unwrap_or_default()
+            match self.dns.borrow_mut().get_mut(host) {
+                Some(answers) if answers.len() > 1 => answers.remove(0),
+                Some(answers) => answers.first().cloned().unwrap_or_default(),
+                None => Vec::new(),
+            }
         }
 
         fn now(&self) -> jiff::Timestamp {

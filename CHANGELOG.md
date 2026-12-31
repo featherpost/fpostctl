@@ -8,6 +8,8 @@ changes ship in 0.1.0-rc.6.
 
 ## [Unreleased]
 
+## [0.1.0-rc.16] - 2027-01-01
+
 ### Added
 
 - `install.sh` installs `fpostctl` on a Linux server with one command and starts `init`:
@@ -353,7 +355,8 @@ First release candidate.
 - `--host` quotes arguments for a POSIX login shell on the server (sh, bash or
   zsh).
 
-[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.15...main
+[Unreleased]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.16...main
+[0.1.0-rc.16]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.15...v0.1.0-rc.16
 [0.1.0-rc.15]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.14...v0.1.0-rc.15
 [0.1.0-rc.14]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.13...v0.1.0-rc.14
 [0.1.0-rc.13]: https://github.com/featherpost/fpostctl/compare/v0.1.0-rc.12...v0.1.0-rc.13

@@ -38,7 +38,7 @@ To install a version you choose, name it after `sudo`, which does not pass on
 variables set before it:
 
 ```bash
-curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh | sudo FPOSTCTL_VERSION=0.1.0-rc.15 sh
+curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh | sudo FPOSTCTL_VERSION=0.1.0-rc.16 sh
 ```
 
 It does not go back to an older version: when a newer one is installed, that one

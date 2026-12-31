@@ -6,8 +6,8 @@ use serde_json::json;
 use super::{Ctx, data_path, hosts, human_bytes, read_env};
 use crate::docker::{APP, Compose, Health};
 use crate::error::{CtlError, Result};
-use crate::health::check_hosts;
-use crate::i18n;
+use crate::health::{check_hosts, here_only_note};
+use crate::i18n::{self, Lang};
 use crate::release;
 use crate::runner::cmd;
 use crate::shown;
@@ -95,6 +95,28 @@ fn running_for(c: &Compose) -> Option<String> {
         .and_then(|v| v["RunningFor"].as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// Docker's `3 hours ago` or `About a minute ago` in Vietnamese; other words stay.
+fn ago_in_vietnamese(up: &str) -> String {
+    let words: Vec<&str> = up.split_whitespace().collect();
+    let (about, number, unit) = match words[..] {
+        ["Less", "than", "a", "second", "ago"] => return "vừa xong".into(),
+        ["About", "a" | "an", unit, "ago"] => ("khoảng ", "1", unit),
+        [number, unit, "ago"] if number.parse::<u32>().is_ok() => ("", number, unit),
+        _ => return up.into(),
+    };
+    let unit = match unit.trim_end_matches('s') {
+        "second" => "giây",
+        "minute" => "phút",
+        "hour" => "giờ",
+        "day" => "ngày",
+        "week" => "tuần",
+        "month" => "tháng",
+        "year" => "năm",
+        _ => return up.into(),
+    };
+    format!("{about}{number} {unit} trước")
 }
 
 /// The memory Docker's machine has, for a host without `/proc/meminfo` (a Mac, where
@@ -192,7 +214,7 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
             "address_change_unfinished": state::unfinished_change(&ctx.dir).is_some(),
             "container": { "health": health, "uptime": uptime },
             "hosts": host_health.iter().map(|h| json!({
-                "host": h.host, "ok": h.ok, "detail": h.detail,
+                "host": h.host, "ok": h.ok, "here_only": h.here_only, "detail": h.detail,
             })).collect::<Vec<_>>(),
             "disk_free_bytes": free,
             "data_bytes": data,
@@ -224,11 +246,16 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
         ui.warn(&err.to_string());
     }
     match &uptime {
-        // Docker's own words, such as `3 hours ago`.
-        Some(up) => ui.info(&t!(
-            en: "Container: {health} (up {up})",
-            vi: "Container: {health} (chạy từ: {up})"
-        )),
+        Some(up) => {
+            let up = match i18n::lang() {
+                Lang::En => up.clone(),
+                Lang::Vi => ago_in_vietnamese(up),
+            };
+            ui.info(&t!(
+                en: "Container: {health} (up {up})",
+                vi: "Container: {health} (chạy từ {up})"
+            ));
+        }
         None => ui.info(&t!(en: "Container: {health}", vi: "Container: {health}")),
     }
     for h in &host_health {
@@ -238,6 +265,15 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
             t!(en: "failed", vi: "lỗi")
         };
         ui.info(&format!("{}: {word} {}", h.host, h.detail));
+    }
+    let here_only: Vec<&str> = host_health
+        .iter()
+        .filter(|h| h.here_only)
+        .map(|h| h.host.as_str())
+        .collect();
+    if !here_only.is_empty() {
+        let list = here_only.join(", ");
+        ui.warn(&format!("{list}: {}", here_only_note()));
     }
     let size = |n: Option<u64>| n.map_or_else(|| t!(en: "unknown", vi: "không rõ"), human_bytes);
     ui.info(&t!(
@@ -614,7 +650,7 @@ mod tests {
             "Tình trạng Featherpost\n",
             "Phiên bản: 0.4.2\n",
             "cảnh báo: lần cập nhật lên 0.4.3 chưa xong",
-            "Container: chạy tốt (chạy từ: 3 hours ago)\n",
+            "Container: chạy tốt (chạy từ 3 giờ trước)\n",
             "blog.example: ok 200 (12 ms)\n",
             "Ổ đĩa: còn trống 40.0 GiB, dữ liệu 5.0 MiB\n",
             "Bộ nhớ: còn 976.6 MiB trên tổng 1.9 GiB\n",
@@ -700,6 +736,21 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("cannot read the running version"), "{out}");
+    }
+
+    #[test]
+    fn the_uptime_is_told_in_vietnamese() {
+        for (docker, want) in [
+            ("29 seconds ago", "29 giây trước"),
+            ("1 second ago", "1 giây trước"),
+            ("About a minute ago", "khoảng 1 phút trước"),
+            ("About an hour ago", "khoảng 1 giờ trước"),
+            ("3 weeks ago", "3 tuần trước"),
+            ("Less than a second ago", "vừa xong"),
+            ("some other words", "some other words"),
+        ] {
+            assert_eq!(ago_in_vietnamese(docker), want);
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::docker::Compose;
 use crate::envfile::{EnvFile, PORTFOLIO_HOST};
 use crate::error::Result;
 use crate::files;
-use crate::runner::Runner;
+use crate::runner::{Out, Runner};
 use crate::snapshot::caddyfile_in;
 
 /// Where the Compose file mounts the Caddyfile.
@@ -15,6 +15,8 @@ const CADDYFILE: &str = "/etc/caddy/Caddyfile";
 const NO_PORTFOLIO: &str = "http://portfolio.invalid";
 /// Holds a Caddyfile that is not in use yet, while Caddy is asked about it.
 const NEW_CADDYFILE: &str = ".Caddyfile.fpostctl-check";
+/// Holds the Compose configuration without a network, while Caddy is asked.
+const NO_NETWORK: &str = ".compose.fpostctl-check.json";
 
 /// What a command is about to change. Caddy is asked about its configuration with this change,
 /// so that a command which repairs it is not refused.
@@ -74,7 +76,7 @@ impl Trouble {
 /// was replaced since is not the one it has.
 pub fn trouble(r: &dyn Runner, dir: &Path, env: &EnvFile, change: Change) -> Option<Trouble> {
     let name = caddyfile_in(env);
-    let used = dir.join(&name);
+    let used = dir.join(at_home(&name));
     // In the place of a missing one, Docker makes a folder that belongs to root.
     if !used.is_file() {
         return Some(Trouble::NoFile(name));
@@ -83,6 +85,14 @@ pub fn trouble(r: &dyn Runner, dir: &Path, env: &EnvFile, change: Change) -> Opt
         return Some(Trouble::NoFolder);
     }
     ask(r, dir, &used, change).unwrap_or_else(|e| Some(Trouble::NotAsked(e.to_string())))
+}
+
+/// `path`, where `~/` is the home folder, as it is for Compose.
+fn at_home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => path.into(),
+    }
 }
 
 /// Whether the Compose file has `caddy.d/` in its short form, for which Docker makes the folder.
@@ -131,14 +141,20 @@ fn ask(r: &dyn Runner, dir: &Path, used: &Path, change: Change) -> Result<Option
         .map(String::from),
     );
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = r.run(&Compose::new(r, dir).cmd(&args))?;
+    let mut out = r.run(&Compose::new(r, dir).cmd(&args))?;
+    // A fixed address of Caddy's in the Compose file: the running container has it already.
+    if out.code != 0
+        && said(&out).to_lowercase().contains("address already in use")
+        && let Some(file) = without_network(r, dir)?
+    {
+        let path = file.0.to_string_lossy();
+        let args = [&["-f", &path], &args[..]].concat();
+        out = r.run(&Compose::new(r, dir).cmd(&args))?;
+    }
     if out.code == 0 {
         return Ok(None);
     }
-    let said = match out.stderr.trim() {
-        "" => &out.stdout,
-        _ => &out.stderr,
-    };
+    let said = said(&out);
     Ok(Some(match caddy_error(said) {
         Some(why) => Trouble::Refused(why),
         None => Trouble::NotAsked(
@@ -146,6 +162,34 @@ fn ask(r: &dyn Runner, dir: &Path, used: &Path, change: Change) -> Result<Option
                 .unwrap_or_else(|| t!(en: "exit code {}", vi: "mã thoát {}", out.code)),
         ),
     }))
+}
+
+/// What a program printed as errors, or its output when there are none.
+fn said(out: &Out) -> &str {
+    match out.stderr.trim() {
+        "" => &out.stdout,
+        _ => &out.stderr,
+    }
+}
+
+/// A file with this deployment's Compose configuration in which Caddy has no network: it needs
+/// none to read its own. `None` when Compose does not print the configuration.
+fn without_network(r: &dyn Runner, dir: &Path) -> Result<Option<Temporary>> {
+    let out = r.run(&Compose::new(r, dir).cmd(&["config", "--format", "json"]))?;
+    let Ok(mut config) = serde_json::from_str::<serde_json::Value>(&out.stdout) else {
+        return Ok(None);
+    };
+    let Some(caddy) = config["services"]["caddy"].as_object_mut() else {
+        return Ok(None);
+    };
+    for key in ["networks", "ports", "depends_on"] {
+        caddy.remove(key);
+    }
+    caddy.insert("network_mode".into(), "none".into());
+    let file = Temporary(std::path::absolute(dir)?.join(NO_NETWORK));
+    // It holds the secrets of `.env`.
+    files::replace(&file.0, config.to_string().as_bytes(), Some(0o600))?;
+    Ok(Some(file))
 }
 
 /// A line of Caddy's log.
@@ -194,7 +238,6 @@ fn docker_error(said: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::commands::testutil::{CADDY_TYPO, NO_IMAGE};
-    use crate::runner::Out;
     use crate::runner::fake::FakeRunner;
 
     /// The trouble when the check ends with `code` and prints `stderr`.
@@ -288,5 +331,37 @@ mod tests {
         r.absent("docker");
         let res = trouble(&r, dir.path(), &EnvFile::parse(""), Change::default());
         assert!(matches!(res, Some(Trouble::NotAsked(_))), "{res:?}");
+    }
+
+    #[test]
+    fn a_fixed_address_of_caddys_is_no_trouble() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Caddyfile.split"), "").unwrap();
+        let r = FakeRunner::new();
+        let at = format!(
+            "docker compose --project-directory {}",
+            dir.path().display()
+        );
+        let out = |code, stdout: &str, stderr: &str| Out {
+            code,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        };
+        let taken = "Error response from daemon: failed to set up container networking: \
+                     Address already in use\n";
+        r.on(&format!("{at} run"), out(1, "", taken));
+        r.on(
+            &format!("{at} config"),
+            out(
+                0,
+                r#"{"services":{"caddy":{"image":"caddy","networks":{"default":{}}}}}"#,
+                "",
+            ),
+        );
+        r.on(&format!("{at} -f"), out(0, "", ""));
+        let ask = || trouble(&r, dir.path(), &EnvFile::parse(""), Change::default());
+        assert_eq!(ask(), None);
+        // The file with the secrets is gone.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

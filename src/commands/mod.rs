@@ -8,7 +8,7 @@ use crate::caddy::{self, Trouble};
 use crate::envfile::EnvFile;
 use crate::error::{CtlError, Result};
 use crate::files::cannot_read;
-use crate::health::check_hosts;
+use crate::health::{check_hosts, here_only_note};
 use crate::runner::Runner;
 use crate::types::{DeployMode, Proxy};
 use crate::ui::Ui;
@@ -188,13 +188,32 @@ pub(crate) fn hosts(env: &EnvFile, mode: DeployMode) -> Vec<String> {
 pub(crate) const HOST_WAIT: Duration = Duration::from_secs(60);
 const HOST_POLL: Duration = Duration::from_secs(2);
 
+/// The answers of hosts that all work.
+#[derive(Debug, Default)]
+pub(crate) struct Answered {
+    /// The first host's answer (`/healthz 200 (14 ms)`).
+    pub detail: String,
+    /// The hosts that could only be asked on this machine; see [`check_hosts`].
+    pub here_only: Vec<String>,
+}
+
+impl Answered {
+    /// Says what is not known about hosts that could only be asked on this machine.
+    pub fn tell(&self, ui: &mut Ui) {
+        if !self.here_only.is_empty() {
+            let list = self.here_only.join(", ");
+            ui.warn(&format!("{list}: {}", here_only_note()));
+        }
+    }
+}
+
 /// Waits for the hosts of a blog that ran before, for up to [`HOST_WAIT`]; see [`poll_hosts`].
 pub(crate) fn wait_for_hosts(
     r: &dyn Runner,
     ui: &mut Ui,
     names: &[String],
     proxy: Proxy,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<Answered, String> {
     let label = t!(
         en: "Check /healthz on every host",
         vi: "Kiểm tra /healthz trên mọi tên miền"
@@ -209,7 +228,7 @@ pub(crate) fn wait_for_hosts_within(
     names: &[String],
     proxy: Proxy,
     limit: Duration,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<Answered, String> {
     let minutes = limit.as_secs() / 60;
     let label = t!(
         en: "Waiting for the blog to answer, this can take {minutes} minutes",
@@ -218,8 +237,7 @@ pub(crate) fn wait_for_hosts_within(
     poll_hosts(r, ui, names, proxy, limit, &label)
 }
 
-/// Ask `/healthz` on every host every 2 s until all answer, for up to `limit`. `Ok` carries the
-/// first host's answer (`/healthz 200 (14 ms)`); `Err` names the hosts that do not answer
+/// Ask `/healthz` on every host every 2 s until all answer, for up to `limit`. `Err` names the hosts that do not answer
 /// (`blog.example does not answer: 502 (14 ms)`). `label` names the step.
 fn poll_hosts(
     r: &dyn Runner,
@@ -228,7 +246,7 @@ fn poll_hosts(
     proxy: Proxy,
     limit: Duration,
     label: &str,
-) -> std::result::Result<String, String> {
+) -> std::result::Result<Answered, String> {
     let step = ui.step_start(label);
     let started = r.now();
     loop {
@@ -246,10 +264,17 @@ fn poll_hosts(
             .collect();
         if bad.is_empty() {
             ui.step_ok(step, "");
-            return Ok(checks
-                .first()
-                .map(|h| format!("/healthz {}", h.detail))
-                .unwrap_or_default());
+            return Ok(Answered {
+                detail: checks
+                    .first()
+                    .map(|h| format!("/healthz {}", h.detail))
+                    .unwrap_or_default(),
+                here_only: checks
+                    .into_iter()
+                    .filter(|h| h.here_only)
+                    .map(|h| h.host)
+                    .collect(),
+            });
         }
         if r.now().duration_since(started).unsigned_abs() >= limit {
             ui.step_fail(step, "");
@@ -632,6 +657,9 @@ pub(crate) mod testutil {
             self.note_write();
             self.events.borrow_mut().push(format!("GET {url}"));
             self.fake.http_get(url, host_header)
+        }
+        fn http_get_here(&self, url: &str) -> std::result::Result<crate::runner::HttpResp, String> {
+            self.fake.http_get_here(url)
         }
 
         fn download(&self, url: &str, max: u64) -> std::result::Result<Vec<u8>, String> {

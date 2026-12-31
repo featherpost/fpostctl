@@ -926,8 +926,7 @@ struct Unchecked {
     /// Not asked: with Caddy, a name that does not point to this machine may lead to another
     /// server, whose answer says nothing about this blog.
     elsewhere: Vec<String>,
-    /// Without an answer, and their DNS was not confirmed before. A server that cannot reach
-    /// its own public address gets none either.
+    /// Without an answer, and their DNS was not confirmed before.
     silent: Vec<String>,
 }
 
@@ -956,11 +955,19 @@ fn reach(ctx: &mut Ctx, names: &[String], skipped: &[String], proxy: Proxy, firs
         .partition(|name| skipped.contains(name));
     let mut wait = |asked: &[String]| {
         if asked.is_empty() {
-            None
-        } else if first {
-            wait_for_hosts_within(ctx.r, ctx.ui, asked, proxy, FIRST_ANSWER_WAIT).err()
+            return None;
+        }
+        let answered = if first {
+            wait_for_hosts_within(ctx.r, ctx.ui, asked, proxy, FIRST_ANSWER_WAIT)
         } else {
-            wait_for_hosts(ctx.r, ctx.ui, asked, proxy).err()
+            wait_for_hosts(ctx.r, ctx.ui, asked, proxy)
+        };
+        match answered {
+            Ok(answered) => {
+                answered.tell(ctx.ui);
+                None
+            }
+            Err(silent) => Some(silent),
         }
     };
     let mut unchecked = Unchecked {

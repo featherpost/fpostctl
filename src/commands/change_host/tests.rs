@@ -129,6 +129,9 @@ impl Runner for Hooked<'_> {
     fn http_get(&self, url: &str, host: Option<&str>) -> std::result::Result<HttpResp, String> {
         self.r.http_get(url, host)
     }
+    fn http_get_here(&self, url: &str) -> std::result::Result<HttpResp, String> {
+        self.r.http_get_here(url)
+    }
 
     fn download(&self, url: &str, max: u64) -> std::result::Result<Vec<u8>, String> {
         self.r.download(url, max)

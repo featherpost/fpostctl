@@ -16,7 +16,7 @@ pub struct Release {
     pub published: String,
 }
 
-const REPO: &str = "featherpost/featherpost";
+pub(crate) const REPO: &str = "featherpost/featherpost";
 
 pub(crate) fn get(r: &dyn Runner, url: &str) -> Result<String> {
     let resp = r.http_get(url, None).map_err(|e| {

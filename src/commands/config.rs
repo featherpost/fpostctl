@@ -9,11 +9,11 @@ use crate::docker::{APP, Compose, Health};
 use crate::envfile::{Finding, Level, PORTFOLIO_HOST, write_private};
 use crate::error::{CtlError, Result};
 use crate::files;
-use crate::health::check_hosts;
+use crate::health::{check_hosts, here_only_note};
 use crate::i18n::{self, LANG_ENV, Lang};
 use crate::release;
 use crate::shown;
-use crate::snapshot::caddyfile_in;
+use crate::snapshot::{self, caddyfile_in};
 use crate::state::{self, CtlFile, FILE_NAME};
 use crate::templates::{
     EMBEDDED_NO_PROXY, compose_project, diff, has_custom_import, proxy_requirements, proxy_target,
@@ -144,6 +144,46 @@ fn container_trust(ctx: &Ctx, env: &crate::envfile::EnvFile, file: &CtlFile) -> 
     )]
 }
 
+/// Says that the file `name` of the deployment is not there, and where to get it back.
+fn missing(ctx: &Ctx, file: &CtlFile, name: &str) -> String {
+    // `init` writes it only as long as it is not finished.
+    let Some(st) = &file.state else {
+        return t!(
+            en: "is missing: run {init}",
+            vi: "không có tệp này: hãy chạy {init}",
+            init = shown::command("init")
+        );
+    };
+    let saved = snapshot::list(&ctx.dir)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.path.join("config").join(name))
+        .find(|p| p.is_file());
+    if let Some(saved) = saved {
+        let saved = shown::quoted(&saved);
+        return t!(
+            en: "is missing: copy it back from the newest snapshot that has it, {saved}",
+            vi: "không có tệp này: hãy chép lại từ bản sao lưu gần nhất có tệp này, {saved}"
+        );
+    }
+    let version = st.version.trim_start_matches('v');
+    if semver::Version::parse(version).is_err() {
+        return t!(en: "is missing", vi: "không có tệp này");
+    }
+    let original = match file.proxy {
+        Proxy::None => "docker-compose.no-proxy.yml",
+        Proxy::Caddy => name,
+    };
+    let url = format!(
+        "https://github.com/{}/raw/v{version}/deploy/{original}",
+        release::REPO
+    );
+    t!(
+        en: "is missing: download the original, {url}, and save it as {name} in the deployment folder. It has none of your own changes",
+        vi: "không có tệp này: hãy tải bản gốc, {url}, rồi lưu vào thư mục cài đặt với tên {name}. Bản gốc không có những chỗ bạn đã tự sửa"
+    )
+}
+
 /// Everything wrong with the deployment, without printing; the messages are in the current
 /// language.
 pub fn findings(ctx: &Ctx) -> Result<Vec<Finding>> {
@@ -162,19 +202,16 @@ fn findings_in(
     env: &crate::envfile::EnvFile,
     trouble: Option<&Trouble>,
 ) -> Result<Vec<Finding>> {
-    let missing = || {
-        t!(
-            en: "is missing: run {init}",
-            vi: "không có tệp này: hãy chạy {init}",
-            init = shown::command("init")
-        )
-    };
     let mut out = env.check(file.mode, file.proxy);
     out.extend(trusted_findings(env, file));
     out.extend(container_trust(ctx, env, file));
 
     if !ctx.dir.join("docker-compose.yml").is_file() {
-        out.push(finding(Level::Error, "docker-compose.yml", missing()));
+        out.push(finding(
+            Level::Error,
+            "docker-compose.yml",
+            missing(ctx, file, "docker-compose.yml"),
+        ));
     }
 
     if file.proxy == Proxy::Caddy {
@@ -219,7 +256,7 @@ fn findings_in(
             )),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                out.push(finding(Level::Error, name, missing()));
+                out.push(finding(Level::Error, name, missing(ctx, file, name)));
             }
             // Such as one that is not UTF-8.
             Err(e) => out.push(finding(
@@ -232,7 +269,9 @@ fn findings_in(
 
     let names = hosts(env, file.mode);
     for h in check_hosts(ctx.r, &names, file.proxy) {
-        if !h.ok {
+        if h.here_only {
+            out.push(finding(Level::Warning, &h.host, here_only_note()));
+        } else if !h.ok {
             out.push(finding(
                 Level::Error,
                 &h.host,
@@ -1293,6 +1332,67 @@ mod tests {
             assert_eq!(o.matches("error: ").count(), 1, "{o}");
             assert!(caddy_checks(&r).is_empty(), "{:?}", r.calls());
         }
+    }
+
+    #[test]
+    fn a_missing_file_is_taken_from_the_newest_snapshot_that_has_it() {
+        let (_t, dir) = deployment(5);
+        with_caddy(&dir);
+        std::fs::remove_file(dir.join("Caddyfile.split")).unwrap();
+        for (name, has_it) in [
+            ("20261211-100000-manual", true),
+            ("20261212-100000-manual", true),
+            ("20261213-100000-manual", false),
+        ] {
+            let config = dir.join("snapshots").join(name).join("config");
+            std::fs::create_dir_all(&config).unwrap();
+            for archive in ["files.tar.gz", "db.tar.gz"] {
+                std::fs::write(config.with_file_name(archive), "").unwrap();
+            }
+            if has_it {
+                std::fs::write(config.join("Caddyfile.split"), "").unwrap();
+            }
+        }
+        let r = FakeRunner::new();
+        script_ok(&r);
+        let (res, cap) = ctx_run(dir, &r, Mode::Plain);
+        let o = cap.out();
+        assert!(res.is_err(), "{o}");
+        let saved = "snapshots/20261212-100000-manual/config/Caddyfile.split";
+        assert!(o.contains(saved), "{o}");
+        assert!(!o.contains("fpostctl init"), "{o}");
+    }
+
+    #[test]
+    fn a_public_address_that_this_machine_cannot_open_is_only_a_warning() {
+        let (_t, dir) = deployment(5);
+        with_caddy(&dir);
+        let r = FakeRunner::new();
+        // Before the usual answers: the first script that fits counts.
+        r.on_http("https://blog.example/healthz", Err("timeout".into()));
+        r.on_http(
+            "here https://blog.example/healthz",
+            Ok(crate::runner::HttpResp {
+                status: 200,
+                body: String::new(),
+                millis: 3,
+            }),
+        );
+        r.on(
+            "ip -j addr",
+            Out {
+                code: 0,
+                stdout: r#"[{"addr_info":[{"local":"203.0.113.7"}]}]"#.into(),
+                stderr: String::new(),
+            },
+        );
+        r.on_resolve("blog.example", vec!["203.0.113.7".parse().unwrap()]);
+        script_ok(&r);
+        let (res, cap) = ctx_run(dir, &r, Mode::Plain);
+        let o = cap.out();
+        assert!(res.is_ok(), "{res:?} {o}");
+        let want = "warning: blog.example: works on this machine";
+        assert!(o.contains(want), "{o}");
     }
 
     #[test]
@@ -2476,9 +2576,9 @@ mod tests {
         for want in [
             "Kiểm tra cấu hình Featherpost\n",
             "lỗi: DEPLOY_MODE: chưa được đặt\n",
-            "lỗi: docker-compose.yml: không có tệp này: hãy chạy fpostctl init\n",
+            "lỗi: docker-compose.yml: không có tệp này: hãy tải bản gốc, https://github.com/featherpost/featherpost/raw/v0.4.2/deploy/docker-compose.yml, ",
             "cảnh báo: Caddyfile.split: caddy không chạy\n",
-            "lỗi: Caddyfile.split: không có tệp này: hãy chạy fpostctl init\n",
+            "lỗi: Caddyfile.split: không có tệp này: hãy tải bản gốc, ",
             "lỗi: blog.example: kiểm tra không đạt: connection refused\n",
         ] {
             assert!(o.contains(want), "missing `{want}` in:\n{o}");

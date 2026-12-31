@@ -451,7 +451,13 @@ fn reached_through_caddy(ctx: &mut Ctx, names: &[String], link: Option<&str>) ->
             ));
             ctx.ui.raw(link);
         }
-        wait_for_hosts_within(ctx.r, ctx.ui, &waited, Proxy::Caddy, FIRST_ANSWER_WAIT).err()
+        match wait_for_hosts_within(ctx.r, ctx.ui, &waited, Proxy::Caddy, FIRST_ANSWER_WAIT) {
+            Ok(answered) => {
+                answered.tell(ctx.ui);
+                None
+            }
+            Err(silent) => Some(silent),
+        }
     };
     if unknown.is_empty() && silent.is_none() {
         return true;

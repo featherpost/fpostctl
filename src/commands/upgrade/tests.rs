@@ -32,6 +32,9 @@ impl Runner for Rig {
     fn http_get(&self, url: &str, host: Option<&str>) -> std::result::Result<HttpResp, String> {
         self.web.http_get(url, host)
     }
+    fn http_get_here(&self, url: &str) -> std::result::Result<HttpResp, String> {
+        self.web.http_get_here(url)
+    }
     fn download(&self, url: &str, _max: u64) -> std::result::Result<Vec<u8>, String> {
         self.downloads.borrow_mut().push(url.into());
         Ok(self.archive.clone())

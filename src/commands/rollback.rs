@@ -310,7 +310,13 @@ pub(crate) fn put_back_snapshot(
     }
     let mut file = state::require(&ctx.dir)?;
     let env = read_env(&ctx.dir)?;
-    let bad = wait_for_hosts(ctx.r, ctx.ui, &hosts(&env, file.mode), file.proxy).err();
+    let bad = match wait_for_hosts(ctx.r, ctx.ui, &hosts(&env, file.mode), file.proxy) {
+        Ok(answered) => {
+            answered.tell(ctx.ui);
+            None
+        }
+        Err(bad) => Some(bad),
+    };
 
     let mut st = file
         .state

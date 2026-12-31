@@ -2,10 +2,13 @@
 //! run through `sudo`, and with `--dir` when they would work on another folder without it.
 
 use std::cell::RefCell;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::commands::remote::quote;
 use crate::dir::{self, Later, SYSTEM_DIR, same_folder};
+
+const NAME: &str = "fpostctl";
 
 /// Who runs fpostctl, so it can be tested without the real machine.
 #[derive(Clone, Default)]
@@ -14,6 +17,9 @@ pub struct Caller {
     /// Root through `sudo`: the next command needs it too. A direct login as root does not,
     /// and may have no `sudo` at all.
     sudo: bool,
+    /// The full path of this program, when a shell would not find it by its name: `sudo` does
+    /// not look in `/usr/local/bin` on Fedora and its relatives.
+    path: Option<String>,
     /// `None` when unknown.
     later: Option<Later>,
 }
@@ -24,6 +30,7 @@ impl Caller {
         Caller {
             root,
             sudo: root && sudo_user.is_some_and(|user| !user.is_empty()),
+            path: None,
             later: Some(later),
         }
     }
@@ -31,7 +38,12 @@ impl Caller {
     /// The person at this machine.
     pub fn here() -> Caller {
         let sudo_user = std::env::var("SUDO_USER").ok();
-        Caller::new(dir::is_root(), sudo_user.as_deref(), dir::later_here())
+        let mut caller = Caller::new(dir::is_root(), sudo_user.as_deref(), dir::later_here());
+        caller.path = std::env::current_exe()
+            .ok()
+            .zip(std::env::var_os("PATH"))
+            .and_then(|(program, path)| unlisted(&program, &path));
+        caller
     }
 
     /// `fpostctl <words>` for the deployment in `dir`.
@@ -43,13 +55,19 @@ impl Caller {
         format!("{}{words}{at}", self.program())
     }
 
-    fn program(&self) -> &'static str {
-        if self.sudo {
-            "sudo fpostctl "
-        } else {
-            "fpostctl "
-        }
+    fn program(&self) -> String {
+        let sudo = if self.sudo { "sudo " } else { "" };
+        format!("{sudo}{} ", self.path.as_deref().unwrap_or(NAME))
     }
+}
+
+/// The full path of `program`, unless its name leads to it through `path` (`PATH`).
+fn unlisted(program: &Path, path: &OsStr) -> Option<String> {
+    let found = std::env::split_paths(path)
+        .map(|dir| dir.join(NAME))
+        .find(|file| file.is_file());
+    let same = found.is_some_and(|file| same_folder(&file, program));
+    (!same).then(|| quoted(program))
 }
 
 thread_local! {
@@ -166,6 +184,30 @@ mod tests {
             let shown = caller.command(Path::new("/srv/featherpost"), "status");
             assert_eq!(shown, want, "{root} {sudo_user:?}");
         }
+    }
+
+    #[test]
+    fn the_full_path_is_shown_when_the_name_does_not_lead_to_this_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ours, other) = (dir.path().join("a"), dir.path().join("b"));
+        for folder in [&ours, &other] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("fpostctl"), "").unwrap();
+        }
+        let program = ours.join("fpostctl");
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+        let empty = dir.path();
+        assert_eq!(unlisted(&program, &path(&[empty, &ours, &other])), None);
+        let full = Some(program.display().to_string());
+        assert_eq!(unlisted(&program, &path(&[empty])), full);
+        assert_eq!(unlisted(&program, &path(&[&other, &ours])), full);
+
+        let mut caller = Caller::new(true, Some("kei"), usual("/srv/featherpost"));
+        caller.path = Some("/usr/local/bin/fpostctl".into());
+        assert_eq!(
+            caller.command(Path::new("/srv/featherpost"), "status"),
+            "sudo /usr/local/bin/fpostctl status"
+        );
     }
 
     #[test]

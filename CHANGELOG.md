@@ -50,9 +50,18 @@ changes ship in 0.1.0-rc.6.
 - Yes/no questions are answered with the arrow keys and Enter.
 - The commands that fpostctl shows start with `sudo` when it runs through `sudo`, and name the
   folder with `--dir` when they need it. A file that this user may not read is named, with
-  the advice to use `sudo`.
+  the advice to use `sudo`. When the name `fpostctl` does not lead to the running program,
+  such as with `sudo` on Fedora, they show its full path.
+- In Vietnamese, `status` tells since when the blog runs in Vietnamese too.
 
 ### Fixed
+
+- A server that cannot open its own public address no longer counts as a blog that is down.
+  With the bundled Caddy, `fpostctl` then asks Caddy on the machine itself, and warns that it
+  did: `update`, `rollback`, `change-host` and `init` go on, and `status --json` has
+  `here_only` for each host.
+- `config check` tells where to get a missing `docker-compose.yml` or Caddyfile back, instead
+  of naming `init`, which refuses once a blog is set up.
 
 - `config portfolio` edits the Caddyfile that `CADDYFILE` in `.env` names, and puts the files
   back when Caddy does not keep running.

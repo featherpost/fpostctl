@@ -10,7 +10,7 @@ use UpdateOutcome::{Available, UpToDate, Updated};
 use plan::{Prepared, prepare, semver_of, split_image, target};
 
 use super::rollback::{self, OFFICIAL_IMAGE};
-use super::{Ctx, config, data_path, hosts, human_bytes, read_env, wait_for_hosts};
+use super::{Answered, Ctx, config, data_path, hosts, human_bytes, read_env, wait_for_hosts};
 use crate::docker::{APP, Compose};
 use crate::envfile::{self, Level};
 use crate::error::{CtlError, Result};
@@ -336,7 +336,9 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
 
     let names = hosts(&env, file.mode);
     match switch(ctx, &c, &prep, &names, file.proxy) {
-        Ok(detail) => {
+        Ok(answered) => {
+            answered.tell(ctx.ui);
+            let detail = &answered.detail;
             let previous = if finishing {
                 st.previous_version.clone()
             } else {
@@ -584,7 +586,7 @@ fn switch(
     prep: &Prepared,
     names: &[String],
     proxy: Proxy,
-) -> std::result::Result<String, (CtlError, Stage)> {
+) -> std::result::Result<Answered, (CtlError, Stage)> {
     let step = ctx
         .ui
         .step_start(&t!(en: "Write configuration", vi: "Ghi cấu hình"));

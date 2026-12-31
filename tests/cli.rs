@@ -14,8 +14,14 @@ fn parse(args: &[&str]) -> Cli {
 
 /// The built binary, in English whatever the machine's locale.
 fn fpostctl() -> Process {
-    let mut command = Process::new(env!("CARGO_BIN_EXE_fpostctl"));
-    command.env("FPOSTCTL_LANG", "en");
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_fpostctl"));
+    // Installed, as the name leads to it.
+    let before = std::env::var_os("PATH").unwrap_or_default();
+    let folders = std::iter::once(program.parent().unwrap().to_path_buf())
+        .chain(std::env::split_paths(&before));
+    let path = std::env::join_paths(folders).unwrap();
+    let mut command = Process::new(program);
+    command.env("FPOSTCTL_LANG", "en").env("PATH", path);
     command
 }
 

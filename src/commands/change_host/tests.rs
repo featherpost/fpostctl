@@ -492,6 +492,139 @@ fn a_skipped_host_is_a_warning_but_the_old_one_must_still_answer() {
     assert_eq!(files(&dir), before);
 }
 
+/// Many servers cannot reach their own public address, so silence says nothing about a name
+/// whose DNS nobody checked.
+#[test]
+fn a_skipped_host_that_points_here_but_is_silent_is_a_warning() {
+    let args = Args {
+        skip_dns_check: true,
+        ..rename()
+    };
+    let run = |mode: Mode| {
+        let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+        let r = rig_without(&dir, &["new.test"]);
+        let (res, cap) = go_with(&dir, &r, &args, mode, false);
+        res.unwrap();
+        assert_eq!(env_of(&dir).get("PUBLIC_HOST").as_deref(), Some("new.test"));
+        assert!(!dir.join(".change-host").exists());
+        assert_eq!(started(&r), ["featherpost", "caddy"]);
+        cap
+    };
+    let said = run(Mode::Plain).out();
+    let warned = |l: &str| l.starts_with("warning: ") && l.contains("new.test does not answer");
+    assert!(said.lines().any(warned), "{said}");
+    assert!(said.contains("80 and 443"), "{said}");
+    assert!(!said.contains("does not point to this machine"), "{said}");
+    assert!(!said.contains("ok: The blog"), "{said}");
+    let v: serde_json::Value = serde_json::from_str(run(Mode::Json).out().trim()).unwrap();
+    assert_eq!(v["skipped"], serde_json::json!(["new.test"]));
+    assert_eq!(v["changed"], true);
+
+    // An answer from here is a check.
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let (res, cap) = go(&dir, &rig(&dir), &args);
+    res.unwrap();
+    let said = cap.out();
+    assert!(
+        said.contains("ok: The blog's addresses are changed"),
+        "{said}"
+    );
+}
+
+/// The same after "Continue anyway", when the record is right by the time of the switch.
+#[test]
+fn continue_anyway_makes_silence_a_warning() {
+    let elsewhere = || vec!["198.51.100.9".parse().unwrap()];
+    let looks = {
+        let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+        let r = rig(&dir);
+        r.fake.on_resolve("new.test", elsewhere());
+        let asked = at_terminal(&dir, &r, &rename(), &["Continue anyway"], &[true]);
+        asked.res.unwrap();
+        let calls = r.fake.calls();
+        calls.iter().filter(|c| *c == "resolve new.test").count() - 1
+    };
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let r = rig_without(&dir, &["new.test"]);
+    let mut answers = vec![elsewhere(); looks];
+    answers.push(vec![HERE.parse().unwrap()]);
+    r.fake.on_resolve_then("new.test", answers);
+    let asked = at_terminal(&dir, &r, &rename(), &["Continue anyway"], &[true]);
+    asked.res.unwrap();
+    let said = asked.cap.out();
+    assert!(said.contains("new.test does not answer"), "{said}");
+    assert!(!said.contains("ok: The blog"), "{said}");
+    assert_eq!(env_of(&dir).get("PUBLIC_HOST").as_deref(), Some("new.test"));
+}
+
+#[test]
+fn a_host_that_was_not_skipped_still_fails_beside_a_skipped_one() {
+    let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+    let before = files(&dir);
+    let r = rig_without(&dir, &["pages.test"]);
+    r.fake.on_resolve("admin.test", vec![]);
+    let asked = at_terminal(&dir, &r, &to_split(), &["Continue anyway"], &[true]);
+    let m = failed(asked.res);
+    assert!(m.contains("pages.test does not answer: 502"), "{m}");
+    assert_eq!(files(&dir), before);
+}
+
+#[test]
+fn unconfirmed_names_and_the_next_update() {
+    for (lang, want) in [
+        (Lang::En, "stops at its check"),
+        (Lang::Vi, "sẽ dừng ở bước kiểm tra"),
+    ] {
+        set(lang);
+        let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+        let args = Args {
+            skip_dns_check: true,
+            ..rename()
+        };
+        let r = rig(&dir);
+        r.fake.on_resolve("new.test", vec![]);
+        let (res, cap) = go(&dir, &r, &args);
+        res.unwrap();
+        let said = cap.out();
+        let named = |l: &str| l.contains("`fpostctl update`") && l.contains(want);
+        assert!(said.lines().any(named), "{said}");
+        // Nothing of it when all is well.
+        let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
+        let (res, cap) = go(&dir, &rig(&dir), &rename());
+        res.unwrap();
+        assert!(!cap.out().contains("fpostctl update"), "{}", cap.out());
+    }
+}
+
+#[test]
+fn a_dns_record_that_is_gone_is_not_to_be_kept() {
+    let keep = "Keep the DNS records of ";
+    let said = |points_to: &[&str]| {
+        let (_t, dir) = blog(DeployMode::Split, Proxy::Caddy);
+        let r = rig(&dir);
+        let ips = points_to.iter().map(|ip| ip.parse().unwrap()).collect();
+        r.fake.on_resolve("admin.test", ips);
+        let (res, cap) = go(&dir, &r, &to_single());
+        res.unwrap();
+        cap.out()
+    };
+    for gone in [&[][..], &["198.51.100.9"]] {
+        let out = said(gone);
+        assert!(out.contains(&format!("{keep}pages.test:")), "{out}");
+        let named = |l: &str| l.contains("admin.test") && l.contains("`--forget-redirects`");
+        assert!(out.lines().any(named), "{out}");
+    }
+    // Cloudflare's proxy may well lead here, and a right record beside a leftover does.
+    for kept in [&["104.16.0.1"][..], &[HERE, "198.51.100.9"], &[HERE]] {
+        let out = said(kept);
+        assert!(
+            out.contains(&format!("{keep}admin.test, pages.test:")),
+            "{out}"
+        );
+        assert!(!out.contains("--forget-redirects"), "{out}");
+    }
+}
+
 /// The record can go wrong between the wait and the end.
 #[test]
 fn a_name_that_leaves_this_machine_again_is_not_asked() {
@@ -739,9 +872,9 @@ fn a_dry_run_over_an_unfinished_change_prints_json() {
 }
 
 #[test]
-fn status_and_restart_name_an_unfinished_change() {
+fn status_start_and_restart_name_an_unfinished_change() {
     let (_t, dir) = blog(DeployMode::Single, Proxy::Caddy);
-    let run = |restart: bool, mode: Mode| {
+    let run = |command: &str, mode: Mode| {
         let r = rig(&dir);
         let (mut ui, cap) = Ui::capture(mode, false);
         let mut ctx = Ctx {
@@ -750,30 +883,30 @@ fn status_and_restart_name_an_unfinished_change() {
             ui: &mut ui,
             dry_run: false,
         };
-        if restart {
-            service::restart(&mut ctx).unwrap();
-        } else {
-            status::run(&mut ctx).unwrap();
+        match command {
+            "start" => service::start(&mut ctx).unwrap(),
+            "restart" => service::restart(&mut ctx).unwrap(),
+            _ => status::run(&mut ctx).unwrap(),
         }
         cap
     };
     let json =
         |cap: &Captured| -> serde_json::Value { serde_json::from_str(cap.out().trim()).unwrap() };
-    for restart in [false, true] {
-        let out = run(restart, Mode::Plain).out();
+    for command in ["status", "start", "restart"] {
+        let out = run(command, Mode::Plain).out();
         assert!(!out.contains("change-host"), "{out}");
     }
     assert_eq!(
-        json(&run(false, Mode::Json))["address_change_unfinished"],
+        json(&run("status", Mode::Json))["address_change_unfinished"],
         false
     );
     interrupted(&dir);
-    for restart in [false, true] {
-        let out = run(restart, Mode::Plain).out();
+    for command in ["status", "start", "restart"] {
+        let out = run(command, Mode::Plain).out();
         let named = |l: &&str| l.starts_with("warning: ") && l.contains("`fpostctl change-host`");
         assert_eq!(out.lines().filter(named).count(), 1, "{out}");
     }
-    let cap = run(false, Mode::Json);
+    let cap = run("status", Mode::Json);
     assert_eq!(json(&cap)["address_change_unfinished"], true);
     assert!(!cap.out().contains("change-host"), "{}", cap.out());
 }

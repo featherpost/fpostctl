@@ -213,6 +213,22 @@ pub(crate) fn not_here(r: &dyn Runner, hosts: &[String]) -> Vec<String> {
     names(&wrong_hosts(r, hosts, &here))
 }
 
+/// The hosts that surely do not lead here: no record at all, or only addresses of others.
+/// Behind Cloudflare's proxy, or without knowing this machine's public address, nobody can tell.
+pub(crate) fn surely_not_here(r: &dyn Runner, hosts: &[String]) -> Vec<String> {
+    let here = here(r);
+    let public = public_ipv4(&here).is_some();
+    let wrong = wrong_hosts(r, hosts, &here).into_iter();
+    wrong
+        .filter(|(_, state)| match state {
+            HostDns::Missing => true,
+            HostDns::Elsewhere { has_right, .. } => public && !has_right,
+            HostDns::Here | HostDns::Cloudflare | HostDns::HostsFile => false,
+        })
+        .map(|(host, _)| host)
+        .collect()
+}
+
 /// Waits until every host points to this machine: shows the records to create, looks every
 /// 10 seconds for 2 minutes, then asks whether to go on. Does not wait when this machine's own
 /// public address is unknown.

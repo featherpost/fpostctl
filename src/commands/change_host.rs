@@ -18,6 +18,7 @@ use crate::docker::{APP, Compose};
 use crate::envfile::{EnvFile, PORTFOLIO_HOST, write_private};
 use crate::error::{CtlError, Result};
 use crate::files;
+use crate::health::check_hosts;
 use crate::release;
 use crate::shown;
 use crate::snapshot::caddyfile_in;
@@ -202,13 +203,21 @@ fn flow(
         ))
     })?;
     let new = plan.new_names();
-    if file.proxy == Proxy::Caddy && !new.is_empty() && !a.skip_dns_check {
-        let outcome = dns::wait(ctx.r, ctx.ui, reborrow(&mut ask), &new, NoPrompt::Fail)?;
-        if outcome == DnsOutcome::Quit {
-            nothing_changed(ctx, &file, &env);
-            return Ok(());
+    // The names to go on with although nobody knows where they point.
+    let skipped = if file.proxy == Proxy::None || new.is_empty() {
+        Vec::new()
+    } else if a.skip_dns_check {
+        new
+    } else {
+        match dns::wait(ctx.r, ctx.ui, reborrow(&mut ask), &new, NoPrompt::Fail)? {
+            DnsOutcome::Ready => Vec::new(),
+            DnsOutcome::Skipped(names) => names,
+            DnsOutcome::Quit => {
+                nothing_changed(ctx, &file, &env);
+                return Ok(());
+            }
         }
-    }
+    };
     plan.check_unchanged(&ctx.dir)?;
     let paths: Vec<PathBuf> = plan.seen.iter().map(|(path, _)| path.clone()).collect();
     undo::save(&ctx.dir, &paths).map_err(|e| {
@@ -217,7 +226,7 @@ fn flow(
             vi: "không lưu được các tệp hiện tại vào {CHANGE_DIR}: {e}. Chưa có gì thay đổi"
         ))
     })?;
-    match switch(ctx, &plan) {
+    match switch(ctx, &plan, &skipped) {
         Ok(unknown) => finish(ctx, &plan, &unknown),
         Err(err) => Err(undo_change(ctx, &err)),
     }
@@ -798,12 +807,27 @@ fn show(ctx: &mut Ctx, a: &Args, plan: &Plan, env: &EnvFile) -> Result<()> {
                 vi: "các link cũ bắt đầu bằng {list} sẽ không còn dẫn tới tên miền mới"
             ));
         }
-    } else if !given_up.is_empty() {
-        let list = given_up.join(", ");
-        ui.info(&t!(
-            en: "Keep the DNS records of {list}: links people saved go through them to the new address.",
-            vi: "Giữ bản ghi DNS của {list}: các link người đọc đã lưu cần chúng để tới tên miền mới."
-        ));
+    } else {
+        // Where a proxy of their own runs is not known.
+        let gone = match plan.file.proxy {
+            Proxy::Caddy if !given_up.is_empty() => dns::surely_not_here(ctx.r, &given_up),
+            _ => Vec::new(),
+        };
+        let kept: Vec<String> = given_up.into_iter().filter(|h| !gone.contains(h)).collect();
+        if !kept.is_empty() {
+            let list = kept.join(", ");
+            ui.info(&t!(
+                en: "Keep the DNS records of {list}: links people saved go through them to the new address.",
+                vi: "Giữ bản ghi DNS của {list}: các link người đọc đã lưu cần chúng để tới tên miền mới."
+            ));
+        }
+        if !gone.is_empty() {
+            let list = gone.join(", ");
+            ui.info(&t!(
+                en: "{list} does not point to this machine, so links people saved with it cannot lead to the new address. If you no longer use it, add `--forget-redirects`: the blog then forgets its old addresses.",
+                vi: "{list} không trỏ về máy này, nên các link cũ bắt đầu bằng tên này không dẫn tới tên miền mới được. Nếu không còn dùng nữa, hãy thêm `--forget-redirects`: blog sẽ bỏ các tên miền cũ."
+            ));
+        }
     }
     if let (Some((now, _)), Some(then)) = (&plan.caddyfile, &plan.unused) {
         let (now, then) = (now.display(), then.display());
@@ -847,9 +871,9 @@ fn show_proxy_work(ctx: &mut Ctx, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-/// Writes the files, starts new containers and asks every host. The value is the hosts that
-/// could not be asked.
-fn switch(ctx: &mut Ctx, plan: &Plan) -> Result<Vec<String>> {
+/// Writes the files, starts new containers and asks every host. Silence from the hosts in
+/// `skipped`, whose DNS was not confirmed, is no failure.
+fn switch(ctx: &mut Ctx, plan: &Plan, skipped: &[String]) -> Result<Unchecked> {
     let step = ctx.ui.step_start(&t!(
         en: "Writing the new addresses",
         vi: "Đang ghi các tên miền mới"
@@ -867,10 +891,10 @@ fn switch(ctx: &mut Ctx, plan: &Plan) -> Result<Vec<String>> {
     let names: Vec<String> = plan.after.live().iter().map(|h| h.to_string()).collect();
     // Caddy gets a certificate for a new name first.
     let first = caddy && !plan.new_names().is_empty();
-    let reach = reach(ctx, &names, plan.file.proxy, first);
+    let reach = reach(ctx, &names, skipped, plan.file.proxy, first);
     match reach.silent {
         Some(silent) => Err(CtlError::Failed(silent)),
-        None => Ok(reach.unknown),
+        None => Ok(reach.unchecked),
     }
 }
 
@@ -884,37 +908,64 @@ fn restart(ctx: &mut Ctx, service: &str) -> Result<()> {
     finish_step(ctx.ui, step, started)
 }
 
-/// Whether the hosts answer.
-struct Reach {
+/// The hosts for which nobody can tell whether the blog is reached there.
+#[derive(Default)]
+struct Unchecked {
     /// Not asked: with Caddy, a name that does not point to this machine may lead to another
     /// server, whose answer says nothing about this blog.
-    unknown: Vec<String>,
+    elsewhere: Vec<String>,
+    /// Without an answer, and their DNS was not confirmed before. A server that cannot reach
+    /// its own public address gets none either.
+    silent: Vec<String>,
+}
+
+impl Unchecked {
+    fn names(&self) -> Vec<String> {
+        [&self.elsewhere[..], &self.silent].concat()
+    }
+}
+
+/// Whether the hosts answer.
+struct Reach {
+    unchecked: Unchecked,
     /// Which of the others do not answer.
     silent: Option<String>,
 }
 
-fn reach(ctx: &mut Ctx, names: &[String], proxy: Proxy, first: bool) -> Reach {
-    let unknown = match proxy {
+fn reach(ctx: &mut Ctx, names: &[String], skipped: &[String], proxy: Proxy, first: bool) -> Reach {
+    let elsewhere = match proxy {
         Proxy::Caddy => dns::not_here(ctx.r, names),
         Proxy::None => Vec::new(),
     };
-    let asked: Vec<String> = names
+    let (unsure, sure): (Vec<String>, Vec<String>) = names
         .iter()
-        .filter(|name| !unknown.contains(name))
+        .filter(|name| !elsewhere.contains(name))
         .cloned()
-        .collect();
-    let silent = if asked.is_empty() {
-        None
-    } else if first {
-        wait_for_hosts_within(ctx.r, ctx.ui, &asked, proxy, FIRST_ANSWER_WAIT).err()
-    } else {
-        wait_for_hosts(ctx.r, ctx.ui, &asked, proxy).err()
+        .partition(|name| skipped.contains(name));
+    let mut wait = |asked: &[String]| {
+        if asked.is_empty() {
+            None
+        } else if first {
+            wait_for_hosts_within(ctx.r, ctx.ui, asked, proxy, FIRST_ANSWER_WAIT).err()
+        } else {
+            wait_for_hosts(ctx.r, ctx.ui, asked, proxy).err()
+        }
     };
-    Reach { unknown, silent }
+    let mut unchecked = Unchecked {
+        elsewhere,
+        silent: Vec::new(),
+    };
+    let silent = wait(&sure);
+    if silent.is_none() && wait(&unsure).is_some() {
+        let checks = check_hosts(ctx.r, &unsure, proxy);
+        let silent = checks.into_iter().filter(|h| !h.ok).map(|h| h.host);
+        unchecked.silent = silent.collect();
+    }
+    Reach { unchecked, silent }
 }
 
 /// The new addresses are in use: ends the change and says where the blog is.
-fn finish(ctx: &mut Ctx, plan: &Plan, unknown: &[String]) -> Result<()> {
+fn finish(ctx: &mut Ctx, plan: &Plan, unchecked: &Unchecked) -> Result<()> {
     undo::finish(&ctx.dir, ctx.ui).map_err(|e| {
         let folder = ctx.dir.join(CHANGE_DIR);
         let folder = folder.display();
@@ -924,8 +975,9 @@ fn finish(ctx: &mut Ctx, plan: &Plan, unknown: &[String]) -> Result<()> {
             change_host = shown::command("change-host")
         ))
     })?;
+    let unknown = unchecked.names();
     if ctx.ui.mode == Mode::Json {
-        let value = result(&plan.after, &plan.file.old_addresses, true, unknown);
+        let value = result(&plan.after, &plan.file.old_addresses, true, &unknown);
         ctx.ui.json(&value);
     }
     let [blog, admin, pages] = places(&plan.after);
@@ -936,11 +988,26 @@ fn finish(ctx: &mut Ctx, plan: &Plan, unknown: &[String]) -> Result<()> {
         .info(&t!(en: "Admin: {admin}", vi: "Trang admin: {admin}"));
     ctx.ui
         .info(&t!(en: "HTML pages: {pages}", vi: "Trang HTML: {pages}"));
-    if !unknown.is_empty() {
-        let list = unknown.join(", ");
+    if !unchecked.elsewhere.is_empty() {
+        let list = unchecked.elsewhere.join(", ");
         ctx.ui.warn(&t!(
             en: "it could not be confirmed that {list} can be reached: as far as can be told from here, it does not point to this machine. Correct its DNS record; behind Cloudflare's proxy, open it in a browser to see",
             vi: "chưa kiểm tra được {list} có mở được hay không: theo những gì máy này thấy, tên này chưa trỏ về máy này. Hãy sửa bản ghi DNS của nó; nếu dùng proxy của Cloudflare, hãy mở bằng trình duyệt để xem"
+        ));
+    }
+    if !unchecked.silent.is_empty() {
+        let list = unchecked.silent.join(", ");
+        ctx.ui.warn(&t!(
+            en: "{list} does not answer from this machine, and its DNS was not confirmed, so it is not known whether others can reach it. Some servers cannot open their own public address: open it in a browser to see. If it does not open there, check its DNS record, and that ports 80 and 443 are open",
+            vi: "{list} không trả lời khi gọi từ máy này, và DNS chưa được xác nhận, nên chưa biết người khác có vào được hay không. Có những máy chủ không tự gọi được IP công khai của mình: hãy mở bằng trình duyệt để xem. Nếu không mở được, hãy kiểm tra bản ghi DNS, và xem cổng 80 và 443 đã mở chưa"
+        ));
+    }
+    if !unknown.is_empty() {
+        let list = unknown.join(", ");
+        ctx.ui.info(&t!(
+            en: "Until {list} can be reached, `{update}` stops at its check and changes nothing",
+            vi: "Khi chưa vào được {list}, `{update}` sẽ dừng ở bước kiểm tra và không thay đổi gì",
+            update = shown::command("update")
         ));
         ctx.ui.outro(&if same {
             t!(
@@ -1068,7 +1135,7 @@ fn put_back(ctx: &mut Ctx) -> Result<Option<String>> {
         }
     }
     if problems.is_empty() {
-        problems.extend(reach(ctx, &hosts(&env, file.mode), file.proxy, false).silent);
+        problems.extend(reach(ctx, &hosts(&env, file.mode), &[], file.proxy, false).silent);
     }
     undo::finish(&ctx.dir, ctx.ui)?;
     Ok((!problems.is_empty()).then(|| problems.join("; ")))

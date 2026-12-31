@@ -104,6 +104,9 @@ fn header(ctx: &mut Ctx, file: &CtlFile, st: &RunState) -> Option<String> {
     if let Some(w) = status::unfinished(st) {
         ui.warn(&w);
     }
+    if let Some(w) = state::unfinished_change(&ctx.dir) {
+        ui.warn(&w);
+    }
     ui.info(&t!(en: "Container: {health}", vi: "Container: {health}"));
     ui.info(&status::last_snapshot_line(newest.as_ref()));
     if let Some(v) = &newer {
@@ -264,6 +267,27 @@ mod tests {
             "{:?}",
             r.calls()
         );
+    }
+
+    #[test]
+    fn the_header_names_an_unfinished_change_of_address() {
+        let (_t, dir) = crate::commands::testutil::deployment(5);
+        let file = CtlFile::load(&dir).unwrap().unwrap();
+        let r = FakeRunner::new();
+        let shown = || {
+            let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+            let mut ctx = Ctx {
+                dir: dir.clone(),
+                r: &r,
+                ui: &mut ui,
+                dry_run: false,
+            };
+            header(&mut ctx, &file, file.state.as_ref().unwrap());
+            cap.out()
+        };
+        assert!(!shown().contains("change-host"), "{}", shown());
+        std::fs::create_dir(dir.join(state::CHANGE_DIR)).unwrap();
+        assert!(shown().contains("`fpostctl change-host`"), "{}", shown());
     }
 
     #[test]

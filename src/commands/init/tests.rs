@@ -1,10 +1,12 @@
 //! Tests of `init` with scripted answers and a scripted machine.
+use super::ask::{normalise_host, valid_host};
 use super::docker_setup::{DockerState, ScriptFile, detect, pretty_name};
 use super::existing::{Found, Search, in_docker, in_folders, sudo_home};
 use super::*;
 use crate::commands::Validate;
 use crate::commands::testutil::deployment;
 use crate::envfile::{EnvFile, Level};
+use crate::i18n::Lang;
 use crate::runner::fake::FakeRunner;
 use crate::runner::{HttpResp, Out};
 use crate::state::{InitAnswers, RunState};
@@ -193,14 +195,33 @@ fn go_after(
     s: &mut Script,
     search: &Search,
 ) -> (Result<()>, Captured, PathBuf) {
+    go_with(dir, r, force, s, search, false)
+}
+
+/// [`go`] with the language question.
+fn go_asking(dir: &Path, r: &FakeRunner, s: &mut Script) -> (Result<()>, Captured) {
+    let search = Search::new(r, dir, false, None, dir);
+    let (res, cap, _) = go_with(dir, r, false, s, &search, true);
+    (res, cap)
+}
+
+fn go_with(
+    dir: &Path,
+    r: &FakeRunner,
+    force: bool,
+    s: &mut Script,
+    search: &Search,
+    ask_lang: bool,
+) -> (Result<()>, Captured, PathBuf) {
     let (mut ui, cap) = Ui::capture(Mode::Plain, false);
     let mut c = ctx(dir, r, &mut ui);
-    let res = flow(&mut c, force, search, s, &SERVER);
+    let res = flow(&mut c, force, ask_lang, search, s, &SERVER);
     let ended = c.dir;
     (res, cap, ended)
 }
 
 const SPLIT_CADDY: &[&str] = &[
+    "Custom",
     "Split",
     "blog.example",
     "admin.example",
@@ -430,7 +451,17 @@ fn init_start_over_keeps_session_secret() {
         std::fs::write(dir.join("caddy.d/custom.caddy"), "mine\n").unwrap();
         let r = machine(&dir, &["v0.4.2"]);
         let mut answers = if force { vec![] } else { vec!["Start over"] };
-        answers.extend(["Split", "", "", "", "Bundled Caddy", "", "Its own", ""]);
+        answers.extend([
+            "Custom",
+            "Split",
+            "",
+            "",
+            "",
+            "Bundled Caddy",
+            "",
+            "Its own",
+            "",
+        ]);
         let mut s = script(&answers);
         let (res, cap) = go(&dir, &r, force, &mut s);
         res.unwrap();
@@ -597,6 +628,7 @@ fn init_none_proxy_skips_ports_and_dns() {
     let (_t, dir) = tempdir();
     let r = machine(&dir, &["v0.4.2"]);
     let mut s = script(&[
+        "Custom",
         "Single",
         "blog.example",
         "None",
@@ -633,9 +665,9 @@ fn init_none_proxy_skips_ports_and_dns() {
 #[test]
 fn init_start_over_cannot_change_mode_or_hosts() {
     let cases: [(&[&'static str], &str); 2] = [
-        (&["Start over", "Single"], "DEPLOY_MODE=split"),
+        (&["Start over", "Custom", "Single"], "DEPLOY_MODE=split"),
         (
-            &["Start over", "Split", "new.example"],
+            &["Start over", "Custom", "Split", "new.example"],
             "PUBLIC_HOST=blog.example",
         ),
     ];
@@ -712,7 +744,15 @@ fn init_single_mode_keeps_sample_hosts_out_of_existing_env() {
     )
     .unwrap();
     let r = machine(&dir, &["v0.4.2"]);
-    let mut s = script(&["Single", "", "None", "On this server", "Its own", ""]);
+    let mut s = script(&[
+        "Custom",
+        "Single",
+        "",
+        "None",
+        "On this server",
+        "Its own",
+        "",
+    ]);
     let (res, _cap) = go(&dir, &r, false, &mut s);
     res.unwrap();
     let env = env_of(&dir);
@@ -734,6 +774,7 @@ fn init_without_caddy_publishes_the_app_on_more_addresses() {
     let (_t, dir) = tempdir();
     let r = machine(&dir, &["v0.4.2"]);
     let mut s = script(&[
+        "Custom",
         "Single",
         "blog.example",
         "None",
@@ -790,6 +831,7 @@ fn init_joins_a_docker_network_that_is_there() {
     let r = machine(&dir, &["v0.4.2"]);
     r.on("docker network ls", ok(NETWORKS));
     let mut s = script(&[
+        "Custom",
         "Single",
         "blog.example",
         "None",
@@ -850,6 +892,7 @@ fn init_creates_a_new_network_with_its_subnet_before_starting() {
     );
     r.on("docker network create", ok("abc123\n"));
     let mut s = script(&[
+        "Custom",
         "Split",
         "blog.example",
         "admin.example",
@@ -888,6 +931,7 @@ fn a_shared_network_without_a_proxy_address_keeps_trusted_proxies_unset() {
     let r = machine(&dir, &["v0.4.2"]);
     r.on("docker network ls", ok(NETWORKS));
     let mut s = script(&[
+        "Custom",
         "Single",
         "blog.example",
         "None",
@@ -1019,6 +1063,7 @@ fn start_over_with_caddy_empties_an_old_trusted_proxies() {
     let r = machine(&dir, &["v0.4.2"]);
     let mut s = script(&[
         "Start over",
+        "Custom",
         "Split",
         "",
         "",
@@ -1042,6 +1087,7 @@ fn a_remote_proxy_and_a_proxy_container_are_both_trusted() {
     let r = machine(&dir, &["v0.4.2"]);
     r.on("docker network ls", ok(NETWORKS));
     let mut s = script(&[
+        "Custom",
         "Single",
         "blog.example",
         "None",
@@ -1666,4 +1712,292 @@ fn an_existing_blog_is_reported_in_vietnamese() {
     let (res, _cap) = go(&dir, &r, false, &mut script(&[]));
     let m = refused(res);
     assert!(m.contains("đã có blog") && m.contains("change-host"), "{m}");
+}
+
+/// The answers of a Quick set-up in English.
+const QUICK: &[&str] = &["Quick", "blog.example", "me@blog.example"];
+
+const LANGUAGE: &str = "Ngôn ngữ / Language";
+
+fn prompts(s: &Script) -> Vec<&str> {
+    s.asked.iter().map(|(prompt, _)| prompt.as_str()).collect()
+}
+
+/// Saves `lang` in the `fpostctl.toml` that is already in `dir`.
+fn save_lang(dir: &Path, lang: Lang) {
+    let mut file = CtlFile::load(dir).unwrap().unwrap();
+    file.lang = Some(lang);
+    file.save(dir).unwrap();
+}
+
+fn saved_lang(dir: &Path) -> Option<Lang> {
+    CtlFile::load(dir).unwrap().unwrap().lang
+}
+
+#[test]
+fn pasted_addresses_become_host_names() {
+    for (pasted, host) in [
+        ("https://Blog.Tenmien.com/", "blog.tenmien.com"),
+        ("  HTTP://blog.example/a/b?c#d ", "blog.example"),
+        ("blog.example?x=1", "blog.example"),
+        ("blog.example#top", "blog.example"),
+        ("blog.example.", "blog.example"),
+        ("https://blog.example./", "blog.example"),
+        ("www.blog.example", "www.blog.example"),
+        ("blog.example", "blog.example"),
+    ] {
+        assert_eq!(normalise_host(pasted), host);
+        assert_eq!(valid_host(pasted), Ok(()), "{pasted}");
+    }
+    assert_eq!(normalise_host("Blog.example:8080/x"), "blog.example:8080");
+    for bad in [
+        "blog.example:8080",
+        "https://blog.example:443/",
+        "me@blog.example",
+        "https://me:secret@blog.example/",
+        "tênmiền.example",
+        // The Kelvin sign, which lowercases to an ASCII k.
+        "\u{212a}ei.example",
+        "ftp://blog.example",
+        "blog",
+        "https://",
+        "",
+    ] {
+        let said = valid_host(bad).unwrap_err();
+        assert!(said.contains("like blog.example.com"), "{bad}: {said}");
+    }
+}
+
+#[test]
+fn quick_asks_only_domain_and_email() {
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    r.on("docker network ls", ok(NETWORKS));
+    let mut s = script(&["Quick", "https://Blog.Example/", "me@blog.example"]);
+    let (res, cap) = go(&dir, &r, false, &mut s);
+    res.unwrap();
+    assert_eq!(
+        prompts(&s),
+        [
+            "How do you want to install?",
+            "Your blog's domain",
+            "Email for HTTPS notices",
+        ]
+    );
+    let env = env_of(&dir);
+    for (key, value) in [
+        ("DEPLOY_MODE", "single"),
+        ("PUBLIC_HOST", "blog.example"),
+        ("CADDYFILE", "./Caddyfile.single"),
+        ("ACME_EMAIL", "me@blog.example"),
+        ("DATA_PATH", &format!("{}/data", dir.display())),
+    ] {
+        assert_eq!(env.get(key).as_deref(), Some(value), "{key}");
+    }
+    let file = CtlFile::load(&dir).unwrap().unwrap();
+    assert_eq!((file.mode, file.proxy), (DeployMode::Single, Proxy::Caddy));
+    assert_eq!((file.network, file.publish), (None, Vec::new()));
+    assert!(file.state.is_some());
+    assert!(
+        cap.out().contains(
+            "The blog and the admin share one address. To separate them later, which is safer, \
+             run: fpostctl change-host"
+        ),
+        "{}",
+        cap.out()
+    );
+}
+
+#[test]
+fn quick_offers_the_values_of_an_existing_env_and_of_earlier_answers() {
+    let (_t, dir) = tempdir();
+    stopped_at(&dir, 1);
+    std::fs::write(
+        dir.join(".env"),
+        "DEPLOY_MODE=single\nPUBLIC_HOST=old.example\n",
+    )
+    .unwrap();
+    let r = machine(&dir, &["v0.4.2"]);
+    let mut s = script(&["Start over", "Quick", "", ""]);
+    go(&dir, &r, false, &mut s).0.unwrap();
+    let default = |i: usize| s.asked[i].1.as_deref();
+    assert_eq!(default(2), Some("old.example"));
+    assert_eq!(default(3), Some("me@blog.example"));
+    assert_eq!(
+        env_of(&dir).get("ACME_EMAIL").as_deref(),
+        Some("me@blog.example")
+    );
+}
+
+#[test]
+fn quick_over_an_existing_split_env_is_refused_without_changes() {
+    let (_t, dir) = tempdir();
+    let env = "DEPLOY_MODE=split\nPUBLIC_HOST=blog.example\nSESSION_SECRET=s\n";
+    std::fs::write(dir.join(".env"), env).unwrap();
+    let r = machine(&dir, &["v0.4.2"]);
+    let mut s = script(&["Quick"]);
+    let m = refused(go(&dir, &r, false, &mut s).0);
+    assert!(
+        m.contains("DEPLOY_MODE=split") && m.contains("change-host"),
+        "{m}"
+    );
+    assert_eq!(std::fs::read_to_string(dir.join(".env")).unwrap(), env);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(r.calls()[3..], [PS]);
+}
+
+#[test]
+fn custom_takes_pasted_addresses_too() {
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    let mut answers = SPLIT_CADDY.to_vec();
+    answers[2] = "https://Blog.Example/";
+    answers[3] = "http://ADMIN.example/admin";
+    let mut s = script(&answers);
+    go(&dir, &r, false, &mut s).0.unwrap();
+    let env = env_of(&dir);
+    assert_eq!(env.get("PUBLIC_HOST").as_deref(), Some("blog.example"));
+    assert_eq!(env.get("ADMIN_HOST").as_deref(), Some("admin.example"));
+}
+
+#[test]
+fn the_language_is_asked_first_and_saved() {
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    let mut s = script(&["Tiếng Việt", "Nhanh", "blog.example", "me@blog.example"]);
+    let (res, cap) = go_asking(&dir, &r, &mut s);
+    res.unwrap();
+    assert_eq!(
+        prompts(&s),
+        [
+            LANGUAGE,
+            "Bạn muốn cài thế nào?",
+            "Tên miền của blog",
+            "Email nhận thông báo về HTTPS",
+        ]
+    );
+    assert_eq!(saved_lang(&dir), Some(Lang::Vi));
+    let out = cap.out();
+    assert!(
+        out.contains(
+            "Blog và trang admin dùng chung một địa chỉ. Muốn tách riêng cho an toàn hơn, sau \
+             này chạy: fpostctl change-host"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("Cổng 80 và 443 còn trống"), "{out}");
+}
+
+#[test]
+fn the_language_can_be_changed_to_english() {
+    crate::i18n::set(Lang::Vi);
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    let mut s = script(&[&["English"], QUICK].concat());
+    go_asking(&dir, &r, &mut s).0.unwrap();
+    assert_eq!(s.asked[1].0, "How do you want to install?");
+    assert_eq!(saved_lang(&dir), Some(Lang::En));
+}
+
+#[test]
+fn the_current_language_is_first_in_the_list() {
+    // An empty answer picks the first label, as Enter does.
+    for lang in [Lang::En, Lang::Vi] {
+        crate::i18n::set(lang);
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+        ask_language(&mut ui, &mut script(&[""])).unwrap();
+        assert_eq!(crate::i18n::lang(), lang);
+    }
+}
+
+#[test]
+fn fpostctl_lang_skips_the_question() {
+    // `main` has set the language of the variable; it wins over the saved one.
+    crate::i18n::set(Lang::Vi);
+    let (_t, dir) = tempdir();
+    stopped_at(&dir, 1);
+    save_lang(&dir, Lang::En);
+    let r = machine(&dir, &["v0.4.2"]);
+    let mut s = script(&["Làm lại", "Nhanh", "", ""]);
+    go(&dir, &r, false, &mut s).0.unwrap();
+    assert!(!prompts(&s).contains(&LANGUAGE), "{:?}", s.asked);
+    assert_eq!(saved_lang(&dir), Some(Lang::Vi));
+}
+
+#[test]
+fn a_saved_language_is_not_asked_again() {
+    let (_t, dir) = tempdir();
+    stopped_at(&dir, 2);
+    save_lang(&dir, Lang::Vi);
+    let r = machine(&dir, &["v0.4.2"]);
+    let mut s = script(&["Làm tiếp"]);
+    go_asking(&dir, &r, &mut s).0.unwrap();
+    assert_eq!(prompts(&s), ["Lần cài trước dừng sau bước 2/7"]);
+    assert_eq!(saved_lang(&dir), Some(Lang::Vi));
+
+    // A finished blog is refused in its language.
+    crate::i18n::set(Lang::En);
+    let mut s = script(&[]);
+    let m = refused(go_asking(&dir, &r, &mut s).0);
+    assert!(m.contains("đã có blog"), "{m}");
+}
+
+#[test]
+fn an_init_continued_elsewhere_keeps_the_language_just_chosen() {
+    let (_t, dir) = tempdir();
+    let (_h, blog, r) = kei(&dir);
+    stopped_at(&blog, 5);
+    save_lang(&blog, Lang::En);
+    std::fs::write(
+        blog.join(".env"),
+        "PUBLIC_HOST=blog.example\nFEATHERPOST_VERSION=0.4.2\n",
+    )
+    .unwrap();
+    std::fs::write(blog.join("docker-compose.yml"), "services: {}\n").unwrap();
+    let p = format!("docker compose --project-directory {}", blog.display());
+    for (cmd, out) in [("pull", ""), ("up", ""), ("ps", HEALTHY), ("logs", "")] {
+        r.on(&format!("{p} {cmd}"), ok(out));
+    }
+    let search = Search::new(&r, &dir, false, Some("kei"), &dir);
+    let mut s = script(&["Tiếng Việt", "Làm tiếp"]);
+    let (res, _cap, ended) = go_with(&dir, &r, false, &mut s, &search, true);
+    res.unwrap();
+    assert_eq!(ended, blog);
+    assert_eq!(saved_lang(&blog), Some(Lang::Vi));
+}
+
+#[test]
+fn custom_speaks_vietnamese() {
+    crate::i18n::set(Lang::Vi);
+    let (_t, dir) = tempdir();
+    let r = machine(&dir, &["v0.4.2"]);
+    r.on("docker network ls", ok(NETWORKS));
+    let mut s = script(&[
+        "Tùy chỉnh",
+        "Tách riêng",
+        "blog.example",
+        "admin.example",
+        "pages.example",
+        "Không dùng Caddy",
+        "Từ máy chủ khác nữa",
+        "10.0.0.5:3000",
+        "10.0.0.2",
+        "Dùng chung proxy",
+        "none",
+        "",
+    ]);
+    let (res, cap) = go(&dir, &r, false, &mut s);
+    res.unwrap();
+    assert!(s.answers.is_empty());
+    assert_eq!(s.asked[2].0, "Tên miền của blog");
+    let out = cap.out();
+    assert!(out.contains("fpostctl run -- create-admin"), "{out}");
+    assert!(
+        out.contains("chỉ tin địa chỉ người đọc do 10.0.0.2 báo"),
+        "{out}"
+    );
+    assert_eq!(
+        env_of(&dir).get("TRUSTED_PROXIES").as_deref(),
+        Some("10.0.0.2")
+    );
 }

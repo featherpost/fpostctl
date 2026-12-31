@@ -72,15 +72,19 @@ fn check_ports(ctx: &mut Ctx) -> Result<()> {
                 busy_ports_lsof(&out.stdout)
             }
             _ => {
-                ctx.ui.warn(
-                    "cannot tell whether ports 80 and 443 are free (`ss -ltnH` and `lsof` failed)",
-                );
+                ctx.ui.warn(&t!(
+                    en: "cannot tell whether ports 80 and 443 are free (`ss -ltnH` and `lsof` failed)",
+                    vi: "không biết cổng 80 và 443 còn trống không (`ss -ltnH` và `lsof` đều lỗi)"
+                ));
                 return Ok(());
             }
         },
     };
     if busy.is_empty() {
-        ctx.ui.info("Ports 80 and 443 are free");
+        ctx.ui.info(&t!(
+            en: "Ports 80 and 443 are free",
+            vi: "Cổng 80 và 443 còn trống"
+        ));
         return Ok(());
     }
     // A run that stopped after starting the containers holds the ports with its own Caddy.
@@ -89,17 +93,23 @@ fn check_ports(ctx: &mut Ctx) -> Result<()> {
         Ok(Health::Healthy | Health::Starting | Health::Unhealthy | Health::Restarting)
     );
     if ours {
-        ctx.ui
-            .info("Ports 80 and 443 are used by this deployment's Caddy");
+        ctx.ui.info(&t!(
+            en: "Ports 80 and 443 are used by this deployment's Caddy",
+            vi: "Cổng 80 và 443 đang do Caddy của chính blog này dùng"
+        ));
         return Ok(());
     }
-    let list: Vec<String> = busy.iter().map(u16::to_string).collect();
-    Err(CtlError::Failed(format!(
-        "port {} already in use: the bundled Caddy needs 80 and 443. Stop the program that \
-         uses {}, or choose the proxy `None` and keep your own reverse proxy",
-        list.join(" and "),
-        if busy.len() == 1 { "it" } else { "them" }
-    )))
+    let first = busy[0];
+    Err(CtlError::Failed(match busy.get(1) {
+        None => t!(
+            en: "port {first} already in use: the bundled Caddy needs 80 and 443. Stop the program that uses it, or choose the proxy `None` and keep your own reverse proxy",
+            vi: "cổng {first} đang có chương trình khác dùng: Caddy kèm sẵn cần cổng 80 và 443. Hãy tắt chương trình đó, hoặc chọn `Tùy chỉnh` rồi `Không dùng Caddy` để giữ reverse proxy của bạn"
+        ),
+        Some(second) => t!(
+            en: "port {first} and {second} already in use: the bundled Caddy needs 80 and 443. Stop the program that uses them, or choose the proxy `None` and keep your own reverse proxy",
+            vi: "cổng {first} và {second} đang có chương trình khác dùng: Caddy kèm sẵn cần cổng 80 và 443. Hãy tắt chương trình đó, hoặc chọn `Tùy chỉnh` rồi `Không dùng Caddy` để giữ reverse proxy của bạn"
+        ),
+    }))
 }
 
 #[cfg(test)]

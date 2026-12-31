@@ -6,7 +6,7 @@ use super::restore::pretty_time;
 use super::{Ctx, data_path, hosts, read_env, wait_for_hosts};
 use crate::docker::{APP, Compose};
 use crate::error::{CtlError, Result};
-use crate::snapshot::{self, Snapshot};
+use crate::snapshot::{self, PutBack, Snapshot};
 use crate::state;
 use crate::templates;
 use crate::ui::Ui;
@@ -148,9 +148,22 @@ pub(crate) fn env_version(dir: &Path) -> Option<String> {
     })
 }
 
+/// A new, stopped container of the app from the files in the deployment folder.
+fn recreate(ctx: &Ctx, c: &Compose) -> Result<()> {
+    let out = ctx.r.run(&c.cmd(&["up", "--no-start", APP]))?;
+    if out.code == 0 {
+        return Ok(());
+    }
+    Err(CtlError::Failed(format!(
+        "docker compose up --no-start failed (exit {}): {}",
+        out.code,
+        out.stderr.trim()
+    )))
+}
+
 /// Put a snapshot back, for `rollback` and `restore <snapshot>`. In order: the saved `.env`,
-/// Compose file and Caddyfile (never `caddy.d/`); the app's container recreated from them,
-/// stopped, so the image of the moment never starts on the restored data; the data swapped
+/// Compose file and Caddyfile (never `caddy.d/`), with today's addresses; the app's container
+/// recreated from them, stopped, so the image of the moment never starts on the restored data; the data swapped
 /// and the app started and waited for; `docker compose up -d` for the other services; the
 /// hosts' `/healthz`; then the state. `label` names what comes back in messages (`0.4.2`).
 /// `Ok(Some(problem))` when the app is healthy but a host does not answer.
@@ -164,26 +177,20 @@ pub(crate) fn put_back_snapshot(
         After::Rollback(_) => "rollback",
         After::Restore => "restore",
     };
+    let file = state::require(&ctx.dir)?;
     let data = data_path(&read_env(&ctx.dir)?, &ctx.dir);
     let c = Compose::new(ctx.r, &ctx.dir);
     let step = ctx
         .ui
         .step_start(&format!("Recreating the app container for {label}"));
-    let recreated = snapshot::put_back_config(&snap.path.join("config"), &ctx.dir, Path::new(""))
-        .and_then(|()| {
-            let out = ctx.r.run(&c.cmd(&["up", "--no-start", APP]))?;
-            if out.code == 0 {
-                Ok(())
-            } else {
-                Err(CtlError::Failed(format!(
-                    "docker compose up --no-start failed (exit {}): {}",
-                    out.code,
-                    out.stderr.trim()
-                )))
-            }
-        });
+    let put_back = snapshot::put_back_config_here(&snap.path.join("config"), &ctx.dir, &file);
+    let (done, recreated) = match put_back {
+        Ok(done) => (done, recreate(ctx, &c)),
+        Err(err) => (PutBack::default(), Err(err)),
+    };
     if let Err(err) = recreated {
         ctx.ui.step_fail(step, "");
+        done.tell(ctx.ui);
         return Err(CtlError::Failed(format!(
             "{what} failed while recreating the app container: {err}. The data was not \
              touched; the configuration of {label} is back in {}; the app may be stopped. \
@@ -193,6 +200,7 @@ pub(crate) fn put_back_snapshot(
         )));
     }
     ctx.ui.step_ok(step, "");
+    done.tell(ctx.ui);
 
     if let Err(err) = snapshot::restore(&c, &ctx.dir, &data, snap, ctx.ui) {
         return Err(match err {
@@ -243,10 +251,12 @@ pub(crate) fn put_back_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::address::{Addresses, OldAddress, OldRole, with_redirects};
     use crate::commands::testutil::{Rig, deployment};
     use crate::i18n::Lang;
     use crate::runner::Out;
     use crate::state::CtlFile;
+    use crate::types::DeployMode;
     use crate::ui::Mode;
     use std::path::Path;
 
@@ -254,7 +264,8 @@ mod tests {
     const HEALTHY: &str =
         "{\"Service\":\"featherpost\",\"State\":\"running\",\"Health\":\"healthy\"}\n";
     /// Odd bytes on purpose: CRLF, trailing spaces, no final newline.
-    const SAVED_ENV: &[u8] = b"PUBLIC_HOST=blog.example\r\nSESSION_SECRET=old  \n# end";
+    const SAVED_ENV: &[u8] = b"PUBLIC_HOST=blog.example\r\nADMIN_HOST=admin.example  \n\
+        PAGES_HOST='pages.example'\nSESSION_SECRET=old  \n# end";
     const SAVED_COMPOSE: &[u8] = b"services:\n  featherpost:\n    image: old\n";
 
     fn ok(stdout: &str) -> Out {
@@ -291,19 +302,25 @@ mod tests {
         rig_with(dir, 200)
     }
 
-    /// The host of the saved `.env` answers `/healthz` with `status`.
+    /// The blog's host answers `/healthz` with `status`, the other hosts with 200.
     fn rig_with(dir: &Path, status: u16) -> Rig {
         let rig = Rig::new(dir);
         rig.on(" ps --all --format json featherpost", ok(HEALTHY));
         rig.fake.on("docker", ok(""));
-        rig.fake.on_http(
-            "https://blog.example",
-            Ok(crate::runner::HttpResp {
-                status,
-                body: String::new(),
-                millis: 9,
-            }),
-        );
+        for (host, status) in [
+            ("blog.example", status),
+            ("admin.example", 200),
+            ("pages.example", 200),
+        ] {
+            rig.fake.on_http(
+                &format!("https://{host}/"),
+                Ok(crate::runner::HttpResp {
+                    status,
+                    body: String::new(),
+                    millis: 9,
+                }),
+            );
+        }
         rig
     }
 
@@ -617,5 +634,150 @@ mod tests {
         assert!(!out.contains("is running again"), "{out}");
         let st = CtlFile::load(&dir).unwrap().unwrap().state.unwrap();
         assert_eq!(st.version, "0.4.2");
+    }
+
+    fn old(host: &str, role: OldRole) -> OldAddress {
+        OldAddress {
+            host: host.into(),
+            role,
+        }
+    }
+
+    /// Records `old` in `fpostctl.toml`.
+    fn set_old(dir: &Path, old: &[OldAddress]) {
+        let mut file = CtlFile::load(dir).unwrap().unwrap();
+        file.old_addresses = old.to_vec();
+        file.save(dir).unwrap();
+    }
+
+    /// Rolls back to [`NAME`]; what was printed.
+    fn roll_back(dir: &Path, r: &Rig) -> String {
+        let (mut ui, cap) = Ui::capture(Mode::Plain, true);
+        go(dir, r, &mut ui, false, &mut |_, _| Ok(true)).unwrap();
+        cap.out()
+    }
+
+    const KEPT: &str = "The blog keeps its current addresses";
+
+    #[test]
+    fn a_snapshot_from_before_change_host_keeps_todays_address() {
+        for (lang, kept) in [
+            (Lang::En, KEPT),
+            (Lang::Vi, "Blog giữ các địa chỉ hiện tại"),
+        ] {
+            crate::i18n::set(lang);
+            let (_t, dir) = deployment(5);
+            set_state(&dir, "0.4.3", Some("0.4.2"), Some(NAME));
+            set_old(&dir, &[old("blog.example", OldRole::Single)]);
+            make_snapshot(&dir);
+            let cfg = dir.join("snapshots").join(NAME).join("config");
+            std::fs::write(
+                cfg.join(".env"),
+                "DEPLOY_MODE=single\nPUBLIC_HOST=one.example\nADMIN_HOST=\n\
+                 PORTFOLIO_HOST=me.example\nCADDYFILE=./Caddyfile.single\nSESSION_SECRET=old\n",
+            )
+            .unwrap();
+            std::fs::write(cfg.join("Caddyfile.single"), "one\n").unwrap();
+            let data = format!("DATA_PATH={}/data\n", dir.display());
+            std::fs::write(
+                dir.join(".env"),
+                format!(
+                    "{data}DEPLOY_MODE=split\nPUBLIC_HOST=blog.example\nADMIN_HOST=admin.example\n\
+                 PAGES_HOST=pages.example\nCADDYFILE=./Caddyfile.split\nSESSION_SECRET=new\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(dir.join("Caddyfile.split"), "three\n").unwrap();
+            let r = rig(&dir);
+            let out = roll_back(&dir, &r);
+            // The portfolio has no domain today, so the snapshot's is gone.
+            assert_eq!(
+                std::fs::read_to_string(dir.join(".env")).unwrap(),
+                "DEPLOY_MODE=split\nPUBLIC_HOST=blog.example\nADMIN_HOST=admin.example\n\
+                 CADDYFILE=./Caddyfile.split\nSESSION_SECRET=old\nPAGES_HOST=pages.example\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("Caddyfile.split")).unwrap(),
+                "three\n"
+            );
+            assert_eq!(out.matches(kept).count(), 1, "{out}");
+            let events = r.events();
+            assert!(
+                !events.iter().any(|e| e.starts_with("GET https://raw.")),
+                "{events:?}"
+            );
+            // One write: the old address is never in place, not even for a moment.
+            assert_eq!(events.iter().filter(|e| *e == "write").count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_restored_caddyfile_gets_todays_redirects() {
+        let (_t, dir) = deployment(5);
+        set_state(&dir, "0.4.3", Some("0.4.2"), Some(NAME));
+        // The portfolio has taken one of the old names.
+        set_old(
+            &dir,
+            &[
+                old("was.example", OldRole::Blog),
+                old("me.example", OldRole::Admin),
+            ],
+        );
+        make_snapshot(&dir);
+        let env = dir.join(".env");
+        let mut today = std::fs::read_to_string(&env).unwrap();
+        today.push_str("PORTFOLIO_HOST=Me.example\n");
+        std::fs::write(&env, today).unwrap();
+        let clean = "# saved\n{$PUBLIC_HOST} {\n}\n";
+        let now = Addresses::from_env(&read_env(&dir).unwrap(), DeployMode::Split);
+        let saved = with_redirects(clean, &now, &[old("older.example", OldRole::Blog)]).unwrap();
+        let cfg = dir.join("snapshots").join(NAME).join("config");
+        std::fs::write(cfg.join("Caddyfile.split"), saved).unwrap();
+        std::fs::write(dir.join("Caddyfile.split"), "today\n").unwrap();
+        roll_back(&dir, &rig(&dir));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Caddyfile.split")).unwrap(),
+            with_redirects(clean, &now, &[old("was.example", OldRole::Blog)]).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_same_address_restores_env_byte_for_byte() {
+        let (_t, dir) = deployment(5);
+        set_state(&dir, "0.4.3", Some("0.4.2"), Some(NAME));
+        make_snapshot(&dir);
+        // An empty value and the default Caddyfile are what a missing key means.
+        let env = dir.join(".env");
+        let mut today = std::fs::read_to_string(&env).unwrap();
+        today.push_str("PORTFOLIO_HOST=\nCADDYFILE=./Caddyfile.split\n");
+        std::fs::write(&env, today).unwrap();
+        let out = roll_back(&dir, &rig(&dir));
+        assert_eq!(std::fs::read(&env).unwrap(), SAVED_ENV);
+        assert!(!out.contains(KEPT), "{out}");
+    }
+
+    #[test]
+    fn a_caddyfile_that_cannot_take_the_redirects_does_not_stop_the_rollback() {
+        for (lang, said) in [
+            (Lang::En, "warning: the snapshot's Caddyfile.split"),
+            (Lang::Vi, "cảnh báo: Caddyfile.split trong snapshot"),
+        ] {
+            crate::i18n::set(lang);
+            let (_t, dir) = deployment(5);
+            set_state(&dir, "0.4.3", Some("0.4.2"), Some(NAME));
+            // The blog's name served everything once: that needs its block, which is not there.
+            set_old(&dir, &[old("blog.example", OldRole::Single)]);
+            make_snapshot(&dir);
+            let cfg = dir.join("snapshots").join(NAME).join("config");
+            std::fs::write(cfg.join("Caddyfile.split"), "edited\n").unwrap();
+            let caddyfile = dir.join("Caddyfile.split");
+            std::fs::write(&caddyfile, "today\n").unwrap();
+            let out = roll_back(&dir, &rig(&dir));
+            assert_eq!(std::fs::read_to_string(&caddyfile).unwrap(), "today\n");
+            assert_eq!(std::fs::read(dir.join(".env")).unwrap(), SAVED_ENV);
+            assert!(out.contains(said), "{out}");
+            let st = CtlFile::load(&dir).unwrap().unwrap().state.unwrap();
+            assert_eq!(st.version, "0.4.2");
+        }
     }
 }

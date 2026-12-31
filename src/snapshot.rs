@@ -3,12 +3,13 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::address::{self, Addresses};
 use crate::docker::{APP, Compose};
-use crate::envfile;
+use crate::envfile::{EnvFile, PORTFOLIO_HOST};
 use crate::error::{CtlError, Result};
 use crate::runner::{Cmd, Runner};
 use crate::state::CtlFile;
-use crate::types::Proxy;
+use crate::types::{DeployMode, Proxy};
 use crate::ui::Ui;
 
 /// The throw-away container that reads and writes the data folder (owned by uid 65532).
@@ -206,6 +207,13 @@ fn inside(raw: &str) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
+/// The Caddyfile the Compose file mounts with this `.env`.
+fn caddyfile_in(env: &EnvFile) -> String {
+    env.get("CADDYFILE")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "./Caddyfile.split".into())
+}
+
 /// What phase 3 copies: `.env`, `docker-compose.yml`, and with Caddy as the proxy the
 /// Caddyfile in use and `caddy.d/`.
 fn config_files(dir: &Path, ui: &mut Ui) -> Vec<PathBuf> {
@@ -213,9 +221,7 @@ fn config_files(dir: &Path, ui: &mut Ui) -> Vec<PathBuf> {
     let proxy = CtlFile::load(dir).ok().flatten().map(|f| f.proxy);
     if proxy == Some(Proxy::Caddy) {
         let env = fs::read_to_string(dir.join(".env")).unwrap_or_default();
-        let raw = envfile::EnvFile::parse(&env)
-            .get("CADDYFILE")
-            .unwrap_or_else(|| "./Caddyfile.split".into());
+        let raw = caddyfile_in(&EnvFile::parse(&env));
         match inside(&raw) {
             Some(p) => files.push(p),
             None => ui.warn(&format!(
@@ -530,10 +536,149 @@ pub fn restore(
 /// The owner's own Caddy snippets: copied into a snapshot, never put back.
 const OWNER_CADDY: &str = "caddy.d";
 
+/// The keys of `.env` that say where the blog answers.
+const ADDRESS_KEYS: [&str; 6] = [
+    "DEPLOY_MODE",
+    "PUBLIC_HOST",
+    "ADMIN_HOST",
+    "PAGES_HOST",
+    PORTFOLIO_HOST,
+    "CADDYFILE",
+];
+
+/// What the operator should know once [`put_back_config_here`] is done.
+#[derive(Default)]
+pub(crate) struct PutBack {
+    /// The snapshot had other addresses, which were not put back.
+    kept_addresses: bool,
+    /// Why the snapshot's Caddyfile did not get today's redirects.
+    warning: Option<String>,
+}
+
+impl PutBack {
+    /// Prints it; not while a step is running.
+    pub(crate) fn tell(&self, ui: &mut Ui) {
+        if self.kept_addresses {
+            ui.info(&t!(
+                en: "The blog keeps its current addresses: the older ones in the snapshot were not brought back.",
+                vi: "Blog giữ các địa chỉ hiện tại: địa chỉ cũ trong snapshot không được đưa trở lại."
+            ));
+        }
+        if let Some(warning) = &self.warning {
+            ui.warn(warning);
+        }
+    }
+}
+
+/// Put the configuration saved under `src` (a snapshot's `config/`) back into `dir`, but keep
+/// today's addresses: `fpostctl.toml` (`file`) holds the mode and the old names, and no
+/// snapshot brings those back. The bundled Caddy's file gets today's redirects.
+pub(crate) fn put_back_config_here(src: &Path, dir: &Path, file: &CtlFile) -> Result<PutBack> {
+    let mut done = PutBack::default();
+    // Everything is worked out before the first file is written.
+    let mut instead = Vec::new();
+    let Some(today) = read_if_there(&dir.join(".env"))? else {
+        put_back_config(src, dir, Path::new(""), &instead)?;
+        return Ok(done);
+    };
+    let today = EnvFile::parse(&today);
+    if let Some(saved) = read_if_there(&src.join(".env"))? {
+        let mut env = EnvFile::parse(&saved);
+        if keep_addresses(&mut env, &today, file.mode) {
+            done.kept_addresses = true;
+            instead.push((PathBuf::from(".env"), Some(env.to_string())));
+        }
+    }
+    if file.proxy == Proxy::Caddy
+        && let Some(rel) = inside(&caddyfile_in(&today))
+        && src.join(&rel).is_file()
+    {
+        match redirected(&src.join(&rel), &today, file) {
+            Ok(text) => instead.push((rel, Some(text))),
+            Err(err) => {
+                let (name, saved) = (rel.display(), src.join(&rel));
+                let saved = saved.display();
+                // Without any Caddyfile the proxy would not start at all.
+                let keep = dir.join(&rel).is_file();
+                done.warning = Some(if keep {
+                    t!(
+                        en: "the snapshot's {name} cannot take the redirects from the old addresses, so the current {name} stays: {err}. The snapshot's file is {saved}",
+                        vi: "{name} trong snapshot không nhận được phần chuyển hướng từ địa chỉ cũ, nên giữ {name} hiện tại: {err}. File của snapshot ở {saved}"
+                    )
+                } else {
+                    t!(
+                        en: "the snapshot's {name} was put back without the redirects from the old addresses: {err}",
+                        vi: "{name} trong snapshot được đưa trở lại nhưng thiếu phần chuyển hướng từ địa chỉ cũ: {err}"
+                    )
+                });
+                if keep {
+                    instead.push((rel, None));
+                }
+            }
+        }
+    }
+    put_back_config(src, dir, Path::new(""), &instead)?;
+    Ok(done)
+}
+
+/// The text of a file, or `None` when there is none.
+fn read_if_there(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Give `env` the addresses of `today` where it has others; whether it had any. An empty value
+/// is the same as none.
+fn keep_addresses(env: &mut EnvFile, today: &EnvFile, mode: DeployMode) -> bool {
+    let mut changed = false;
+    for key in ADDRESS_KEYS {
+        let value = |e: &EnvFile| e.get(key).filter(|v| !v.is_empty());
+        let (saved, now) = (value(env), value(today));
+        let same = match key {
+            // Two ways to write one path are the same file.
+            "CADDYFILE" => {
+                let (saved, now) = (caddyfile_in(env), caddyfile_in(today));
+                saved == now || inside(&saved).is_some_and(|p| Some(p) == inside(&now))
+            }
+            // An update copies the sample hosts of a release into a `.env` without them. In
+            // single mode they mean nothing, and are not an address to keep.
+            "ADMIN_HOST" | "PAGES_HOST" if mode == DeployMode::Single && saved.is_none() => true,
+            _ => saved == now,
+        };
+        if same {
+            continue;
+        }
+        match now {
+            Some(value) => env.set(key, &value),
+            None => env.remove(key),
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// The Caddyfile at `path` with the redirects from the old names to those in `today`.
+fn redirected(path: &Path, today: &EnvFile, file: &CtlFile) -> Result<String> {
+    // Caddy does not start with a name twice, and the portfolio's has a block already.
+    let portfolio = today.get(PORTFOLIO_HOST).unwrap_or_default();
+    let old = address::without(&file.old_addresses, portfolio.trim());
+    let now = Addresses::from_env(today, file.mode);
+    address::with_redirects(&fs::read_to_string(path)?, &now, &old)
+}
+
 /// Copy the files under `config/` back to the deployment folder (write then rename): `.env`,
 /// the Compose file and the Caddyfile. `caddy.d/` belongs to the owner and is left alone, as
-/// are files the snapshot does not hold.
-pub(crate) fn put_back_config(src: &Path, dir: &Path, rel: &Path) -> Result<()> {
+/// are files the snapshot does not hold. A path in `instead` gets that text, or with `None`
+/// stays as it is in the deployment folder.
+fn put_back_config(
+    src: &Path,
+    dir: &Path,
+    rel: &Path,
+    instead: &[(PathBuf, Option<String>)],
+) -> Result<()> {
     let here = src.join(rel);
     if !here.exists() {
         return Ok(());
@@ -545,9 +690,14 @@ pub(crate) fn put_back_config(src: &Path, dir: &Path, rel: &Path) -> Result<()> 
         }
         let rel = rel.join(e.file_name());
         if e.file_type()?.is_dir() {
-            put_back_config(src, dir, &rel)?;
+            put_back_config(src, dir, &rel, instead)?;
             continue;
         }
+        let text = match instead.iter().find(|(path, _)| *path == rel) {
+            Some((_, None)) => continue,
+            Some((_, text)) => text.as_deref(),
+            None => None,
+        };
         let dest = dir.join(&rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
@@ -555,7 +705,11 @@ pub(crate) fn put_back_config(src: &Path, dir: &Path, rel: &Path) -> Result<()> 
         let mut tmp_name = e.file_name();
         tmp_name.push(".fpostctl-tmp");
         let tmp = dest.with_file_name(tmp_name);
+        // The copy also carries the file's mode over.
         fs::copy(e.path(), &tmp)?;
+        if let Some(text) = text {
+            fs::write(&tmp, text)?;
+        }
         fs::rename(&tmp, &dest)?;
     }
     Ok(())
@@ -1081,6 +1235,63 @@ mod tests {
         );
     }
 
+    /// Puts back `saved` over `today` (both `.env`) with `toml` as `fpostctl.toml`; the `.env`
+    /// after it, and whether addresses were kept.
+    fn put_back_env(toml: &str, today: &str, saved: &str) -> (String, bool) {
+        let (_tmp, dir, _data) = deployment();
+        fs::write(dir.join("fpostctl.toml"), toml).unwrap();
+        fs::write(dir.join(".env"), today).unwrap();
+        let cfg = dir.join("saved");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join(".env"), saved).unwrap();
+        let file = CtlFile::load(&dir).unwrap().unwrap();
+        let caddyfile = fs::read(dir.join("Caddyfile.split")).unwrap();
+        let done = put_back_config_here(&cfg, &dir, &file).unwrap();
+        // The snapshot holds no Caddyfile: today's is not touched.
+        assert!(done.warning.is_none());
+        assert_eq!(fs::read(dir.join("Caddyfile.split")).unwrap(), caddyfile);
+        let env = fs::read_to_string(dir.join(".env")).unwrap();
+        (env, done.kept_addresses)
+    }
+
+    #[test]
+    fn addresses_stay_todays_with_and_without_the_bundled_caddy() {
+        for proxy in ["caddy", "none"] {
+            let toml = format!("proxy = \"{proxy}\"\nmode = \"split\"\nchannel = \"stable\"\n");
+            let got = put_back_env(
+                &toml,
+                "PUBLIC_HOST=b.test\nADMIN_HOST=a.test\nX=new\n",
+                "export PUBLIC_HOST=old.test\nX=old\nPORTFOLIO_HOST=me.test\n\
+                 CADDYFILE=./Caddyfile.single\n",
+            );
+            let env = "export PUBLIC_HOST=b.test\nX=old\nADMIN_HOST=a.test\n";
+            assert_eq!(got, (env.to_string(), true), "{proxy}");
+        }
+    }
+
+    /// An update merges the sample hosts of `.env.example` into a single deployment's `.env`.
+    #[test]
+    fn sample_hosts_of_a_failed_update_are_not_kept_in_single_mode() {
+        let toml = "proxy = \"none\"\nmode = \"single\"\nchannel = \"stable\"\n";
+        let saved = "DEPLOY_MODE=single\nCADDYFILE=Caddyfile.single\nPUBLIC_HOST=b.test";
+        let today = saved.replace("=Caddy", "=./Caddy");
+        let today = format!("{today}\nADMIN_HOST=admin.example.com\nPAGES_HOST=p.example.com\n");
+        assert_eq!(put_back_env(toml, &today, saved), (saved.into(), false));
+    }
+
+    #[test]
+    fn a_missing_caddyfile_comes_back_even_without_redirects() {
+        let (_tmp, dir, _data) = deployment();
+        let cfg = dir.join("saved");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("Caddyfile.split"), b"\xff").unwrap();
+        let file = CtlFile::load(&dir).unwrap().unwrap();
+        fs::remove_file(dir.join("Caddyfile.split")).unwrap();
+        let done = put_back_config_here(&cfg, &dir, &file).unwrap();
+        assert!(done.warning.unwrap().contains("put back without"));
+        assert_eq!(fs::read(dir.join("Caddyfile.split")).unwrap(), b"\xff");
+    }
+
     #[test]
     fn put_back_config_restores_files_byte_for_byte_but_never_caddy_d() {
         let (_tmp, dir, _data) = deployment();
@@ -1089,7 +1300,7 @@ mod tests {
         fs::write(cfg.join("docker-compose.yml"), b"old\r\ncompose").unwrap();
         fs::create_dir_all(cfg.join("conf")).unwrap();
         fs::write(cfg.join("conf/Caddyfile"), "old caddy\n").unwrap();
-        put_back_config(&cfg, &dir, Path::new("")).unwrap();
+        put_back_config(&cfg, &dir, Path::new(""), &[]).unwrap();
         assert_eq!(
             fs::read_to_string(dir.join(".env")).unwrap(),
             "FEATHERPOST_VERSION=0.4.2\n"

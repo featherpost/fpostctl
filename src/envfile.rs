@@ -237,6 +237,12 @@ impl EnvFile {
         }
     }
 
+    /// Take away every line of `key`, so that it is not set.
+    pub fn remove(&mut self, key: &str) {
+        self.lines
+            .retain(|l| !matches!(l, Line::Entry { key: k, .. } if k == key));
+    }
+
     /// Append every key of `example` that is missing here, with the comment
     /// lines right above it and a `# added by fpostctl` line. Existing
     /// entries are never touched.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::address::{OldAddress, OldRole};
+use crate::address::{Addresses, OldAddress, OldRole, with_redirects};
 use crate::commands::testutil::{Rig, deployment};
 use crate::runner::{HttpResp, Out};
 use crate::state::CtlFile;
@@ -1130,5 +1130,45 @@ fn image_sets_image_and_version_and_skips_templates() {
         .unwrap_err();
         assert!(matches!(err, CtlError::Usage(_)), "{bad}: {err}");
         assert!(s.rig.events().is_empty(), "{bad}");
+    }
+}
+
+/// Both ways back, only the configuration and the whole snapshot, end with the addresses and
+/// the redirects from before the update.
+#[test]
+fn a_failed_update_ends_with_the_address_it_had() {
+    for up_fails in [true, false] {
+        let s = setup(if up_fails {
+            &[HEALTHY]
+        } else {
+            &[UNHEALTHY, HEALTHY]
+        });
+        if up_fails {
+            s.rig.on(" up -d", fail("port is already allocated"));
+            s.rig.on(" up -d", ok(""));
+        }
+        let mut file = CtlFile::load(&s.dir).unwrap().unwrap();
+        file.old_addresses = vec![OldAddress {
+            host: "was.example".into(),
+            role: OldRole::Blog,
+        }];
+        file.save(&s.dir).unwrap();
+        let now = Addresses::from_env(&EnvFile::parse(&old_env(&s.dir)), file.mode);
+        let caddyfile = s.dir.join("Caddyfile.split");
+        let clean = std::fs::read_to_string(&caddyfile).unwrap();
+        let before = with_redirects(&clean, &now, &file.old_addresses).unwrap();
+        std::fs::write(&caddyfile, &before).unwrap();
+        let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+        go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&caddyfile).unwrap(), before);
+        assert_eq!(
+            std::fs::read_to_string(s.dir.join(".env")).unwrap(),
+            old_env(&s.dir)
+        );
+        assert!(!cap.out().contains("current addresses"), "{}", cap.out());
+        let unpacked = s.rig.labels().contains(&"unpack");
+        assert_eq!(unpacked, !up_fails);
+        let after = CtlFile::load(&s.dir).unwrap().unwrap();
+        assert_eq!(after.old_addresses, file.old_addresses);
     }
 }

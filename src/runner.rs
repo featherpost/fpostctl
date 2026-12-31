@@ -196,6 +196,8 @@ pub mod fake {
         clock: RefCell<jiff::Timestamp>,
         /// Docker runs where the host folders are not shared (a VM): helpers write nothing here.
         unshared: std::cell::Cell<bool>,
+        /// Programs that are not on this machine.
+        absent: RefCell<Vec<String>>,
     }
 
     impl Default for FakeRunner {
@@ -213,6 +215,7 @@ pub mod fake {
                 calls: RefCell::new(Vec::new()),
                 clock: RefCell::new("2026-12-14T11:45:00Z".parse().unwrap()),
                 unshared: std::cell::Cell::new(false),
+                absent: RefCell::new(Vec::new()),
             }
         }
 
@@ -243,6 +246,11 @@ pub mod fake {
         /// nothing in the mounted folder.
         pub fn unshared(&self) {
             self.unshared.set(true);
+        }
+
+        /// Running `program` fails as it does when no such file is in `PATH`.
+        pub fn absent(&self, program: &str) {
+            self.absent.borrow_mut().push(program.to_string());
         }
 
         /// Every call so far, one line each.
@@ -293,6 +301,9 @@ pub mod fake {
         fn run(&self, cmd: &Cmd) -> std::io::Result<Out> {
             let line = cmd.line();
             self.calls.borrow_mut().push(line.clone());
+            if self.absent.borrow().contains(&cmd.program) {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
             let out = next(&mut self.scripts.borrow_mut(), &line).unwrap_or(Out {
                 code: 127,
                 stdout: String::new(),

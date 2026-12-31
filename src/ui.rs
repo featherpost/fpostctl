@@ -81,8 +81,8 @@ fn needs_choice() -> CtlError {
     ))
 }
 
-/// The answers of [`Ui::confirm`], in the current language.
-fn yes_no() -> [(bool, String); 2] {
+/// The answers of a yes/no question, in the current language.
+pub(crate) fn yes_no() -> [(bool, String); 2] {
     [
         (true, t!(en: "Yes", vi: "Có")),
         (false, t!(en: "No", vi: "Không")),

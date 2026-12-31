@@ -3,6 +3,7 @@
 //! (above all `SESSION_SECRET`) or touches the data folder's content.
 
 mod ask;
+mod docker_setup;
 mod files;
 mod probe;
 #[cfg(test)]
@@ -11,6 +12,7 @@ mod tests;
 use std::path::Path;
 
 use self::ask::{Ask, Terminal, ask_answers};
+use self::docker_setup::{Machine, ensure_docker};
 use self::files::{data_folder, write_files};
 use self::probe::checks;
 use super::{Ctx, hosts};
@@ -49,7 +51,7 @@ pub fn run(ctx: &mut Ctx, force: bool) -> Result<()> {
             "init needs a terminal: run it in an interactive shell".into(),
         ));
     }
-    flow(ctx, force, existing, &mut Terminal)
+    flow(ctx, force, existing, &mut Terminal, &Machine::here())
 }
 
 /// A finished deployment is never set up again.
@@ -67,11 +69,12 @@ fn refuse_if_done(file: &CtlFile, dir: &Path) -> Result<()> {
     )))
 }
 
-pub(crate) fn flow(
+fn flow(
     ctx: &mut Ctx,
     force: bool,
     existing: Option<CtlFile>,
     ask: &mut dyn Ask,
+    machine: &Machine,
 ) -> Result<()> {
     // Again here: `run` checks before the terminal test, tests enter through `flow`.
     if let Some(file) = &existing {
@@ -124,6 +127,8 @@ pub(crate) fn flow(
         _ => 0,
     };
 
+    // Also when an init resumes: Docker may have stopped or gone since.
+    ensure_docker(ctx, ask, machine)?;
     let answers = match (&prev, done) {
         (Some(a), 1..) => a.clone(),
         _ => ask_answers(ctx, ask, prev.as_ref())?,

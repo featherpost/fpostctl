@@ -1,4 +1,4 @@
-//! Step 2 of `init`: Docker, and for the bundled Caddy the ports and DNS.
+//! Step 2 of `init`: for the bundled Caddy, the ports and DNS.
 
 use std::net::IpAddr;
 
@@ -10,25 +10,8 @@ use crate::runner::cmd;
 use crate::state::InitAnswers;
 use crate::types::Proxy;
 
-/// Step 2: Docker, then for the bundled Caddy the ports and DNS.
+/// Step 2: for the bundled Caddy, the ports and DNS.
 pub(super) fn checks(ctx: &mut Ctx, answers: &InitAnswers) -> Result<()> {
-    let step = ctx.ui.step_start("Checking Docker");
-    if let Err(err) = Compose::new(ctx.r, &ctx.dir).check_available() {
-        ctx.ui.step_fail(step, "");
-        return Err(err);
-    }
-    let info = ctx
-        .r
-        .run(&cmd("docker", &["info", "--format", "{{.ServerVersion}}"]));
-    if !matches!(info, Ok(ref o) if o.code == 0) {
-        ctx.ui.step_fail(step, "");
-        return Err(CtlError::Failed(
-            "Docker is installed but this user cannot use it: add yourself to the docker group \
-             (sudo usermod -aG docker $USER), then log in again"
-                .into(),
-        ));
-    }
-    ctx.ui.step_ok(step, "");
     if answers.proxy == Proxy::None {
         return Ok(());
     }

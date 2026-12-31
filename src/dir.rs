@@ -70,7 +70,8 @@ pub fn resolve_here(flag: Option<PathBuf>) -> (PathBuf, Source) {
     resolve(flag, &facts)
 }
 
-fn is_root() -> bool {
+/// Whether this process runs as root.
+pub(crate) fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() == 0 }
 }

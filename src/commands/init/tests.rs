@@ -1,5 +1,6 @@
 //! Tests of `init` with scripted answers and a scripted machine.
 use super::ask::Validate;
+use super::docker_setup::{DockerState, ScriptFile, detect, pretty_name};
 use super::*;
 use crate::commands::testutil::deployment;
 use crate::envfile::{EnvFile, Level};
@@ -125,6 +126,7 @@ fn machine(dir: &Path, tags: &[&str]) -> FakeRunner {
 fn base(dir: &Path, tags: &[&str]) -> FakeRunner {
     let r = FakeRunner::new();
     let p = format!("docker compose --project-directory {}", dir.display());
+    r.on("docker --version", ok("Docker version 27.3.1"));
     r.on(
         "docker compose version",
         ok("Docker Compose version v2.30.0"),
@@ -163,11 +165,17 @@ fn ctx<'a>(dir: &Path, r: &'a FakeRunner, ui: &'a mut Ui) -> Ctx<'a> {
     }
 }
 
-/// Run the flow with scripted answers in plain mode.
+/// A Linux server, as root.
+const SERVER: Machine = Machine {
+    linux: true,
+    root: true,
+};
+
+/// Run the flow with scripted answers in plain mode, on a Linux server as root.
 fn go(dir: &Path, r: &FakeRunner, force: bool, s: &mut Script) -> (Result<()>, Captured) {
     let (mut ui, cap) = Ui::capture(Mode::Plain, false);
     let existing = CtlFile::load(dir).unwrap();
-    let res = flow(&mut ctx(dir, r, &mut ui), force, existing, s);
+    let res = flow(&mut ctx(dir, r, &mut ui), force, existing, s, &SERVER);
     (res, cap)
 }
 
@@ -354,11 +362,7 @@ fn init_resume_continues_from_saved_step() {
             .iter()
             .any(|c| c.starts_with("GET https://api.github.com"))
     );
-    assert!(
-        !calls
-            .iter()
-            .any(|c| c.starts_with("docker compose version"))
-    );
+    assert!(!calls.iter().any(|c| c.starts_with("ss ")));
     assert!(!calls.iter().any(|c| c.starts_with("docker run")));
     assert!(calls.iter().any(|c| c.ends_with(" up -d")), "{calls:#?}");
     assert!(
@@ -602,7 +606,7 @@ fn init_start_over_cannot_change_mode_or_hosts() {
             }
             other => panic!("unexpected: {other:?}"),
         }
-        assert!(r.calls().is_empty(), "{:?}", r.calls());
+        assert_eq!(r.calls(), DETECTION, "only Docker was looked at");
         assert_eq!(std::fs::read_to_string(dir.join(".env")).unwrap(), env);
         assert_eq!(
             std::fs::read_to_string(dir.join("fpostctl.toml")).unwrap(),
@@ -614,19 +618,7 @@ fn init_start_over_cannot_change_mode_or_hosts() {
 #[test]
 fn init_docker_without_daemon_access_fails() {
     let (_t, dir) = tempdir();
-    let r = FakeRunner::new();
-    r.on(
-        "docker compose version",
-        ok("Docker Compose version v2.30.0"),
-    );
-    r.on(
-        "docker info",
-        Out {
-            code: 1,
-            stdout: String::new(),
-            stderr: "permission denied while trying to connect to the Docker daemon".into(),
-        },
-    );
+    let r = docker(ok(DOCKER), ok(COMPOSE), failed(1, DENIED));
     let mut s = script(SPLIT_CADDY);
     let (res, _cap) = go(&dir, &r, false, &mut s);
     match res {
@@ -636,6 +628,7 @@ fn init_docker_without_daemon_access_fails() {
         }
         other => panic!("unexpected: {other:?}"),
     }
+    assert!(s.asked.is_empty(), "{:?}", s.asked);
     assert!(!dir.join(".env").exists());
 }
 
@@ -1024,4 +1017,314 @@ fn a_remote_proxy_and_a_proxy_container_are_both_trusted() {
             .any(|p| p.starts_with("Your proxy container's address on proxy")),
         "{asked:?}"
     );
+}
+
+/// The commands that look for a ready Docker, in order.
+const DETECTION: [&str; 3] = [
+    "docker --version",
+    "docker compose version",
+    "docker info --format {{.ServerVersion}}",
+];
+const DOCKER: &str = "Docker version 27.3.1, build ce12230";
+const COMPOSE: &str = "Docker Compose version v2.30.0";
+const DENIED: &str = "permission denied while trying to connect to the Docker daemon";
+const NO_DAEMON: &str = "Cannot connect to the Docker daemon. Is the docker daemon running?";
+const GET_DOCKER: &str = "https://get.docker.com";
+
+fn failed(code: i32, stderr: &str) -> Out {
+    Out {
+        code,
+        stdout: String::new(),
+        stderr: stderr.into(),
+    }
+}
+
+/// A machine whose Docker gives these answers to the three commands of [`DETECTION`].
+fn docker(version: Out, compose: Out, info: Out) -> FakeRunner {
+    let r = FakeRunner::new();
+    r.on(DETECTION[0], version);
+    r.on(DETECTION[1], compose);
+    r.on("docker info", info);
+    r
+}
+
+/// `ensure_docker` with scripted answers.
+fn ensure(r: &FakeRunner, m: &Machine, answers: &[&'static str]) -> (Result<()>, Script, String) {
+    let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+    let mut s = script(answers);
+    let res = ensure_docker(&mut ctx(Path::new("/x"), r, &mut ui), &mut s, m);
+    (res, s, cap.out())
+}
+
+/// The message of a run that failed (exit 1).
+fn failure(res: Result<()>) -> String {
+    match res {
+        Err(CtlError::Failed(m)) => m,
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+/// How many calls start with `prefix`.
+fn count(r: &FakeRunner, prefix: &str) -> usize {
+    r.calls().iter().filter(|c| c.starts_with(prefix)).count()
+}
+
+#[test]
+fn docker_states_are_told_apart() {
+    let up = || ok("27.3.1\n");
+    let state = |v, c, i| detect(&docker(v, c, i));
+    let gone = || failed(127, "not found");
+    assert_eq!(state(ok(DOCKER), ok(COMPOSE), up()), DockerState::Ready);
+    assert_eq!(state(gone(), gone(), gone()), DockerState::Missing);
+    let none = FakeRunner::new();
+    none.absent("docker");
+    assert_eq!(detect(&none), DockerState::Missing);
+    assert_eq!(
+        state(ok("podman version 4.9.3"), ok(COMPOSE), up()),
+        DockerState::Podman
+    );
+    let mut emulated = ok("version 4.9.3");
+    emulated.stderr = "Emulate Docker CLI using Podman.".into();
+    assert_eq!(state(emulated, ok(COMPOSE), up()), DockerState::Podman);
+    assert_eq!(
+        state(ok(DOCKER), failed(1, "not a docker command"), up()),
+        DockerState::NoCompose
+    );
+    assert_eq!(
+        state(ok(DOCKER), ok(COMPOSE), failed(1, DENIED)),
+        DockerState::NoAccess
+    );
+    assert_eq!(
+        state(ok(DOCKER), ok(COMPOSE), failed(1, NO_DAEMON)),
+        DockerState::Stopped
+    );
+}
+
+#[test]
+fn a_ready_docker_is_never_installed_or_restarted() {
+    for root in [true, false] {
+        for linux in [true, false] {
+            let r = docker(ok(DOCKER), ok(COMPOSE), ok("27.3.1\n"));
+            let (res, s, out) = ensure(&r, &Machine { linux, root }, &[]);
+            res.unwrap();
+            assert!(s.asked.is_empty(), "{:?}", s.asked);
+            assert_eq!(r.calls(), DETECTION);
+            assert_eq!(out.contains("ok: This machine is supported – "), linux);
+        }
+    }
+}
+
+#[test]
+fn docker_is_installed_only_after_yes() {
+    let machine = || {
+        let r = docker(failed(127, ""), ok(COMPOSE), ok("27.3.1\n"));
+        r.on(DETECTION[0], ok(DOCKER));
+        r.on_http(GET_DOCKER, resp(200, "echo install\n"));
+        r.on("sh ", ok(""));
+        r
+    };
+    let r = machine();
+    let (res, s, _) = ensure(&r, &SERVER, &["No"]);
+    failure(res);
+    assert_eq!(s.asked.len(), 1);
+    assert_eq!(r.calls(), [DETECTION[0]]);
+
+    let r = machine();
+    let (res, s, _) = ensure(&r, &SERVER, &["Yes"]);
+    res.unwrap();
+    assert_eq!(s.asked.len(), 1);
+    assert_eq!(count(&r, &format!("GET {GET_DOCKER}")), 1);
+    assert_eq!(count(&r, "sh "), 1);
+    assert_eq!(count(&r, "systemctl"), 0);
+}
+
+#[test]
+fn the_yes_flag_does_not_install_or_start_docker() {
+    for version in [failed(127, ""), ok(DOCKER)] {
+        let r = docker(version, ok(COMPOSE), failed(1, NO_DAEMON));
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+        let mut c = ctx(Path::new("/x"), &r, &mut ui);
+        ensure_docker(&mut c, &mut Terminal, &SERVER).unwrap_err();
+        assert!(r.calls().iter().all(|c| c.starts_with("docker ")));
+    }
+}
+
+#[test]
+fn a_docker_that_is_installed_but_stopped_is_started_without_a_second_question() {
+    let r = docker(failed(127, ""), ok(COMPOSE), failed(1, NO_DAEMON));
+    r.on(DETECTION[0], ok(DOCKER));
+    r.on("docker info", ok("27.3.1\n"));
+    r.on_http(GET_DOCKER, resp(200, "echo install\n"));
+    r.on("sh ", ok(""));
+    r.on("systemctl", ok(""));
+    let (res, s, _) = ensure(&r, &SERVER, &["Yes"]);
+    res.unwrap();
+    assert_eq!(s.asked.len(), 1);
+    assert_eq!(count(&r, "systemctl enable --now docker"), 1);
+}
+
+#[test]
+fn a_failed_docker_install_shows_its_last_lines() {
+    let r = docker(failed(127, ""), ok(COMPOSE), ok(""));
+    r.on_http(GET_DOCKER, resp(200, "exit 1\n"));
+    let lines: Vec<String> = (1..=30).map(|n| format!("<line {n}>")).collect();
+    r.on("sh ", failed(1, &lines.join("\n")));
+    let (res, _, _) = ensure(&r, &SERVER, &["Yes"]);
+    let m = failure(res);
+    assert!(m.contains(&lines[20..].join("\n")), "{m}");
+    assert!(!m.contains("<line 1>") && !m.contains("<line 20>"), "{m}");
+    let calls = r.calls();
+    let file = calls.iter().find_map(|c| c.strip_prefix("sh ")).unwrap();
+    assert!(!Path::new(file).parent().unwrap().exists(), "{file}");
+}
+
+#[test]
+fn a_docker_script_that_cannot_be_downloaded_is_not_run() {
+    let r = docker(failed(127, ""), ok(COMPOSE), ok(""));
+    r.on_http(GET_DOCKER, Err("HTTP 503".into()));
+    let (res, _, _) = ensure(&r, &SERVER, &["Yes"]);
+    let m = failure(res);
+    assert!(m.contains(GET_DOCKER) && m.contains("HTTP 503"), "{m}");
+    assert_eq!(count(&r, "sh "), 0);
+}
+
+#[test]
+fn an_install_that_leaves_no_docker_is_a_failure() {
+    let r = docker(failed(127, ""), ok(COMPOSE), ok(""));
+    r.on_http(GET_DOCKER, resp(200, "true\n"));
+    r.on("sh ", ok(""));
+    let (res, s, _) = ensure(&r, &SERVER, &["Yes"]);
+    let m = failure(res);
+    assert!(m.contains("still not"), "{m}");
+    assert_eq!(s.asked.len(), 1);
+    assert_eq!(count(&r, "sh "), 1);
+}
+
+#[test]
+fn the_docker_script_is_private_and_removed() {
+    let file = ScriptFile::new(b"echo hi\n").unwrap();
+    let path = file.path();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "echo hi\n");
+    assert_eq!(mode(&path), 0o600);
+    let folder = path.parent().unwrap();
+    assert_eq!(mode(folder), 0o700);
+    drop(file);
+    assert!(!folder.exists());
+}
+
+#[test]
+fn a_stopped_docker_is_started_not_reinstalled() {
+    let machine = || {
+        let r = docker(ok(DOCKER), ok(COMPOSE), failed(1, NO_DAEMON));
+        r.on("systemctl", ok(""));
+        r
+    };
+    let r = machine();
+    r.on("docker info", failed(1, NO_DAEMON));
+    r.on("docker info", ok("27.3.1\n"));
+    let (res, s, _) = ensure(&r, &SERVER, &["Yes"]);
+    res.unwrap();
+    assert_eq!(s.asked.len(), 1);
+    assert_eq!(count(&r, "systemctl enable --now docker"), 1);
+    assert_eq!(count(&r, "sleep 2000ms"), 1);
+    assert_eq!(count(&r, "sh "), 0);
+    assert_eq!(count(&r, "GET "), 0);
+
+    let r = machine();
+    failure(ensure(&r, &SERVER, &["No"]).0);
+    assert_eq!(count(&r, "systemctl"), 0);
+}
+
+#[test]
+fn a_docker_that_does_not_start_is_a_failure() {
+    // It never answers: 30 seconds, one look every 2.
+    let r = docker(ok(DOCKER), ok(COMPOSE), failed(1, NO_DAEMON));
+    r.on("systemctl", ok(""));
+    let m = failure(ensure(&r, &SERVER, &["Yes"]).0);
+    assert!(m.contains("30 seconds"), "{m}");
+    assert_eq!(count(&r, "sleep 2000ms"), 15);
+
+    let r = docker(ok(DOCKER), ok(COMPOSE), failed(1, NO_DAEMON));
+    r.on("systemctl", failed(1, "Unit docker.service is masked."));
+    let m = failure(ensure(&r, &SERVER, &["Yes"]).0);
+    assert!(m.contains("Unit docker.service is masked."), "{m}");
+    assert_eq!(count(&r, "sleep"), 0);
+}
+
+#[test]
+fn without_root_the_sudo_command_is_named() {
+    let user = Machine {
+        linux: true,
+        root: false,
+    };
+    let r = docker(failed(127, ""), ok(COMPOSE), ok(""));
+    let (res, s, _) = ensure(&r, &user, &[]);
+    let m = failure(res);
+    assert!(m.contains("sudo fpostctl init"), "{m}");
+    assert!(s.asked.is_empty());
+
+    let r = docker(ok(DOCKER), ok(COMPOSE), failed(1, NO_DAEMON));
+    let m = failure(ensure(&r, &user, &[]).0);
+    assert!(m.contains("sudo systemctl enable --now docker"), "{m}");
+}
+
+#[test]
+fn a_docker_that_fpostctl_cannot_set_up_is_explained() {
+    let mac = Machine {
+        linux: false,
+        root: true,
+    };
+    let said = |r: FakeRunner, m: &Machine| {
+        let (res, s, _) = ensure(&r, m, &[]);
+        assert!(s.asked.is_empty());
+        assert!(r.calls().iter().all(|c| c.starts_with("docker ")));
+        failure(res)
+    };
+    let m = said(docker(failed(127, ""), ok(""), ok("")), &mac);
+    assert!(m.contains("Docker Desktop"), "{m}");
+    let m = said(docker(ok(DOCKER), ok(""), failed(1, NO_DAEMON)), &mac);
+    assert!(m.contains("open -a Docker"), "{m}");
+    let m = said(docker(ok(DOCKER), failed(1, ""), ok("")), &SERVER);
+    assert!(
+        m.contains("https://docs.docker.com/compose/install/linux/"),
+        "{m}"
+    );
+    let m = said(docker(ok("podman version 5"), ok(""), ok("")), &SERVER);
+    assert!(m.contains("Podman is not supported yet"), "{m}");
+}
+
+#[test]
+fn docker_setup_speaks_vietnamese() {
+    crate::i18n::set(crate::i18n::Lang::Vi);
+    let r = docker(failed(127, ""), ok(COMPOSE), ok(""));
+    let (res, s, out) = ensure(&r, &SERVER, &["Không"]);
+    failure(res);
+    assert!(s.asked[0].0.contains("chưa có Docker"), "{:?}", s.asked);
+    assert!(out.contains("Máy phù hợp – "), "{out}");
+}
+
+#[test]
+fn the_system_name_is_read_from_os_release() {
+    let text = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n";
+    assert_eq!(pretty_name(text).as_deref(), Some("Ubuntu 24.04.1 LTS"));
+    assert_eq!(
+        pretty_name("PRETTY_NAME='Alpine'\n").as_deref(),
+        Some("Alpine")
+    );
+    assert_eq!(pretty_name("PRETTY_NAME=\"\"\n"), None);
+    assert_eq!(pretty_name("ID=x\n"), None);
+}
+
+#[test]
+fn a_resumed_init_checks_docker_again() {
+    let (_t, dir) = tempdir();
+    stopped_at(&dir, 4);
+    let r = docker(ok(DOCKER), ok(COMPOSE), failed(1, NO_DAEMON));
+    let mut s = script(&["Continue", "No"]);
+    let (res, _cap) = go(&dir, &r, false, &mut s);
+    failure(res);
+    assert!(s.answers.is_empty());
+    assert_eq!(r.calls(), DETECTION);
+    assert_eq!(CtlFile::load(&dir).unwrap().unwrap().init_step, Some(4));
 }

@@ -94,13 +94,13 @@ fn restore_last_with(ctx: &mut Ctx, auto: bool, confirm: &mut Confirm) -> Result
         } else {
             t!(
                 en: "Roll back from {} to {prev}?",
-                vi: "Quay lại từ bản {} về bản {prev}?",
+                vi: "Quay từ bản {} về lại bản {prev}?",
                 st.version
             )
         };
         let question = t!(
             en: "{what} Everything written since {time} (posts, images, settings) will be lost.",
-            vi: "{what} Mọi thứ viết từ {time} đến nay (bài viết, ảnh, cài đặt) sẽ mất."
+            vi: "{what} Mọi thứ thêm hoặc sửa từ {time} đến nay (bài viết, ảnh, cài đặt) sẽ mất."
         );
         if !confirm(ctx.ui, &question)? {
             ctx.ui.info(&t!(
@@ -121,7 +121,7 @@ fn restore_last_with(ctx: &mut Ctx, auto: bool, confirm: &mut Confirm) -> Result
         None => {
             ctx.ui.outro_ok(&t!(
                 en: "Rolled back to {prev} (snapshot {name}): {prev} is running again",
-                vi: "Đã quay lại {prev} (bản sao lưu {name}): {prev} đang chạy lại"
+                vi: "Đã quay lại {prev} (bản sao lưu {name}): {prev} đã chạy trở lại"
             ));
             Ok(None)
         }
@@ -278,7 +278,7 @@ pub(crate) fn put_back_snapshot(
                 // Some of these errors are sentences with a final dot, some are not.
                 let dot = if said.ends_with('.') { "" } else { "." };
                 CtlError::Failed(t!(
-                    en: "{said} The app container was recreated and may be stopped.",
+                    en: "{said}{dot} The app container was recreated and may be stopped.",
                     vi: "{said}{dot} Container của app đã được tạo lại và có thể đang dừng."
                 ))
             }
@@ -690,8 +690,25 @@ mod tests {
     }
 
     #[test]
-    fn a_reason_without_a_final_dot_gets_one_in_vietnamese() {
-        crate::i18n::set(Lang::Vi);
+    fn a_reason_without_a_final_dot_gets_one() {
+        for (lang, want) in [
+            (
+                Lang::En,
+                "docker compose stop featherpost failed (exit 1): cannot stop container. The app \
+                 container was recreated and may be stopped.",
+            ),
+            (
+                Lang::Vi,
+                "lệnh docker compose stop featherpost bị lỗi (mã thoát 1): cannot stop container. \
+                 Container của app đã được tạo lại và có thể đang dừng.",
+            ),
+        ] {
+            crate::i18n::set(lang);
+            reason_without_a_dot(want);
+        }
+    }
+
+    fn reason_without_a_dot(want: &str) {
         let (_t, dir) = deployment(5);
         set_state(&dir, "0.4.3", Some("0.4.2"), Some(NAME));
         make_snapshot(&dir);
@@ -706,18 +723,14 @@ mod tests {
         );
         let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
         let err = go(&dir, &r, &mut ui, false, &mut |_, _| Ok(true)).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "lệnh docker compose stop featherpost bị lỗi (mã thoát 1): cannot stop container. \
-             Container của app đã được tạo lại và có thể đang dừng."
-        );
+        assert_eq!(err.to_string(), want);
     }
 
     #[test]
     fn rollback_question_says_what_is_lost_in_vietnamese() {
         crate::i18n::set(Lang::Vi);
         for (version, what) in [
-            ("0.4.3", "Quay lại từ bản 0.4.3 về bản 0.4.2?"),
+            ("0.4.3", "Quay từ bản 0.4.3 về lại bản 0.4.2?"),
             (
                 "0.4.2",
                 "Quay lại dữ liệu lúc 2026-12-14 10:00:00 UTC (bản 0.4.2)?",
@@ -737,8 +750,8 @@ mod tests {
             assert_eq!(
                 question,
                 format!(
-                    "{what} Mọi thứ viết từ 2026-12-14 10:00:00 UTC đến nay (bài viết, ảnh, cài \
-                     đặt) sẽ mất."
+                    "{what} Mọi thứ thêm hoặc sửa từ 2026-12-14 10:00:00 UTC đến nay (bài viết, \
+                     ảnh, cài đặt) sẽ mất."
                 )
             );
             assert!(cap.out().contains("Chưa quay lại bản trước."));
@@ -920,7 +933,10 @@ mod tests {
     fn a_caddyfile_that_cannot_take_the_redirects_does_not_stop_the_rollback() {
         for (lang, said) in [
             (Lang::En, "warning: the snapshot's Caddyfile.split"),
-            (Lang::Vi, "cảnh báo: Caddyfile.split trong bản sao lưu"),
+            (
+                Lang::Vi,
+                "cảnh báo: không thêm được phần chuyển hướng từ tên miền cũ vào Caddyfile.split",
+            ),
         ] {
             crate::i18n::set(lang);
             let (_t, dir) = deployment(5);

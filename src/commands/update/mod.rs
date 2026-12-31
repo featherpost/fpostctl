@@ -718,8 +718,8 @@ fn roll_back(
         Ok(None) => CtlError::Failed(t!(
             en: "the update to {label} failed ({reason}). It was rolled back: {old} is running again \
                  with the data and configuration of snapshot {}.",
-            vi: "cập nhật lên {label} không thành công ({reason}). Đã quay lại bản trước: {old} đang \
-                 chạy lại với dữ liệu và cấu hình của bản sao lưu {}.",
+            vi: "cập nhật lên {label} không thành công ({reason}). Đã quay lại bản trước: {old} đã \
+                 chạy trở lại với dữ liệu và cấu hình của bản sao lưu {}.",
             snap.name
         )),
         Ok(Some(bad)) => CtlError::Failed(t!(
@@ -791,7 +791,7 @@ fn left_unfinished(
              snapshot {} from {}; everything written since then is lost.",
         vi: "Lần cập nhật lên {label} chưa xong và bản mới không chạy tốt: {reason}. Chưa có gì được \
              đưa lại như cũ. Muốn quay lại {prev}, hãy chạy `fpostctl rollback`: lệnh này khôi phục \
-             bản sao lưu {} tạo lúc {}; mọi thứ viết từ lúc đó đến nay sẽ mất.",
+             bản sao lưu {} tạo lúc {}; mọi thứ thêm hoặc sửa từ lúc đó đến nay sẽ mất.",
         snap.name,
         rollback::taken_at(&snap.name)
     ))

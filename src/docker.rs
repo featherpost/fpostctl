@@ -251,8 +251,8 @@ impl<'a> Compose<'a> {
         };
         // Callers show the first line alone as the reason.
         CtlError::Failed(t!(
-            en: "{failure}. Last {LOG_LINES} log lines:\n{logs}",
-            vi: "{failure}. {LOG_LINES} dòng log cuối:\n{logs}"
+            en: "{failure}\nLast {LOG_LINES} log lines:\n{logs}",
+            vi: "{failure}\n{LOG_LINES} dòng log cuối:\n{logs}"
         ))
     }
 
@@ -574,7 +574,11 @@ mod tests {
         ]);
         let err = res.unwrap_err();
         assert!(err.starts_with("caddy keeps restarting"), "{err}");
-        assert!(err.ends_with("log lines:\nunrecognized directive"), "{err}");
+        // The first line is the reason alone: callers show it without the logs.
+        assert!(
+            err.ends_with("(see the logs)\nLast 30 log lines:\nunrecognized directive"),
+            "{err}"
+        );
         assert_eq!(slept, 3);
         let err = wait(vec![caddy("exited")]).0.unwrap_err();
         assert!(err.starts_with("caddy stopped"), "{err}");
@@ -609,7 +613,7 @@ mod tests {
         // Callers show the first line as the reason.
         assert_eq!(
             err.to_string(),
-            "featherpost đang gặp lỗi. 30 dòng log cuối:\ndb locked"
+            "featherpost đang gặp lỗi\n30 dòng log cuối:\ndb locked"
         );
     }
 }

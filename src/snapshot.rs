@@ -28,11 +28,14 @@ const ARCHIVES: [&str; 2] = ["files.tar.gz", "db.tar.gz"];
 /// Moves every entry of `$1` (dot files too) into `$2`, then fails unless `$1` is empty.
 const MOVE_SCRIPT: &str = "set -e; for f in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; do \
      if [ -e \"$f\" ] || [ -L \"$f\" ]; then mv \"$f\" \"$2\"/; fi; done; \
-     [ -z \"$(ls -A \"$1\")\" ] || { echo \"the data folder is not empty after the move\" >&2; exit 1; }";
+     [ -z \"$(ls -A \"$1\")\" ] || exit 81";
+/// How [`MOVE_SCRIPT`] exits when `$1` is not empty.
+const MOVE_NOT_EMPTY: i32 = 81;
 /// Unpacks both archives into `/data`, refusing to if anything is still there.
-const UNPACK_SCRIPT: &str = "set -e; [ -z \"$(ls -A /data)\" ] || \
-     { echo \"the data folder is not empty; not unpacking over it\" >&2; exit 1; }; \
+const UNPACK_SCRIPT: &str = "set -e; [ -z \"$(ls -A /data)\" ] || exit 82; \
      tar -xzpf /in/files.tar.gz -C /data; tar -xzpf /in/db.tar.gz -C /data";
+/// How [`UNPACK_SCRIPT`] exits when `/data` is not empty.
+const UNPACK_NOT_EMPTY: i32 = 82;
 /// The reason of the folders a restore (`restore`, `rollback`, an update that rolls back)
 /// moves the current data into.
 const ASIDE_REASON: &str = "before-restore";
@@ -79,7 +82,8 @@ fn mount(host: &Path, at: &str, read_only: bool) -> Result<String> {
 }
 
 /// `docker run --rm -v … <helper> <command…>`; a non-zero exit fails with `failed` (such as
-/// `moving failed`, in the current language) and what it printed.
+/// `moving failed`, in the current language) and what it printed, or what the exit codes of the
+/// scripts above mean.
 fn helper(r: &dyn Runner, mounts: &[String], command: &[&str], failed: &str) -> Result<String> {
     let mut args = vec!["run".to_string(), "--rm".to_string()];
     for m in mounts {
@@ -92,15 +96,23 @@ fn helper(r: &dyn Runner, mounts: &[String], command: &[&str], failed: &str) -> 
         program: "docker".into(),
         args,
     })?;
-    if out.code != 0 {
-        return Err(CtlError::Failed(t!(
-            en: "{failed} (exit {}): {}",
-            vi: "{failed} (mã thoát {}): {}",
-            out.code,
-            out.stderr.trim()
-        )));
-    }
-    Ok(out.stdout)
+    let reason = match out.code {
+        0 => return Ok(out.stdout),
+        MOVE_NOT_EMPTY => t!(
+            en: "the data folder is not empty after the move",
+            vi: "thư mục dữ liệu vẫn còn tệp sau khi chuyển"
+        ),
+        UNPACK_NOT_EMPTY => t!(
+            en: "the data folder is not empty; not unpacking over it",
+            vi: "thư mục dữ liệu không trống, nên không giải nén đè lên"
+        ),
+        _ => out.stderr.trim().to_string(),
+    };
+    Err(CtlError::Failed(t!(
+        en: "{failed} (exit {}): {reason}",
+        vi: "{failed} (mã thoát {}): {reason}",
+        out.code
+    )))
 }
 
 /// The archive the helper container wrote must be in the folder on this machine. When Docker
@@ -269,7 +281,7 @@ pub fn create(
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(CtlError::Failed(t!(
                 en: "snapshot {name} already exists",
-                vi: "bản sao lưu {name} đã có sẵn"
+                vi: "đã tồn tại bản sao lưu tên {name}"
             )));
         }
         other => other?,
@@ -488,7 +500,7 @@ pub fn restore(
     if dir.starts_with(&data) {
         return Err(CtlError::Usage(t!(
             en: "the data folder {} holds the deployment folder; restore cannot move it aside",
-            vi: "thư mục dữ liệu {} chứa cả thư mục cài đặt, nên khi khôi phục không cất riêng nó được",
+            vi: "thư mục dữ liệu {} chứa cả thư mục cài đặt, nên không thể cất riêng dữ liệu hiện tại để khôi phục",
             data.display()
         )));
     }
@@ -537,7 +549,8 @@ pub fn restore(
     }
     ui.step_ok(step, "");
 
-    // `failed` and `tail` are whole sentences in the current language.
+    // In the current language: `failed` is a clause that the reason follows, `tail` a whole
+    // sentence.
     let stopped = t!(
         en: " The app is left stopped.",
         vi: " App đang dừng và chưa được bật lại."
@@ -709,7 +722,7 @@ pub(crate) fn put_back_config_here(
                 let (name, saved) = (rel.display(), saved.display());
                 done.warning = Some(t!(
                     en: "the snapshot's {name} cannot take the redirects from the old addresses, so the current {name} stays: {err}. The snapshot's file is {saved}",
-                    vi: "{name} trong bản sao lưu không nhận được phần chuyển hướng từ tên miền cũ, nên giữ {name} hiện tại: {err}. Tệp trong bản sao lưu ở {saved}"
+                    vi: "không thêm được phần chuyển hướng từ tên miền cũ vào {name} trong bản sao lưu, nên giữ {name} hiện tại: {err}. Tệp trong bản sao lưu nằm ở {saved}"
                 ));
                 instead.push((rel, None));
             }
@@ -1298,6 +1311,11 @@ mod tests {
 
     const ASIDE: &str = "snapshots/20261214-114500-before-restore/data";
 
+    /// A script that exits with `code` and prints nothing.
+    fn exits(code: i32) -> Out {
+        Out { code, ..ok("") }
+    }
+
     /// Nothing was deleted: the moved-aside folder, the snapshot and its archives remain.
     fn nothing_deleted(dir: &Path, snap: &Snapshot) {
         assert!(dir.join(ASIDE).is_dir());
@@ -1525,10 +1543,7 @@ mod tests {
         let (_tmp, dir, data) = deployment();
         let snap = saved(&dir);
         let r = FakeRunner::new();
-        r.on(
-            "docker run",
-            fail("the data folder is not empty after the move"),
-        );
+        r.on("docker run", exits(MOVE_NOT_EMPTY));
         r.on("docker compose", ok(""));
         let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
         let err = restore(&Compose::new(&r, &dir), &dir, &data, &snap, &mut ui).unwrap_err();
@@ -1537,13 +1552,44 @@ mod tests {
         assert!(matches!(err, CtlError::AppStopped(_)), "{err:?}");
         let msg = err.to_string();
         names_both(&msg, &dir, &snap);
-        assert!(msg.contains("not empty"), "{msg}");
+        assert!(
+            msg.contains("moving failed (exit 81): the data folder is not empty after the move\n"),
+            "{msg}"
+        );
         assert!(
             msg.contains(&format!("(part of it may still be in {})", data.display())),
             "{msg}"
         );
         assert!(msg.contains("The app is left stopped."), "{msg}");
         nothing_deleted(&dir, &snap);
+    }
+
+    /// The scripts as the shell runs them; nothing is printed in English.
+    #[test]
+    fn a_data_folder_that_is_not_empty_has_its_own_exit_codes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, aside) = (tmp.path().join("data"), tmp.path().join("aside"));
+        fs::create_dir(&data).unwrap();
+        fs::create_dir(&aside).unwrap();
+        fs::write(data.join(".hidden"), "x").unwrap();
+        let run = |script: &str| {
+            let out = std::process::Command::new("sh")
+                .args(["-c", script, "sh"])
+                .args([&data, &aside])
+                .output()
+                .unwrap();
+            assert!(out.stderr.is_empty(), "{out:?}");
+            out.status.code()
+        };
+        let unpack = UNPACK_SCRIPT.replace("/data", &data.display().to_string());
+        assert_eq!(run(&unpack), Some(UNPACK_NOT_EMPTY));
+        // A move that leaves files behind.
+        assert_eq!(
+            run(&format!("mv() {{ :; }}; {MOVE_SCRIPT}")),
+            Some(MOVE_NOT_EMPTY)
+        );
+        assert_eq!(run(MOVE_SCRIPT), Some(0));
+        assert!(aside.join(".hidden").is_file());
     }
 
     #[test]
@@ -1664,6 +1710,52 @@ mod tests {
                 kept(&dir, &snap, "")
             )
         );
+    }
+
+    #[test]
+    fn a_data_folder_that_is_not_empty_is_said_in_vietnamese() {
+        let (msg, ..) =
+            restore_failure_in_vietnamese(|r, _| r.on("docker run", exits(MOVE_NOT_EMPTY)));
+        assert!(
+            msg.contains(
+                "lệnh chuyển dữ liệu bị lỗi (mã thoát 81): thư mục dữ liệu vẫn còn tệp sau khi \
+                 chuyển\n"
+            ),
+            "{msg}"
+        );
+        let (msg, ..) = restore_failure_in_vietnamese(|r, _| {
+            r.on("docker run", ok(""));
+            r.on("docker run", exits(UNPACK_NOT_EMPTY));
+        });
+        assert!(
+            msg.contains(
+                "lệnh giải nén bị lỗi (mã thoát 82): thư mục dữ liệu không trống, nên không giải \
+                 nén đè lên\n"
+            ),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn an_unhealthy_app_after_a_restore_is_not_called_stopped_in_vietnamese() {
+        let (msg, dir, snap, _tmp) = restore_failure_in_vietnamese(|r, dir| {
+            r.on(
+                &compose_prefix(dir, "ps"),
+                ok("{\"Service\":\"featherpost\",\"State\":\"running\",\"Health\":\"unhealthy\"}\n"),
+            );
+            r.on(&compose_prefix(dir, "logs"), ok("schema too new\n"));
+        });
+        assert_eq!(
+            msg,
+            format!(
+                "khôi phục không thành công khi chờ app chạy tốt: featherpost đang gặp lỗi\n30 \
+                 dòng log cuối:\nschema too new\nKhông có gì bị xóa. Dữ liệu trước đó nằm trong \
+                 {}; bản sao lưu nằm trong {}.",
+                dir.join(ASIDE).display(),
+                snap.path.display()
+            )
+        );
+        assert!(!msg.contains("dừng"), "{msg}");
     }
 
     #[test]

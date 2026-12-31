@@ -214,7 +214,7 @@ fn local_with(
              how they were at {then}. Everything written since then (posts, images, settings) \
              will be lost.",
         vi: "Khôi phục bản sao lưu tạo lúc {time}? .env, docker-compose.yml và Caddyfile sẽ trở lại \
-             như lúc {then}. Mọi thứ viết từ lúc đó đến nay (bài viết, ảnh, cài đặt) sẽ mất."
+             như lúc {then}. Mọi thứ thêm hoặc sửa từ lúc đó đến nay (bài viết, ảnh, cài đặt) sẽ mất."
     );
     if !confirm(ctx.ui, &question)? {
         ctx.ui
@@ -970,8 +970,8 @@ mod tests {
         assert_eq!(
             question,
             "Khôi phục bản sao lưu tạo lúc 2026-12-01 09:30:00 UTC? .env, docker-compose.yml và \
-             Caddyfile sẽ trở lại như lúc 2026-12-01 09:30:00 UTC (bản 0.4.1). Mọi thứ viết từ \
-             lúc đó đến nay (bài viết, ảnh, cài đặt) sẽ mất."
+             Caddyfile sẽ trở lại như lúc 2026-12-01 09:30:00 UTC (bản 0.4.1). Mọi thứ thêm \
+             hoặc sửa từ lúc đó đến nay (bài viết, ảnh, cài đặt) sẽ mất."
         );
     }
 

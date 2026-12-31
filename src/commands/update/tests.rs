@@ -1261,7 +1261,7 @@ fn a_failed_update_is_explained_in_vietnamese() {
     let (mut ui, cap) = Ui::capture(Mode::Plain, false);
     let err = go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("(featherpost đang gặp lỗi."), "{msg}");
+    assert!(msg.contains("(featherpost đang gặp lỗi)."), "{msg}");
     assert!(!msg.contains("failed"), "{msg}");
     // The app's own log lines stay as they are.
     assert!(cap.out().contains("log line 2: migration failed"));
@@ -1280,12 +1280,12 @@ fn an_automatic_rollback_says_in_vietnamese_what_runs_now() {
     let s = setup(&[UNHEALTHY, HEALTHY]);
     let (msg, out) = failure_in_vietnamese(&s, None);
     assert!(
-        msg.starts_with("cập nhật lên 0.4.3 không thành công (featherpost đang gặp lỗi."),
+        msg.starts_with("cập nhật lên 0.4.3 không thành công (featherpost đang gặp lỗi). "),
         "{msg}"
     );
     assert!(
         msg.ends_with(&format!(
-            "Đã quay lại bản trước: 0.4.2 đang chạy lại với dữ liệu và cấu hình của bản sao lưu \
+            "Đã quay lại bản trước: 0.4.2 đã chạy trở lại với dữ liệu và cấu hình của bản sao lưu \
              {SNAP}."
         )),
         "{msg}"
@@ -1359,14 +1359,14 @@ fn an_update_left_unfinished_says_in_vietnamese_what_would_be_lost() {
     let s = interrupted(&[UNHEALTHY]);
     let (msg, _) = failure_in_vietnamese(&s, Some("0.4.3"));
     assert!(
-        msg.starts_with("Lần cập nhật lên 0.4.3 chưa xong và bản mới không chạy tốt: "),
+        msg.starts_with("Lần cập nhật lên 0.4.3 chưa xong và bản mới không chạy tốt: featherpost đang gặp lỗi. Chưa"),
         "{msg}"
     );
     assert!(
         msg.ends_with(&format!(
             "Chưa có gì được đưa lại như cũ. Muốn quay lại 0.4.2, hãy chạy `fpostctl rollback`: \
-             lệnh này khôi phục bản sao lưu {FIRST} tạo lúc 2026-12-14 09:00:00 UTC; mọi thứ viết \
-             từ lúc đó đến nay sẽ mất."
+             lệnh này khôi phục bản sao lưu {FIRST} tạo lúc 2026-12-14 09:00:00 UTC; mọi thứ \
+             thêm hoặc sửa từ lúc đó đến nay sẽ mất."
         )),
         "{msg}"
     );

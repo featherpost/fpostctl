@@ -161,8 +161,8 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
                  one has migrated: the data must be restored from a snapshot taken on {} \
                  (`fpostctl restore`).",
             vi: "{} cũ hơn bản {cur} đang chạy. Bản cũ không đọc được dữ liệu mà bản mới đã chuyển \
-                 đổi: phải khôi phục dữ liệu từ một bản sao lưu tạo khi chạy {} (`fpostctl \
-                 restore`).",
+                 đổi: phải khôi phục dữ liệu từ một bản sao lưu tạo lúc blog đang chạy bản {} \
+                 (`fpostctl restore`).",
             t.label, t.label
         ));
     }
@@ -195,8 +195,9 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
         t!(
             en: "Finish the update to {} now? If it fails, nothing is put back automatically; \
                  `fpostctl rollback` would put back snapshot {name} from {}.",
-            vi: "Làm tiếp để cập nhật xong lên {} ngay bây giờ? Nếu lỗi, không có gì tự động được đưa \
-                 lại như cũ; `fpostctl rollback` sẽ khôi phục bản sao lưu {name} tạo lúc {}.",
+            vi: "Làm nốt lần cập nhật lên {} ngay bây giờ? Nếu gặp lỗi, sẽ không có gì được tự động đưa \
+                 lại như cũ; khi đó bạn có thể chạy `fpostctl rollback` để khôi phục bản sao lưu \
+                 {name} tạo lúc {}.",
             t.label,
             rollback::taken_at(name)
         )
@@ -211,7 +212,7 @@ fn run_with(ctx: &mut Ctx, args: &Args, confirm: &mut Confirm) -> Result<UpdateO
             ui,
             &t!(
                 en: "{} is older than {cur}: the data must come from a snapshot taken on {}. Continue anyway?",
-                vi: "{} cũ hơn {cur}: dữ liệu phải lấy từ một bản sao lưu tạo khi chạy {}. Vẫn tiếp tục?",
+                vi: "{} cũ hơn {cur}: dữ liệu phải lấy từ một bản sao lưu tạo lúc blog đang chạy bản {}. Vẫn tiếp tục?",
                 t.label, t.label
             ),
         )?;
@@ -447,8 +448,8 @@ fn dry_run_steps(
         Some(name) => t!(
             en: "on failure after the restart: nothing is put back (`fpostctl rollback` \
                  puts back {name})",
-            vi: "nếu lỗi sau khi khởi động lại: không có gì được đưa lại như cũ (`fpostctl rollback` \
-                 khôi phục {name})"
+            vi: "nếu lỗi sau khi khởi động lại: không có gì được đưa lại như cũ (muốn khôi phục {name} \
+                 thì chạy `fpostctl rollback`)"
         ),
         None => t!(
             en: "on failure: roll back to the snapshot",
@@ -604,7 +605,7 @@ fn switch(
         (
             CtlError::Failed(t!(
                 en: "health check failed: {bad}",
-                vi: "blog không trả lời khi kiểm tra: {bad}"
+                vi: "kiểm tra blog không đạt: {bad}"
             )),
             Stage::Started { logs_shown: false },
         )

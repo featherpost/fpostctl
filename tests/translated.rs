@@ -54,6 +54,10 @@ const CALLS: &[&str] = &[
     "CtlError::Failed(",
     "CtlError::Usage(",
     "CtlError::AppStopped(",
+    // What a validator says about a typed answer: `Err("...".into())`.
+    "Err(",
+    // `eprintln!` too.
+    "println!(",
     // Lists of messages that are shown later.
     "lines.push(",
     "steps.push(",
@@ -184,9 +188,13 @@ fn literal(code: &str, arg: usize) -> Option<(usize, &str)> {
 
 /// Whether a literal has letters besides its placeholders and escapes.
 fn has_words(text: &str) -> bool {
-    let mut chars = text.chars();
+    let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
+            // `{{` is a brace to show, not the start of a placeholder.
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+            }
             '{' => {
                 chars.find(|c| *c == '}');
             }
@@ -217,6 +225,11 @@ fn the_guard_sees_every_form_of_a_literal() {
         r#"ui.step_fail(f(a, '(', ")"), &format!("exit {code}"));"#,
         r#"confirm(ui, &format!("Go back to {v}?"))?;"#,
         r#"lines.push("Release notes:".into());"#,
+        r#"println!("Nothing changed.");"#,
+        r#"eprintln!("folder: {dir}");"#,
+        r#"Err("enter a path".into())"#,
+        r#"return Err(format!("{n} is too long"));"#,
+        r#"ui.info(&format!("{{careful}}"));"#,
         "#[cfg(test)]\nmod tests;\nfn f() { ui.info(\"after\") }",
     ] {
         assert_eq!(untranslated("a.rs", code).len(), 1, "{code}");
@@ -242,6 +255,9 @@ fn the_guard_lets_translated_text_and_bare_values_through() {
         r#"ui.info(&format!("{a}\u{2014}{b}\n"));"#,
         r#"ui.step_ok(step, "");"#,
         "ui.info(&message);",
+        r#"println!("{}", t!(en: "error: {err}", vi: "lỗi: {err}"));"#,
+        r#"Err(bad(raw))"#,
+        r#"ui.info(&format!("{{{n}}}"));"#,
         "#[cfg(test)]\nmod tests {\n    fn f() { ui.info(\"in a test\") }\n}",
     ] {
         assert_eq!(untranslated("a.rs", code), [""; 0], "{code}");

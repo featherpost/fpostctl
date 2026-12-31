@@ -1267,6 +1267,94 @@ fn a_failed_update_is_explained_in_vietnamese() {
     assert!(cap.out().contains("log line 2: migration failed"));
 }
 
+/// The error of an update to 0.4.3 that fails, in Vietnamese; everything is answered with yes.
+fn failure_in_vietnamese(s: &Setup, to: Option<&str>) -> (String, String) {
+    crate::i18n::set(crate::i18n::Lang::Vi);
+    let (mut ui, cap) = Ui::capture(Mode::Plain, true);
+    let err = go(s, &mut ui, false, &args(false, to, None), &mut yes).unwrap_err();
+    (err.to_string(), cap.out())
+}
+
+#[test]
+fn an_automatic_rollback_says_in_vietnamese_what_runs_now() {
+    let s = setup(&[UNHEALTHY, HEALTHY]);
+    let (msg, out) = failure_in_vietnamese(&s, None);
+    assert!(
+        msg.starts_with("cập nhật lên 0.4.3 không thành công (featherpost đang gặp lỗi."),
+        "{msg}"
+    );
+    assert!(
+        msg.ends_with(&format!(
+            "Đã quay lại bản trước: 0.4.2 đang chạy lại với dữ liệu và cấu hình của bản sao lưu \
+             {SNAP}."
+        )),
+        "{msg}"
+    );
+    assert!(
+        out.contains(&format!(
+            "Đang tự động quay lại bản 0.4.2 bằng bản sao lưu {SNAP} vừa tạo ít giây trước."
+        )),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_rollback_with_a_silent_host_does_not_say_in_vietnamese_that_the_blog_is_back() {
+    let s = setup(&[HEALTHY]);
+    s.rig
+        .fake
+        .on_http("https://blog.example/healthz", resp(502, ""));
+    let (msg, _) = failure_in_vietnamese(&s, None);
+    assert_eq!(
+        msg,
+        format!(
+            "cập nhật lên 0.4.3 không thành công (kiểm tra blog không đạt: blog.example không trả \
+             lời: 502 (14 ms)). Đã quay lại dữ liệu và cấu hình của bản sao lưu {SNAP}: app đã \
+             chạy tốt trở lại, nhưng blog.example không trả lời: 502 (14 ms)."
+        )
+    );
+}
+
+#[test]
+fn a_failed_automatic_rollback_says_in_vietnamese_what_to_do() {
+    let s = setup(&[UNHEALTHY]);
+    s.rig.on("tar -xzpf", fail("no space left on device"));
+    let (msg, _) = failure_in_vietnamese(&s, None);
+    assert!(
+        msg.contains(
+            "và cũng không tự động quay lại bản trước được, nên blog có thể đang không vào được: "
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("no space left on device"), "{msg}");
+    assert!(
+        msg.ends_with(&format!(
+            "\nBản sao lưu của 0.4.2 nằm trong {}. Hãy chạy `fpostctl rollback` để thử lại; xem \
+             bản nào đang chạy bằng `fpostctl status`.",
+            s.dir.join("snapshots").join(SNAP).display()
+        )),
+        "{msg}"
+    );
+}
+
+#[test]
+fn an_update_left_unfinished_says_in_vietnamese_what_would_be_lost() {
+    let s = interrupted(&[UNHEALTHY]);
+    let (msg, _) = failure_in_vietnamese(&s, Some("0.4.3"));
+    assert!(
+        msg.starts_with("Lần cập nhật lên 0.4.3 chưa xong và bản mới không chạy tốt: "),
+        "{msg}"
+    );
+    assert!(
+        msg.ends_with(&format!(
+            "Chưa có gì được đưa lại như cũ. Muốn quay lại 0.4.2, hãy chạy `fpostctl rollback`: \
+             lệnh này khôi phục bản sao lưu {FIRST} tạo lúc 2026-12-14 09:00:00 UTC; mọi thứ viết \
+             từ lúc đó đến nay sẽ mất."
+        )),
+        "{msg}"
+    );
+}
+
 #[test]
 fn json_is_the_same_in_both_languages() {
     let json = |lang, dry_run, check| {

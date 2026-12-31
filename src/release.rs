@@ -38,7 +38,7 @@ fn http_error(status: u16, url: &str) -> String {
         ),
         403 | 429 => t!(
             en: "GitHub: HTTP {status} for {url}: refused (GitHub's rate limit for this address, try again later)",
-            vi: "GitHub trả lời HTTP {status} cho {url}: bị từ chối (máy này đã hỏi GitHub quá nhiều lần, hãy thử lại sau)"
+            vi: "GitHub trả lời HTTP {status} cho {url}: bị từ chối (GitHub giới hạn số lần truy cập từ địa chỉ này, hãy thử lại sau)"
         ),
         _ => t!(
             en: "GitHub: HTTP {status} for {url}",

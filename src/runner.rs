@@ -154,7 +154,11 @@ impl Runner for SystemRunner {
             .call()
             .map_err(|e| e.to_string())?;
         if resp.status().as_u16() != 200 {
-            return Err(format!("HTTP {}", resp.status().as_u16()));
+            return Err(t!(
+                en: "HTTP {}",
+                vi: "máy chủ trả lời HTTP {}",
+                resp.status().as_u16()
+            ));
         }
         resp.body_mut()
             .with_config()

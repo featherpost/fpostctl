@@ -143,8 +143,8 @@ pub(super) fn prepare(ctx: &Ctx, file: &CtlFile, t: &Target, old_env: &str) -> R
                 lines.push(t!(
                     en: "Going back to {}: its release notes and migrations describe the way up, \
                          not back",
-                    vi: "Đang quay về {}: ghi chú phát hành và migration của bản này chỉ nói về \
-                         chiều nâng cấp, không nói về chiều quay về",
+                    vi: "Đang quay về {}: ghi chú phát hành và migration của bản này dành cho \
+                         lúc cập nhật lên, không áp dụng khi quay về",
                     rel.version
                 ));
             } else if !rel.notes.trim().is_empty() {
@@ -222,7 +222,7 @@ pub(super) fn prepare(ctx: &Ctx, file: &CtlFile, t: &Target, old_env: &str) -> R
                     en: "this version's Caddyfile does not read caddy.d/; your custom rules are \
                          ignored until a later release",
                     vi: "Caddyfile của phiên bản này không đọc caddy.d/; các quy tắc riêng của bạn \
-                         không có tác dụng cho đến một bản phát hành sau"
+                         chưa có tác dụng cho đến khi có bản phát hành sau hỗ trợ"
                 ));
             }
             for f in &plan.files {

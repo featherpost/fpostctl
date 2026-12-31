@@ -3,6 +3,8 @@
 #
 #   curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh | sudo sh
 #
+# Logged in as root, end it with `| sh`: a small system may have no sudo.
+#
 # It downloads the newest release from GitHub, checks it against SHA256SUMS, and puts it in
 # /usr/local/bin. It changes nothing else: `init` asks before it does anything.
 #
@@ -57,8 +59,8 @@ need_programs() {
     missing=" coreutils"
     packages=" coreutils"
   fi
-  apt="sudo apt-get update && sudo apt-get install -y$packages"
-  others="Fedora: sudo dnf install -y$packages; Alpine: apk add$packages"
+  apt="${sudo}apt-get update && ${sudo}apt-get install -y$packages"
+  others="Fedora: ${sudo}dnf install -y$packages; Alpine: ${sudo}apk add$packages"
   [ -z "$missing" ] || fail \
     "Máy còn thiếu:$missing. Hãy cài rồi thử lại. Debian, Ubuntu: $apt; $others" \
     "Missing here:$missing. Install it, then try again. Debian, Ubuntu: $apt; $others"
@@ -146,9 +148,12 @@ main() {
   download=${FPOSTCTL_DOWNLOAD:-https://github.com/featherpost/fpostctl/releases/download}
   bin=${FPOSTCTL_BIN_DIR:-/usr/local/bin}
 
-  again="curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh | sudo sh"
+  get="curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh"
   [ "$(id -u)" = 0 ] || fail \
-    "Cần quyền root, hãy chạy: $again" "This needs root, run: $again"
+    "Cần quyền root, hãy chạy: $get | sudo sh (nếu đăng nhập bằng root: $get | sh)" \
+    "This needs root, run: $get | sudo sh (when logged in as root: $get | sh)"
+  # For the commands in messages: a root login may have no sudo at all.
+  sudo=${SUDO_USER:+sudo }
   machine="$(uname -s) $(uname -m)"
   case $machine in
     "Linux x86_64") target=x86_64-unknown-linux-musl ;;
@@ -202,8 +207,8 @@ main() {
   command=fpostctl
   [ "$(command -v fpostctl)" = "$bin/fpostctl" ] || command=$bin/fpostctl
   if ! (: </dev/tty) 2>/dev/null; then
-    fail "Để tạo blog, hãy mở terminal và chạy: sudo $command init" \
-      "To set up the blog, run this in a terminal: sudo $command init"
+    fail "Để tạo blog, hãy mở terminal và chạy: $sudo$command init" \
+      "To set up the blog, run this in a terminal: $sudo$command init"
   fi
   # Ctrl-C is for init to handle: wait for it, then pass on its exit code. (A trap, not
   # `trap ''`, which init would inherit.)
@@ -213,8 +218,8 @@ main() {
   # After 2 (such as a blog that is already here) init has said itself what to do.
   case $code in
     0 | 2) ;;
-    *) say "Chưa xong. Để làm tiếp, hãy chạy: sudo $command init" \
-      "Not finished. To go on, run: sudo $command init" >&2 ;;
+    *) say "Chưa xong. Để làm tiếp, hãy chạy: $sudo$command init" \
+      "Not finished. To go on, run: $sudo$command init" >&2 ;;
   esac
   exit "$code"
 }

@@ -68,6 +68,7 @@ api() {
 # start NAME: a new case, with an empty folder for programs and three releases.
 start() {
   name=$1
+  unset SUDO_USER
   rm -rf "$bin" "$site" "$stubs"
   mkdir -p "$bin" "$site" "$stubs"
   release 0.1.0-rc.9
@@ -87,10 +88,10 @@ with_env() {
     FPOSTCTL_DOWNLOAD="file://$site" FPOSTCTL_BIN_DIR="$bin" "$@"
 }
 
-# no_tty: run install.sh without a terminal; sets `code`.
+# no_tty [VAR=VALUE...]: run install.sh without a terminal; sets `code`.
 no_tty() {
   code=0
-  with_env setsid -w sh "$script" >"$out" 2>&1 </dev/null || code=$?
+  with_env "$@" setsid -w sh "$script" >"$out" 2>&1 </dev/null || code=$?
 }
 
 # on_tty [VAR=VALUE...]: run it through a pipe on a terminal, as in `curl ... | sudo sh`.
@@ -190,32 +191,46 @@ holds 0.1.0-rc.15
 bilingual
 
 start "passes on the exit code of init"
-on_tty FAKE_EXIT=7
+on_tty FAKE_EXIT=7 SUDO_USER=lan
 exits 7
 says "sudo fpostctl init"
 holds 0.1.0-rc.15
+bilingual
+
+# A root login may have no sudo at all.
+start "a root login sees no sudo"
+on_tty FAKE_EXIT=7
+exits 7
+says "hãy chạy: fpostctl init"
+says "run: fpostctl init"
+silent_on "sudo"
+no_tty
+exits 1
+says "chạy: fpostctl init"
+says "in a terminal: fpostctl init"
+silent_on "sudo"
 bilingual
 
 start "init says itself what to do after exit code 2"
 on_tty FAKE_EXIT=2
 exits 2
 says "init of 0.1.0-rc.15"
-silent_on "sudo fpostctl init"
+silent_on "fpostctl init"
 holds 0.1.0-rc.15
 
 start "Ctrl-C while init runs"
-on_tty FAKE_EXIT=INT
+on_tty FAKE_EXIT=INT SUDO_USER=lan
 exits 130
 says "sudo fpostctl init"
 holds 0.1.0-rc.15
 
 start "names the full path when the folder is not searched"
-on_tty FAKE_EXIT=1 PATH="$PATH"
+on_tty FAKE_EXIT=1 PATH="$PATH" SUDO_USER=lan
 exits 1
 says "sudo $bin/fpostctl init"
 
 start "without a terminal it installs and names the command"
-no_tty
+no_tty SUDO_USER=lan
 exits 1
 says "sudo fpostctl init"
 silent_on "init of"
@@ -311,7 +326,9 @@ chmod 644 "$work/copy.sh"
 code=0
 with_env setpriv --reuid=65534 --regid=65534 --clear-groups sh "$work/copy.sh" >"$out" 2>&1 || code=$?
 exits 1
-says "sudo"
+says "install.sh | sudo sh"
+says "root: "
+says "install.sh | sh"
 holds
 bilingual
 
@@ -377,11 +394,19 @@ sh=$(command -v sh)
 code=0
 env PATH="$stubs" FPOSTCTL_BIN_DIR="$bin" "$sh" "$script" >"$out" 2>&1 || code=$?
 exits 1
-says "apt-get install -y curl"
-says "Fedora"
+says ": apt-get update && apt-get install -y curl"
+says "Fedora: dnf install"
 says "Alpine"
 silent_on "gzip"
+silent_on "sudo"
 holds
+bilingual
+code=0
+env PATH="$stubs" FPOSTCTL_BIN_DIR="$bin" SUDO_USER=lan "$sh" "$script" >"$out" 2>&1 || code=$?
+exits 1
+says "sudo apt-get update && sudo apt-get install -y curl"
+says "Fedora: sudo dnf install"
+says "Alpine: sudo apk add"
 bilingual
 
 # --- a download of the script that stops half way ---

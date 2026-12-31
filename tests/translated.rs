@@ -16,6 +16,8 @@ const DONE: &[&str] = &[
     "src/commands/init/mod.rs",
     "src/commands/init/probe.rs",
     "src/commands/mod.rs",
+    "src/commands/restore.rs",
+    "src/commands/rollback.rs",
     "src/commands/update/mod.rs",
     "src/commands/update/plan.rs",
     "src/commands/upgrade.rs",
@@ -28,6 +30,7 @@ const DONE: &[&str] = &[
     "src/lib.rs",
     "src/release.rs",
     "src/runner.rs",
+    "src/snapshot.rs",
     "src/types.rs",
     "src/ui.rs",
 ];

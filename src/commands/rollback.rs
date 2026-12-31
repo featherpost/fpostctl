@@ -54,18 +54,20 @@ fn restore_last_with(ctx: &mut Ctx, auto: bool, confirm: &mut Confirm) -> Result
         .unwrap_or_else(|| unreachable!("require checks it"));
     let (Some(prev), Some(name)) = (st.previous_version.clone(), st.last_update_snapshot.clone())
     else {
-        return Err(CtlError::Usage(
-            "nothing to roll back to: no update by fpostctl has left a version and a snapshot \
-             to go back to (`fpostctl restore` puts back any snapshot)"
-                .into(),
-        ));
+        return Err(CtlError::Usage(t!(
+            en: "nothing to roll back to: no update by fpostctl has left a version and a snapshot \
+                 to go back to (`fpostctl restore` puts back any snapshot)",
+            vi: "không có bản nào để quay lại: chưa có lần cập nhật nào bằng fpostctl để lại phiên \
+                 bản cũ và bản sao lưu (`fpostctl restore` khôi phục được bất kỳ bản sao lưu nào)"
+        )));
     };
     let snap = snapshot::list(&ctx.dir)?
         .into_iter()
         .find(|s| s.name == name)
         .ok_or_else(|| {
-            CtlError::Failed(format!(
-                "the snapshot of the last update, {name}, is not in {}; nothing was changed",
+            CtlError::Failed(t!(
+                en: "the snapshot of the last update, {name}, is not in {}; nothing was changed",
+                vi: "bản sao lưu của lần cập nhật gần nhất, {name}, không có trong {}; chưa có gì thay đổi",
                 ctx.dir.join("snapshots").display()
             ))
         })?;
@@ -73,7 +75,10 @@ fn restore_last_with(ctx: &mut Ctx, auto: bool, confirm: &mut Confirm) -> Result
         let data = data_path(&read_env(&ctx.dir)?, &ctx.dir);
         let c = Compose::new(ctx.r, &ctx.dir);
         if ctx.dry_run {
-            ctx.ui.info("dry run: nothing is changed. Would run:");
+            ctx.ui.info(&t!(
+                en: "dry run: nothing is changed. Would run:",
+                vi: "chạy thử: không có gì thay đổi. Khi chạy thật sẽ làm:"
+            ));
             for l in put_back_plan(&c, &data, &snap, &ctx.dir, file.mode)? {
                 ctx.ui.info(&format!("  {l}"));
             }
@@ -82,15 +87,26 @@ fn restore_last_with(ctx: &mut Ctx, auto: bool, confirm: &mut Confirm) -> Result
         let time = taken_at(&name);
         // After an update that did not finish, the recorded version is already the old one.
         let what = if st.version == prev {
-            format!("Roll back to the data from {time} (version {prev})?")
+            t!(
+                en: "Roll back to the data from {time} (version {prev})?",
+                vi: "Quay lại dữ liệu lúc {time} (bản {prev})?"
+            )
         } else {
-            format!("Roll back from {} to {prev}?", st.version)
+            t!(
+                en: "Roll back from {} to {prev}?",
+                vi: "Quay lại từ bản {} về bản {prev}?",
+                st.version
+            )
         };
-        let question = format!(
-            "{what} Everything written since {time} (posts, images, settings) will be lost."
+        let question = t!(
+            en: "{what} Everything written since {time} (posts, images, settings) will be lost.",
+            vi: "{what} Mọi thứ viết từ {time} đến nay (bài viết, ảnh, cài đặt) sẽ mất."
         );
         if !confirm(ctx.ui, &question)? {
-            ctx.ui.info("Nothing rolled back.");
+            ctx.ui.info(&t!(
+                en: "Nothing rolled back.",
+                vi: "Chưa quay lại bản trước."
+            ));
             return Ok(None);
         }
     }
@@ -103,15 +119,21 @@ fn restore_last_with(ctx: &mut Ctx, auto: bool, confirm: &mut Confirm) -> Result
     let after = After::Rollback(prev.clone());
     match put_back_snapshot(ctx, &snap, &prev, after, fallback)? {
         None => {
-            ctx.ui.outro_ok(&format!(
-                "Rolled back to {prev} (snapshot {name}): {prev} is running again"
+            ctx.ui.outro_ok(&t!(
+                en: "Rolled back to {prev} (snapshot {name}): {prev} is running again",
+                vi: "Đã quay lại {prev} (bản sao lưu {name}): {prev} đang chạy lại"
             ));
             Ok(None)
         }
         Some(bad) => {
-            ctx.ui.warn(&format!("the app is healthy again, but {bad}"));
-            ctx.ui
-                .outro_ok(&format!("Rolled back to {prev} (snapshot {name})"));
+            ctx.ui.warn(&t!(
+                en: "the app is healthy again, but {bad}",
+                vi: "app đã chạy tốt trở lại, nhưng {bad}"
+            ));
+            ctx.ui.outro_ok(&t!(
+                en: "Rolled back to {prev} (snapshot {name})",
+                vi: "Đã quay lại {prev} (bản sao lưu {name})"
+            ));
             Ok(Some(bad))
         }
     }
@@ -126,27 +148,35 @@ pub(crate) fn put_back_plan(
     mode: DeployMode,
 ) -> Result<Vec<String>> {
     let name = &snap.name;
-    let mut plan = vec![format!(
-        "put back .env, docker-compose.yml and the Caddyfile saved in snapshot {name}"
+    let mut plan = vec![t!(
+        en: "put back .env, docker-compose.yml and the Caddyfile saved in snapshot {name}",
+        vi: "đưa lại .env, docker-compose.yml và Caddyfile lưu trong bản sao lưu {name}"
     )];
     if snapshot::keeps_addresses(&snap.path.join("config"), dir, mode)? {
         plan.push(t!(
             en: "keep the current addresses: the older ones in the snapshot are not brought back",
-            vi: "giữ các tên miền hiện tại: tên miền cũ trong snapshot không được đưa trở lại"
+            vi: "giữ các tên miền hiện tại: tên miền cũ trong bản sao lưu không được đưa trở lại"
         ));
     }
     plan.extend([
         c.cmd(&["up", "--no-start", APP]).line(),
         c.cmd(&["stop", APP]).line(),
-        format!(
-            "move {} aside into snapshots/ and unpack snapshot {name}",
+        t!(
+            en: "move {} aside into snapshots/ and unpack snapshot {name}",
+            vi: "cất riêng {} vào snapshots/ rồi giải nén bản sao lưu {name}",
             data.display()
         ),
         c.cmd(&["start", APP]).line(),
-        format!("wait until {APP} is healthy"),
+        t!(en: "wait until {APP} is healthy", vi: "chờ {APP} chạy tốt"),
         c.cmd(&["up", "-d"]).line(),
-        "check /healthz on every host".to_string(),
-        "record the version in fpostctl.toml".to_string(),
+        t!(
+            en: "check /healthz on every host",
+            vi: "kiểm tra /healthz trên mọi tên miền"
+        ),
+        t!(
+            en: "record the version in fpostctl.toml",
+            vi: "ghi phiên bản vào fpostctl.toml"
+        ),
     ]);
     Ok(plan)
 }
@@ -178,8 +208,9 @@ fn recreate(ctx: &Ctx, c: &Compose) -> Result<()> {
     if out.code == 0 {
         return Ok(());
     }
-    Err(CtlError::Failed(format!(
-        "docker compose up --no-start failed (exit {}): {}",
+    Err(CtlError::Failed(t!(
+        en: "docker compose up --no-start failed (exit {}): {}",
+        vi: "lệnh docker compose up --no-start bị lỗi (mã thoát {}): {}",
         out.code,
         out.stderr.trim()
     )))
@@ -199,16 +230,13 @@ pub(crate) fn put_back_snapshot(
     after: After,
     fallback: Fallback,
 ) -> Result<Option<String>> {
-    let what = match after {
-        After::Rollback(_) => "rollback",
-        After::Restore => "restore",
-    };
     let file = state::require(&ctx.dir)?;
     let data = data_path(&read_env(&ctx.dir)?, &ctx.dir);
     let c = Compose::new(ctx.r, &ctx.dir);
-    let step = ctx
-        .ui
-        .step_start(&format!("Recreating the app container for {label}"));
+    let step = ctx.ui.step_start(&t!(
+        en: "Recreating the app container for {label}",
+        vi: "Đang tạo lại container của app cho {label}"
+    ));
     let put_back =
         snapshot::put_back_config_here(&snap.path.join("config"), &ctx.dir, &file, fallback);
     let (done, recreated) = match put_back {
@@ -218,10 +246,22 @@ pub(crate) fn put_back_snapshot(
     if let Err(err) = recreated {
         ctx.ui.step_fail(step, "");
         done.tell(ctx.ui);
-        return Err(CtlError::Failed(format!(
-            "{what} failed while recreating the app container: {err}. The data was not \
-             touched; the configuration of {label} is back in {}; the app may be stopped. \
-             The snapshot is in {}.",
+        let failed = match after {
+            After::Rollback(_) => t!(
+                en: "rollback failed while recreating the app container",
+                vi: "quay lại bản trước không thành công khi tạo lại container của app"
+            ),
+            After::Restore => t!(
+                en: "restore failed while recreating the app container",
+                vi: "khôi phục không thành công khi tạo lại container của app"
+            ),
+        };
+        return Err(CtlError::Failed(t!(
+            en: "{failed}: {err}. The data was not \
+                 touched; the configuration of {label} is back in {}; the app may be stopped. \
+                 The snapshot is in {}.",
+            vi: "{failed}: {err}. Dữ liệu không bị đụng tới; cấu hình của {label} đã được đưa lại \
+                 vào {}; app có thể đang dừng. Bản sao lưu nằm trong {}.",
             ctx.dir.display(),
             snap.path.display()
         )));
@@ -234,19 +274,22 @@ pub(crate) fn put_back_snapshot(
             // Its text already says so.
             CtlError::AppStopped(_) => err,
             _ => {
-                let recreated = t!(
-                    en: " The app container was recreated and may be stopped.",
-                    vi: " Container của app đã được tạo lại và có thể đang dừng."
-                );
-                CtlError::Failed(format!("{err}{recreated}"))
+                let said = err.to_string();
+                // Some of these errors are sentences with a final dot, some are not.
+                let dot = if said.ends_with('.') { "" } else { "." };
+                CtlError::Failed(t!(
+                    en: "{said} The app container was recreated and may be stopped.",
+                    vi: "{said}{dot} Container của app đã được tạo lại và có thể đang dừng."
+                ))
             }
         });
     }
 
     // Bring the other services (the proxy) in line with the restored configuration.
     if let Err(err) = c.up() {
-        ctx.ui.warn(&format!(
-            "the app runs {label}, but `docker compose up -d` failed: {err}"
+        ctx.ui.warn(&t!(
+            en: "the app runs {label}, but `docker compose up -d` failed: {err}",
+            vi: "app đang chạy {label}, nhưng `docker compose up -d` không thành công: {err}"
         ));
     }
     let mut file = state::require(&ctx.dir)?;
@@ -595,9 +638,13 @@ mod tests {
 
     #[test]
     fn a_stopped_app_is_said_once_in_either_language() {
-        for (lang, recreated) in [
-            (Lang::En, "may be stopped."),
-            (Lang::Vi, "có thể đang dừng"),
+        for (lang, stopped, recreated) in [
+            (Lang::En, "The app is left stopped.", "may be stopped."),
+            (
+                Lang::Vi,
+                "App đang dừng và chưa được bật lại.",
+                "có thể đang dừng",
+            ),
         ] {
             crate::i18n::set(lang);
             let (_t, dir) = deployment(5);
@@ -616,7 +663,7 @@ mod tests {
             let err = go(&dir, &r, &mut ui, false, &mut |_, _| Ok(true)).unwrap_err();
             assert!(matches!(err, CtlError::AppStopped(_)), "{err:?}");
             let msg = err.to_string();
-            assert!(msg.ends_with("The app is left stopped."), "{msg}");
+            assert!(msg.ends_with(stopped), "{msg}");
             assert!(!msg.contains(recreated), "{msg}");
         }
     }
@@ -639,6 +686,93 @@ mod tests {
         assert!(
             msg.ends_with(" Container của app đã được tạo lại và có thể đang dừng."),
             "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_reason_without_a_final_dot_gets_one_in_vietnamese() {
+        crate::i18n::set(Lang::Vi);
+        let (_t, dir) = deployment(5);
+        set_state(&dir, "0.4.3", Some("0.4.2"), Some(NAME));
+        make_snapshot(&dir);
+        let r = rig(&dir);
+        r.on(
+            " stop featherpost",
+            Out {
+                code: 1,
+                stdout: String::new(),
+                stderr: "cannot stop container".into(),
+            },
+        );
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+        let err = go(&dir, &r, &mut ui, false, &mut |_, _| Ok(true)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "lệnh docker compose stop featherpost bị lỗi (mã thoát 1): cannot stop container. \
+             Container của app đã được tạo lại và có thể đang dừng."
+        );
+    }
+
+    #[test]
+    fn rollback_question_says_what_is_lost_in_vietnamese() {
+        crate::i18n::set(Lang::Vi);
+        for (version, what) in [
+            ("0.4.3", "Quay lại từ bản 0.4.3 về bản 0.4.2?"),
+            (
+                "0.4.2",
+                "Quay lại dữ liệu lúc 2026-12-14 10:00:00 UTC (bản 0.4.2)?",
+            ),
+        ] {
+            let (_t, dir) = deployment(5);
+            set_state(&dir, version, Some("0.4.2"), Some(NAME));
+            make_snapshot(&dir);
+            let r = rig(&dir);
+            let (mut ui, cap) = Ui::capture(Mode::Plain, true);
+            let mut question = String::new();
+            go(&dir, &r, &mut ui, false, &mut |_, q| {
+                question = q.to_string();
+                Ok(false)
+            })
+            .unwrap();
+            assert_eq!(
+                question,
+                format!(
+                    "{what} Mọi thứ viết từ 2026-12-14 10:00:00 UTC đến nay (bài viết, ảnh, cài \
+                     đặt) sẽ mất."
+                )
+            );
+            assert!(cap.out().contains("Chưa quay lại bản trước."));
+            assert!(r.events().is_empty(), "{:?}", r.events());
+        }
+    }
+
+    #[test]
+    fn a_failed_recreation_says_in_vietnamese_that_the_data_is_untouched() {
+        crate::i18n::set(Lang::Vi);
+        let (_t, dir) = deployment(5);
+        set_state(&dir, "0.4.3", Some("0.4.2"), Some(NAME));
+        make_snapshot(&dir);
+        let r = rig(&dir);
+        r.on(
+            " up --no-start featherpost",
+            Out {
+                code: 1,
+                stdout: String::new(),
+                stderr: "pull access denied".into(),
+            },
+        );
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+        let err = go(&dir, &r, &mut ui, false, &mut |_, _| Ok(true)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "quay lại bản trước không thành công khi tạo lại container của app: lệnh docker \
+                 compose up --no-start bị lỗi (mã thoát 1): pull access denied. Dữ liệu không bị \
+                 đụng tới; cấu hình của 0.4.2 đã được đưa lại vào {}; app có thể đang dừng. Bản \
+                 sao lưu nằm trong {}.",
+                dir.display(),
+                dir.join("snapshots").join(NAME).display()
+            )
         );
     }
 
@@ -786,7 +920,7 @@ mod tests {
     fn a_caddyfile_that_cannot_take_the_redirects_does_not_stop_the_rollback() {
         for (lang, said) in [
             (Lang::En, "warning: the snapshot's Caddyfile.split"),
-            (Lang::Vi, "cảnh báo: Caddyfile.split trong snapshot"),
+            (Lang::Vi, "cảnh báo: Caddyfile.split trong bản sao lưu"),
         ] {
             crate::i18n::set(lang);
             let (_t, dir) = deployment(5);

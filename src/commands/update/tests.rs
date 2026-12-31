@@ -1322,11 +1322,16 @@ fn a_failed_automatic_rollback_says_in_vietnamese_what_to_do() {
     let (msg, _) = failure_in_vietnamese(&s, None);
     assert!(
         msg.contains(
-            "và cũng không tự động quay lại bản trước được, nên blog có thể đang không vào được: "
+            "và cũng không tự động quay lại bản trước được, nên blog có thể đang không vào được: \
+             khôi phục không thành công khi giải nén bản sao lưu: lệnh giải nén bị lỗi (mã thoát \
+             1): no space left on device\nKhông có gì bị xóa. Dữ liệu trước đó nằm trong "
         ),
         "{msg}"
     );
-    assert!(msg.contains("no space left on device"), "{msg}");
+    assert!(
+        msg.contains(". App đang dừng và chưa được bật lại.\nBản sao lưu"),
+        "{msg}"
+    );
     assert!(
         msg.ends_with(&format!(
             "\nBản sao lưu của 0.4.2 nằm trong {}. Hãy chạy `fpostctl rollback` để thử lại; xem \
@@ -1334,6 +1339,18 @@ fn a_failed_automatic_rollback_says_in_vietnamese_what_to_do() {
             s.dir.join("snapshots").join(SNAP).display()
         )),
         "{msg}"
+    );
+}
+
+#[test]
+fn a_failed_snapshot_reads_well_in_the_vietnamese_of_update() {
+    let s = setup(&[HEALTHY]);
+    s.rig.on(" start featherpost", fail("boom"));
+    let (msg, _) = failure_in_vietnamese(&s, None);
+    assert_eq!(
+        msg,
+        "không tạo được bản sao lưu: đã chép xong cơ sở dữ liệu nhưng app không bật lại được: \
+         lệnh docker compose start featherpost bị lỗi (mã thoát 1): boom; chưa cập nhật gì"
     );
 }
 

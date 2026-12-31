@@ -70,15 +70,17 @@ fn reason_of(name: &str) -> Option<&str> {
 fn mount(host: &Path, at: &str, read_only: bool) -> Result<String> {
     let h = host.display().to_string();
     if h.contains(':') {
-        return Err(CtlError::Usage(format!(
-            "{h} cannot be mounted into a container: the path contains ':'"
+        return Err(CtlError::Usage(t!(
+            en: "{h} cannot be mounted into a container: the path contains ':'",
+            vi: "không gắn được {h} vào container: đường dẫn có dấu ':'"
         )));
     }
     Ok(format!("{h}:{at}{}", if read_only { ":ro" } else { "" }))
 }
 
-/// `docker run --rm -v … <helper> <command…>`; a non-zero exit fails with what it printed.
-fn helper(r: &dyn Runner, mounts: &[String], command: &[&str], what: &str) -> Result<String> {
+/// `docker run --rm -v … <helper> <command…>`; a non-zero exit fails with `failed` (such as
+/// `moving failed`, in the current language) and what it printed.
+fn helper(r: &dyn Runner, mounts: &[String], command: &[&str], failed: &str) -> Result<String> {
     let mut args = vec!["run".to_string(), "--rm".to_string()];
     for m in mounts {
         args.push("-v".into());
@@ -91,8 +93,9 @@ fn helper(r: &dyn Runner, mounts: &[String], command: &[&str], what: &str) -> Re
         args,
     })?;
     if out.code != 0 {
-        return Err(CtlError::Failed(format!(
-            "{what} failed (exit {}): {}",
+        return Err(CtlError::Failed(t!(
+            en: "{failed} (exit {}): {}",
+            vi: "{failed} (mã thoát {}): {}",
             out.code,
             out.stderr.trim()
         )));
@@ -106,11 +109,16 @@ fn archive_here(dir: &Path, path: &Path, archive: &str) -> Result<()> {
     if path.join(archive).is_file() {
         return Ok(());
     }
-    Err(CtlError::Failed(format!(
-        "the helper container wrote {archive}, but it is not in {} on this machine: Docker does \
-         not share {} with this machine. Docker in a VM (Colima or Docker Desktop on a Mac) sees \
-         only the folders it shares, Colima only your home folder by default: put the deployment \
-         there (`--dir ~/featherpost`) or share the folder in Docker's settings",
+    Err(CtlError::Failed(t!(
+        en: "the helper container wrote {archive}, but it is not in {} on this machine: Docker does \
+             not share {} with this machine. Docker in a VM (Colima or Docker Desktop on a Mac) sees \
+             only the folders it shares, Colima only your home folder by default: put the deployment \
+             there (`--dir ~/featherpost`) or share the folder in Docker's settings",
+        vi: "container phụ đã ghi {archive}, nhưng tệp này không có trong {} trên máy này: Docker \
+             không dùng chung thư mục {} với máy này. Docker chạy trong máy ảo (Colima hoặc Docker \
+             Desktop trên Mac) chỉ thấy các thư mục được chia sẻ, riêng Colima mặc định chỉ thấy thư \
+             mục cá nhân của bạn: hãy đặt thư mục cài đặt ở đó (`--dir ~/featherpost`) hoặc chia sẻ \
+             thư mục này trong phần cài đặt của Docker",
         path.display(),
         dir.display()
     )))
@@ -147,7 +155,7 @@ fn remove_snapshot(r: &dyn Runner, dir: &Path, name: &str) -> Result<()> {
         r,
         &[mount(&root, "/s", false)?],
         &["rm", "-rf", &target],
-        "removing",
+        &t!(en: "removing failed", vi: "lệnh xóa bị lỗi"),
     )
     .map(drop);
     // When Docker does not share the folder, the helper removed its copy in the VM: the
@@ -224,8 +232,9 @@ fn config_files(dir: &Path, ui: &mut Ui) -> Vec<PathBuf> {
         let raw = caddyfile_in(&EnvFile::parse(&env));
         match inside(&raw) {
             Some(p) => files.push(p),
-            None => ui.warn(&format!(
-                "CADDYFILE={raw} is outside the deployment folder; it is not in the snapshot"
+            None => ui.warn(&t!(
+                en: "CADDYFILE={raw} is outside the deployment folder; it is not in the snapshot",
+                vi: "CADDYFILE={raw} nằm ngoài thư mục cài đặt; tệp này không có trong bản sao lưu"
             )),
         }
         files.push(PathBuf::from("caddy.d"));
@@ -245,8 +254,9 @@ pub fn create(
 ) -> Result<Snapshot> {
     let plain = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.');
     if reason.is_empty() || reason.starts_with('.') || !reason.chars().all(plain) {
-        return Err(CtlError::Usage(format!(
-            "snapshot reason `{reason}`: use letters, digits, '-', '_' and '.'"
+        return Err(CtlError::Usage(t!(
+            en: "snapshot reason `{reason}`: use letters, digits, '-', '_' and '.'",
+            vi: "lý do `{reason}` của bản sao lưu: chỉ dùng chữ cái không dấu, chữ số, '-', '_' và '.'"
         )));
     }
     let dir = std::path::absolute(dir)?;
@@ -257,7 +267,10 @@ pub fn create(
     let path = root.join(&name);
     match private_dir(&path, false) {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(CtlError::Failed(format!("snapshot {name} already exists")));
+            return Err(CtlError::Failed(t!(
+                en: "snapshot {name} already exists",
+                vi: "bản sao lưu {name} đã có sẵn"
+            )));
         }
         other => other?,
     }
@@ -265,8 +278,9 @@ pub fn create(
         // The folder is new and ours. Its archives never got their final names, so it cannot
         // be mistaken for a snapshot even if this removal fails.
         if let Err(rm) = remove_snapshot(c.r, &dir, &name) {
-            ui.warn(&format!(
-                "could not remove the incomplete snapshot {}: {rm}",
+            ui.warn(&t!(
+                en: "could not remove the incomplete snapshot {}: {rm}",
+                vi: "không xóa được bản sao lưu dở dang {}: {rm}",
                 path.display()
             ));
         }
@@ -283,9 +297,13 @@ pub fn create(
 fn phases(c: &Compose, dir: &Path, data: &Path, path: &Path, ui: &mut Ui) -> Result<()> {
     let mounts = [mount(data, "/data", true)?, mount(path, "/out", false)?];
 
-    let step = ui.step_start("Copying media, pages and themes");
+    let step = ui.step_start(&t!(
+        en: "Copying media, pages and themes",
+        vi: "Đang chép media, trang và giao diện"
+    ));
     let script = tar_script(ARCHIVES[0], FILES);
-    if let Err(err) = helper(c.r, &mounts, &["sh", "-c", &script], "copying the files") {
+    let failed = t!(en: "copying the files failed", vi: "không chép được các tệp");
+    if let Err(err) = helper(c.r, &mounts, &["sh", "-c", &script], &failed) {
         ui.step_fail(step, "");
         return Err(err);
     }
@@ -295,24 +313,30 @@ fn phases(c: &Compose, dir: &Path, data: &Path, path: &Path, ui: &mut Ui) -> Res
     }
     ui.step_ok(step, "");
 
-    let step = ui.step_start("Copying the database (app stopped)");
+    let step = ui.step_start(&t!(
+        en: "Copying the database (app stopped)",
+        vi: "Đang chép cơ sở dữ liệu (app tạm dừng)"
+    ));
     if let Err(err) = c.stop(APP) {
         let _ = c.start(APP);
         ui.step_fail(step, "");
         return Err(err);
     }
     let script = tar_script(ARCHIVES[1], DB);
-    let archived = helper(c.r, &mounts, &["sh", "-c", &script], "copying the database");
+    let failed = t!(en: "copying the database failed", vi: "không chép được cơ sở dữ liệu");
+    let archived = helper(c.r, &mounts, &["sh", "-c", &script], &failed);
     // The app starts again whatever happened to the archive.
     let started = c.start(APP);
     let failure = match (archived, started) {
         (Ok(_), Ok(())) => None,
         (Err(a), Ok(())) => Some(a),
-        (Ok(_), Err(s)) => Some(CtlError::Failed(format!(
-            "the database was copied but the app did not start again: {s}"
+        (Ok(_), Err(s)) => Some(CtlError::Failed(t!(
+            en: "the database was copied but the app did not start again: {s}",
+            vi: "đã chép xong cơ sở dữ liệu nhưng app không bật lại được: {s}"
         ))),
-        (Err(a), Err(s)) => Some(CtlError::Failed(format!(
-            "{a}; the app did not start again either: {s}"
+        (Err(a), Err(s)) => Some(CtlError::Failed(t!(
+            en: "{a}; the app did not start again either: {s}",
+            vi: "{a}; app cũng không bật lại được: {s}"
         ))),
     };
     if let Some(err) = failure.or_else(|| archive_here(dir, path, ARCHIVES[1]).err()) {
@@ -321,7 +345,10 @@ fn phases(c: &Compose, dir: &Path, data: &Path, path: &Path, ui: &mut Ui) -> Res
     }
     ui.step_ok(step, "");
 
-    let step = ui.step_start("Copying the configuration");
+    let step = ui.step_start(&t!(
+        en: "Copying the configuration",
+        vi: "Đang chép cấu hình"
+    ));
     let cfg = path.join("config");
     let copied = config_files(dir, ui)
         .iter()
@@ -392,9 +419,20 @@ pub fn remove_aside(r: &dyn Runner, dir: &Path, folder: &Path) -> Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| list_aside(dir).is_ok_and(|l| l.iter().any(|p| p.ends_with(n))))
-        .ok_or_else(|| CtlError::Failed(format!("{} is not data moved aside", folder.display())))?;
-    remove_snapshot(r, dir, &name)
-        .map_err(|e| CtlError::Failed(format!("cannot remove {}: {e}", folder.display())))
+        .ok_or_else(|| {
+            CtlError::Failed(t!(
+                en: "{} is not data moved aside",
+                vi: "{} không phải dữ liệu được cất riêng khi khôi phục",
+                folder.display()
+            ))
+        })?;
+    remove_snapshot(r, dir, &name).map_err(|e| {
+        CtlError::Failed(t!(
+            en: "cannot remove {}: {e}",
+            vi: "không xóa được {}: {e}",
+            folder.display()
+        ))
+    })
 }
 
 /// Remove all but the `keep` newest snapshots, through the helper container. The names in
@@ -412,7 +450,11 @@ pub fn prune(r: &dyn Runner, dir: &Path, keep: u32, protect: &[&str]) -> Result<
             continue;
         }
         remove_snapshot(r, dir, &s.name).map_err(|e| {
-            CtlError::Failed(format!("cannot remove snapshot {}: {e}", s.path.display()))
+            CtlError::Failed(t!(
+                en: "cannot remove snapshot {}: {e}",
+                vi: "không xóa được bản sao lưu {}: {e}",
+                s.path.display()
+            ))
         })?;
         removed.push(s.name);
     }
@@ -432,8 +474,9 @@ pub fn restore(
 ) -> Result<()> {
     for a in ARCHIVES {
         if !snap.path.join(a).is_file() {
-            return Err(CtlError::Failed(format!(
-                "snapshot {} is incomplete: {a} is missing",
+            return Err(CtlError::Failed(t!(
+                en: "snapshot {} is incomplete: {a} is missing",
+                vi: "bản sao lưu {} không đầy đủ: thiếu {a}",
                 snap.name
             )));
         }
@@ -443,8 +486,9 @@ pub fn restore(
     let data = fs::canonicalize(data_path)?;
     let snap_path = fs::canonicalize(&snap.path)?;
     if dir.starts_with(&data) {
-        return Err(CtlError::Usage(format!(
-            "the data folder {} holds the deployment folder; restore cannot move it aside",
+        return Err(CtlError::Usage(t!(
+            en: "the data folder {} holds the deployment folder; restore cannot move it aside",
+            vi: "thư mục dữ liệu {} chứa cả thư mục cài đặt, nên khi khôi phục không cất riêng nó được",
             data.display()
         )));
     }
@@ -475,11 +519,16 @@ pub fn restore(
     ];
 
     private_dir(&dir.join("snapshots"), true)?;
-    private_dir(&aside_root, false)
-        .map_err(|e| CtlError::Failed(format!("cannot create {}: {e}", aside_root.display())))?;
+    private_dir(&aside_root, false).map_err(|e| {
+        CtlError::Failed(t!(
+            en: "cannot create {}: {e}",
+            vi: "không tạo được {}: {e}",
+            aside_root.display()
+        ))
+    })?;
     private_dir(&aside, false)?;
 
-    let step = ui.step_start("Stopping the app");
+    let step = ui.step_start(&t!(en: "Stopping the app", vi: "Đang dừng app"));
     if let Err(err) = c.stop(APP) {
         ui.step_fail(step, "");
         let _ = c.start(APP);
@@ -488,49 +537,88 @@ pub fn restore(
     }
     ui.step_ok(step, "");
 
-    const STOPPED: &str = " The app is left stopped.";
-    let recover = |doing: &str, err: CtlError, partial: bool, tail: &str| {
+    // `failed` and `tail` are whole sentences in the current language.
+    let stopped = t!(
+        en: " The app is left stopped.",
+        vi: " App đang dừng và chưa được bật lại."
+    );
+    let recover = |failed: &str, err: CtlError, partial: bool, tail: &str| {
         let partial = if partial {
-            format!(" (part of it may still be in {})", data.display())
+            t!(
+                en: " (part of it may still be in {})",
+                vi: " (một phần có thể vẫn còn trong {})",
+                data.display()
+            )
         } else {
             String::new()
         };
-        format!(
-            "restore failed while {doing}: {err}\nNothing was deleted. The data that was in \
-             place is in {}{partial}; the snapshot is in {}.{tail}",
+        t!(
+            en: "{failed}: {err}\nNothing was deleted. The data that was in \
+                 place is in {}{partial}; the snapshot is in {}.{tail}",
+            vi: "{failed}: {err}\nKhông có gì bị xóa. Dữ liệu trước đó nằm trong {}{partial}; bản \
+                 sao lưu nằm trong {}.{tail}",
             aside.display(),
             snap_path.display(),
         )
     };
 
-    let step = ui.step_start("Moving the current data aside");
+    let step = ui.step_start(&t!(
+        en: "Moving the current data aside",
+        vi: "Đang cất riêng dữ liệu hiện tại"
+    ));
     let args = ["sh", "-c", MOVE_SCRIPT, "sh", &src, &dst];
-    if let Err(err) = helper(c.r, &move_mounts, &args, "moving") {
+    let failed = t!(en: "moving failed", vi: "lệnh chuyển dữ liệu bị lỗi");
+    if let Err(err) = helper(c.r, &move_mounts, &args, &failed) {
         ui.step_fail(step, "");
-        let msg = recover("moving the current data aside", err, true, STOPPED);
+        let failed = t!(
+            en: "restore failed while moving the current data aside",
+            vi: "khôi phục không thành công khi cất riêng dữ liệu hiện tại"
+        );
+        let msg = recover(&failed, err, true, &stopped);
         return Err(CtlError::AppStopped(msg));
     }
     ui.step_ok(step, &aside.display().to_string());
 
-    let step = ui.step_start(&format!("Unpacking snapshot {}", snap.name));
+    let step = ui.step_start(&t!(
+        en: "Unpacking snapshot {}",
+        vi: "Đang giải nén bản sao lưu {}",
+        snap.name
+    ));
     let args = ["sh", "-c", UNPACK_SCRIPT];
-    if let Err(err) = helper(c.r, &unpack_mounts, &args, "unpacking") {
+    let failed = t!(en: "unpacking failed", vi: "lệnh giải nén bị lỗi");
+    if let Err(err) = helper(c.r, &unpack_mounts, &args, &failed) {
         ui.step_fail(step, "");
-        let msg = recover("unpacking the snapshot", err, false, STOPPED);
+        let failed = t!(
+            en: "restore failed while unpacking the snapshot",
+            vi: "khôi phục không thành công khi giải nén bản sao lưu"
+        );
+        let msg = recover(&failed, err, false, &stopped);
         return Err(CtlError::AppStopped(msg));
     }
     ui.step_ok(step, "");
 
-    let step = ui.step_start("Starting the app");
+    let step = ui.step_start(&t!(en: "Starting the app", vi: "Đang bật app"));
     if let Err(err) = c.start(APP) {
         ui.step_fail(step, "");
-        let tail = " The app did not start; the blog is probably down.";
-        let msg = recover("starting the app", err, false, tail);
+        let failed = t!(
+            en: "restore failed while starting the app",
+            vi: "khôi phục không thành công khi bật app"
+        );
+        let tail = t!(
+            en: " The app did not start; the blog is probably down.",
+            vi: " App không bật lên được; nhiều khả năng blog đang không vào được."
+        );
+        let msg = recover(&failed, err, false, &tail);
         return Err(CtlError::AppStopped(msg));
     }
     ui.step_ok(step, "");
-    c.wait_healthy(APP, ui)
-        .map_err(|err| CtlError::Failed(recover("waiting for the app", err, false, "")))
+    c.wait_healthy(APP, ui).map_err(|err| {
+        let failed = t!(
+            en: "restore failed while waiting for the app",
+            vi: "khôi phục không thành công khi chờ app chạy tốt"
+        );
+        CtlError::Failed(recover(&failed, err, false, ""))
+    })
 }
 
 /// The owner's own Caddy snippets: copied into a snapshot, never put back.
@@ -561,7 +649,7 @@ impl PutBack {
         if self.kept_addresses {
             ui.info(&t!(
                 en: "The blog keeps its current addresses: the older ones in the snapshot were not brought back.",
-                vi: "Blog giữ các tên miền hiện tại: tên miền cũ trong snapshot không được đưa trở lại."
+                vi: "Blog giữ các tên miền hiện tại: tên miền cũ trong bản sao lưu không được đưa trở lại."
             ));
         }
         if let Some(warning) = &self.warning {
@@ -621,7 +709,7 @@ pub(crate) fn put_back_config_here(
                 let (name, saved) = (rel.display(), saved.display());
                 done.warning = Some(t!(
                     en: "the snapshot's {name} cannot take the redirects from the old addresses, so the current {name} stays: {err}. The snapshot's file is {saved}",
-                    vi: "{name} trong snapshot không nhận được phần chuyển hướng từ tên miền cũ, nên giữ {name} hiện tại: {err}. File của snapshot ở {saved}"
+                    vi: "{name} trong bản sao lưu không nhận được phần chuyển hướng từ tên miền cũ, nên giữ {name} hiện tại: {err}. Tệp trong bản sao lưu ở {saved}"
                 ));
                 instead.push((rel, None));
             }
@@ -629,7 +717,7 @@ pub(crate) fn put_back_config_here(
                 let name = rel.display();
                 done.warning = Some(t!(
                     en: "the snapshot's {name} was put back without the redirects from the old addresses: {err}",
-                    vi: "{name} trong snapshot được đưa trở lại nhưng thiếu phần chuyển hướng từ tên miền cũ: {err}"
+                    vi: "{name} trong bản sao lưu được đưa trở lại nhưng thiếu phần chuyển hướng từ tên miền cũ: {err}"
                 ));
             }
         }
@@ -756,11 +844,18 @@ pub fn bytes_to_copy(r: &dyn Runner, data_path: &Path) -> Result<u64> {
         present(&members)
     );
     let mounts = [mount(&data, "/data", true)?];
-    let out = helper(r, &mounts, &["sh", "-c", &script], "measuring the data")?;
-    out.trim()
-        .parse::<u64>()
-        .map(|k| k * 1024)
-        .map_err(|_| CtlError::Failed(format!("cannot read the data size from `{}`", out.trim())))
+    let failed = t!(
+        en: "measuring the data failed",
+        vi: "không đo được dung lượng dữ liệu"
+    );
+    let out = helper(r, &mounts, &["sh", "-c", &script], &failed)?;
+    out.trim().parse::<u64>().map(|k| k * 1024).map_err(|_| {
+        CtlError::Failed(t!(
+            en: "cannot read the data size from `{}`",
+            vi: "không đọc được dung lượng dữ liệu từ `{}`",
+            out.trim()
+        ))
+    })
 }
 
 /// Free space where snapshots go, measured in the helper container (`df -k`).
@@ -768,14 +863,24 @@ pub fn free_bytes(r: &dyn Runner, dir: &Path) -> Result<u64> {
     let root = std::path::absolute(dir)?.join("snapshots");
     fs::create_dir_all(&root)?;
     let mounts = [mount(&root, "/s", true)?];
-    let out = helper(r, &mounts, &["df", "-Pk", "/s"], "measuring free space")?;
+    let failed = t!(
+        en: "measuring free space failed",
+        vi: "không đo được chỗ trống trên ổ đĩa"
+    );
+    let out = helper(r, &mounts, &["df", "-Pk", "/s"], &failed)?;
     out.lines()
         .rev()
         .find(|l| !l.trim().is_empty())
         .and_then(|l| l.split_whitespace().nth(3))
         .and_then(|v| v.parse::<u64>().ok())
         .map(|k| k * 1024)
-        .ok_or_else(|| CtlError::Failed(format!("cannot read free space from `{}`", out.trim())))
+        .ok_or_else(|| {
+            CtlError::Failed(t!(
+                en: "cannot read free space from `{}`",
+                vi: "không đọc được chỗ trống trên ổ đĩa từ `{}`",
+                out.trim()
+            ))
+        })
 }
 
 #[cfg(test)]
@@ -1491,6 +1596,104 @@ mod tests {
         assert!(msg.contains("schema too new"), "{msg}");
         names_both(&msg, &dir, &snap);
         nothing_deleted(&dir, &snap);
+    }
+
+    /// The error of a restore on the canned answers of `script`, in Vietnamese.
+    fn restore_failure_in_vietnamese(
+        script: impl Fn(&FakeRunner, &Path),
+    ) -> (String, PathBuf, Snapshot, tempfile::TempDir) {
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        let (tmp, dir, data) = deployment();
+        let snap = saved(&dir);
+        let r = FakeRunner::new();
+        script(&r, &dir);
+        r.on("docker", ok(""));
+        let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+        let err = restore(&Compose::new(&r, &dir), &dir, &data, &snap, &mut ui).unwrap_err();
+        (err.to_string(), dir, snap, tmp)
+    }
+
+    #[test]
+    fn a_failed_restore_says_in_vietnamese_where_the_data_is_and_what_runs() {
+        let kept = |dir: &Path, snap: &Snapshot, partial: &str| {
+            format!(
+                "\nKhông có gì bị xóa. Dữ liệu trước đó nằm trong {}{partial}; bản sao lưu nằm \
+                 trong {}.",
+                dir.join(ASIDE).display(),
+                snap.path.display()
+            )
+        };
+
+        let (msg, dir, snap, _tmp) =
+            restore_failure_in_vietnamese(|r, _| r.on("docker run", fail("disk full")));
+        let partial = format!(
+            " (một phần có thể vẫn còn trong {})",
+            dir.join("data").display()
+        );
+        assert_eq!(
+            msg,
+            format!(
+                "khôi phục không thành công khi cất riêng dữ liệu hiện tại: lệnh chuyển dữ liệu \
+                 bị lỗi (mã thoát 1): disk full{} App đang dừng và chưa được bật lại.",
+                kept(&dir, &snap, &partial)
+            )
+        );
+
+        let (msg, dir, snap, _tmp) = restore_failure_in_vietnamese(|r, _| {
+            r.on("docker run", ok(""));
+            r.on("docker run", fail("invalid magic"));
+        });
+        assert_eq!(
+            msg,
+            format!(
+                "khôi phục không thành công khi giải nén bản sao lưu: lệnh giải nén bị lỗi (mã \
+                 thoát 1): invalid magic{} App đang dừng và chưa được bật lại.",
+                kept(&dir, &snap, "")
+            )
+        );
+
+        let (msg, dir, snap, _tmp) = restore_failure_in_vietnamese(|r, dir| {
+            r.on(&compose_prefix(dir, "start"), fail("no such container"));
+        });
+        assert_eq!(
+            msg,
+            format!(
+                "khôi phục không thành công khi bật app: lệnh docker compose start featherpost bị \
+                 lỗi (mã thoát 1): no such container{} App không bật lên được; nhiều khả năng \
+                 blog đang không vào được.",
+                kept(&dir, &snap, "")
+            )
+        );
+    }
+
+    #[test]
+    fn an_app_that_stays_down_after_a_snapshot_is_said_in_vietnamese() {
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        for (tar_fails, want) in [
+            (
+                false,
+                "đã chép xong cơ sở dữ liệu nhưng app không bật lại được: lệnh docker compose \
+                 start featherpost bị lỗi (mã thoát 1): boom",
+            ),
+            (
+                true,
+                "không chép được cơ sở dữ liệu (mã thoát 1): short write; app cũng không bật lại \
+                 được: lệnh docker compose start featherpost bị lỗi (mã thoát 1): boom",
+            ),
+        ] {
+            let (_tmp, dir, data) = deployment();
+            let r = FakeRunner::new();
+            if tar_fails {
+                r.on("docker run", ok(""));
+                r.on("docker run", fail("short write"));
+            }
+            r.on(&compose_prefix(&dir, "start"), fail("boom"));
+            r.on("docker", ok(""));
+            let c = Compose::new(&r, &dir);
+            let (mut ui, _cap) = Ui::capture(Mode::Plain, true);
+            let err = create(&c, &dir, &data, "manual", &mut ui).unwrap_err();
+            assert_eq!(err.to_string(), want);
+        }
     }
 
     #[test]

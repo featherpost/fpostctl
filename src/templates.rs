@@ -47,13 +47,13 @@ const CUSTOM_CADDY: &str = "# Your own Caddy config. fpostctl never overwrites t
 pub(crate) const EMBEDDED_NO_PROXY: &str = include_str!("../deploy/docker-compose.no-proxy.yml");
 
 /// The comment at the top of [`EMBEDDED_NO_PROXY`] in Vietnamese. A test tells when that file
-/// has changed.
+/// has changed. `{target}` is where the proxy sends the blog.
 const REQUIREMENTS_VI: &str = "\
 Chỉ có Featherpost, dành cho máy chủ đã chạy sẵn một reverse proxy
 (Nginx, Traefik, Nginx Proxy Manager, Cloudflare Tunnel, ...).
 
 Proxy của bạn phải:
-  - chuyển PUBLIC_HOST và ADMIN_HOST tới 127.0.0.1:3000 và giữ nguyên header Host;
+  - chuyển PUBLIC_HOST và ADMIN_HOST tới {target} và giữ nguyên header Host;
   - đặt X-Forwarded-For là địa chỉ thật của người đọc, thay cho mọi giá trị do họ gửi
     (Nginx: proxy_set_header X-Forwarded-For $remote_addr;). Việc giới hạn số lần đăng
     nhập dựa vào mục cuối của X-Forwarded-For; nếu người đọc tự đặt được giá trị này, họ
@@ -66,8 +66,8 @@ Proxy của bạn phải:
   - chuyển /media/ tới blog như phần còn lại: blog trả các ảnh đã lưu kèm header của chúng
     (đừng để proxy đọc tệp trực tiếp từ $DATA_PATH);
   - nhận dữ liệu gửi lên tới 110 MB, chuyển đi ngay khi nhận và cho đủ thời gian để gửi:
-    một bài HTML có thể là tệp zip 100 MiB, một lần nhập có thể là cả thư mục ảnh. Với
-    Nginx (mặc định là 1m):
+    một bài HTML có thể là tệp zip 100 MiB, một lần nhập bài (import) có thể kèm cả thư
+    mục ảnh. Với Nginx (mặc định là 1m):
       client_max_body_size 110m;
       proxy_request_buffering off;
       proxy_read_timeout 300s;
@@ -84,8 +84,8 @@ cả sau mỗi lần cập nhật. Sau đó:
   - đặt TRUSTED_PROXIES trong .env là địa chỉ của proxy (10.0.0.2): mặc định, địa chỉ
     nội bộ nào cũng đặt được X-Forwarded-For, nên mọi máy trong mạng đó cũng vậy;
   - chỉ cho proxy vào cổng đó. ufw không chặn được các cổng do Docker mở: hãy dùng
-    tường lửa của nhà cung cấp máy chủ, hoặc chuỗi DOCKER-USER với địa chỉ gốc (Docker
-    đổi địa chỉ này trước khi tới chuỗi đó):
+    tường lửa của nhà cung cấp máy chủ, hoặc chuỗi DOCKER-USER, lọc theo địa chỉ đích
+    ban đầu (Docker đổi địa chỉ này trước khi gói tin tới chuỗi đó):
       iptables -I DOCKER-USER -p tcp -m conntrack --ctorigdst 10.0.0.5 \\
         --ctorigdstport 3000 ! -s 10.0.0.2 -j DROP
   - mã hóa đường truyền giữa proxy và blog (như bằng WireGuard), trừ khi mạng đó chỉ
@@ -660,18 +660,28 @@ fn leading_comment(compose: &str) -> String {
     out
 }
 
-/// What the file says a proxy must do, in the current language. Vietnamese exists for the
+/// What the file says a proxy that sends the blog to `target` must do, in the current
+/// language. Vietnamese exists for the
 /// file built into fpostctl; another release's own words stay English, with a line about it.
-fn requirements(compose_no_proxy: &str) -> String {
+fn requirements(compose_no_proxy: &str, target: &str) -> String {
     let english = leading_comment(compose_no_proxy);
     if i18n::lang() == Lang::Vi && english == leading_comment(EMBEDDED_NO_PROXY) {
-        return REQUIREMENTS_VI.to_string();
+        return REQUIREMENTS_VI.replace("{target}", target);
     }
-    let note = t!(
+    let mut out = t!(
         en: "",
         vi: "(Phần yêu cầu dưới đây chỉ có tiếng Anh ở phiên bản này.)\n\n"
     );
-    note + &english
+    for line in english.lines() {
+        // The file itself names the local address.
+        if line.contains("forward PUBLIC_HOST") {
+            out.push_str(&line.replace(LOCAL_APP, target));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// A sample config for a proxy that reaches the app at `target`, its comments in the current
@@ -705,16 +715,7 @@ pub fn proxy_requirements(
     let on_network = network_app(project);
     let target = proxy_target(publish, network, project);
     let target = target.as_str();
-    let mut out = String::new();
-    for line in requirements(compose_no_proxy).lines() {
-        let forwards = line.contains("forward PUBLIC_HOST") || line.contains("chuyển PUBLIC_HOST");
-        if forwards {
-            out.push_str(&line.replace(LOCAL_APP, target));
-        } else {
-            out.push_str(line);
-        }
-        out.push('\n');
-    }
+    let mut out = requirements(compose_no_proxy, target);
     let (here, other): (Vec<&String>, Vec<&String>) =
         publish.iter().partition(|p| is_loopback_publish(p));
     let mut local = vec![LOCAL_APP.to_string()];
@@ -1296,7 +1297,13 @@ mod tests {
         ] {
             assert!(t.contains(want), "missing `{want}` in:\n{t}");
         }
-        for english in ["Your proxy", "example:", "host name", "your TLS"] {
+        for english in [
+            "Your proxy",
+            "example:",
+            "host name",
+            "your TLS",
+            "{target}",
+        ] {
             assert!(!t.contains(english), "{english}: {t}");
         }
 
@@ -1318,6 +1325,8 @@ mod tests {
             w.chars()
                 .any(|c| c.is_ascii_digit() || matches!(c, '_' | '$' | '/'))
         };
+        // The place of the proxy's target is marked, not found by its words.
+        assert_eq!(REQUIREMENTS_VI.matches("{target}").count(), 1);
         for word in english.split_whitespace().filter(exact) {
             let word = word.trim_matches(['(', ')', ';', ',', ':', '.', '`', '"']);
             assert!(REQUIREMENTS_VI.contains(word), "{word}");

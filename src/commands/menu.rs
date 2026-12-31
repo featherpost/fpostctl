@@ -122,7 +122,7 @@ pub fn run(ctx: &mut Ctx, explicit_dir: bool) -> Result<()> {
     if !ctx.ui.can_prompt() {
         return Err(CtlError::Usage(t!(
             en: "the menu needs a terminal",
-            vi: "menu cần một terminal"
+            vi: "menu chỉ dùng được trong terminal"
         )));
     }
     let loaded = state::load(&ctx.dir)?;

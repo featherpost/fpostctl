@@ -149,7 +149,7 @@ pub fn require(dir: &Path) -> Result<CtlFile> {
 pub(crate) fn init_not_finished() -> CtlError {
     CtlError::Usage(t!(
         en: "init has not finished: run fpostctl init",
-        vi: "init chưa làm xong: hãy chạy fpostctl init"
+        vi: "init chưa chạy xong: hãy chạy fpostctl init"
     ))
 }
 
@@ -331,7 +331,7 @@ mod tests {
         file.save(dir.path()).unwrap();
         assert_eq!(
             require(dir.path()).unwrap_err().to_string(),
-            "init chưa làm xong: hãy chạy fpostctl init"
+            "init chưa chạy xong: hãy chạy fpostctl init"
         );
     }
 }

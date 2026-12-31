@@ -64,7 +64,8 @@ fn trusted_findings(env: &crate::envfile::EnvFile, file: &CtlFile) -> Vec<Findin
                 en: "is not set while the app is published for other servers: any host on that \
                      private network may set the client address (`fpostctl config publish --proxy <IP>`)",
                 vi: "chưa được đặt trong khi blog mở cho máy chủ khác: máy nào trong mạng nội bộ đó \
-                     cũng báo được địa chỉ của người đọc (`fpostctl config publish --proxy <IP>`)"
+                     cũng tự đặt được địa chỉ người đọc mà blog nhận \
+                     (`fpostctl config publish --proxy <IP>`)"
             ),
         )),
         (Proxy::None, None) => {
@@ -77,8 +78,8 @@ fn trusted_findings(env: &crate::envfile::EnvFile, file: &CtlFile) -> Vec<Findin
                              container there may set the client address (`fpostctl config publish \
                              --proxy <IP>`)",
                         vi: "chưa được đặt trong khi blog dùng chung Docker network {n}: container \
-                             nào ở đó cũng báo được địa chỉ của người đọc (`fpostctl config publish \
-                             --proxy <IP>`)"
+                             nào ở đó cũng tự đặt được địa chỉ người đọc mà blog nhận \
+                             (`fpostctl config publish --proxy <IP>`)"
                     ),
                 ));
             }
@@ -303,7 +304,9 @@ fn language_with(ctx: &mut Ctx, lang: Option<Lang>, variable: Option<Lang>) -> R
         return state::require(&ctx.dir).map(drop);
     };
     let warn_variable = |ctx: &mut Ctx, saved: Option<Lang>| {
-        if let Some(name) = variable.filter(|v| Some(*v) != saved).map(Lang::as_str) {
+        // With nothing saved there is nothing to win over.
+        let wins = variable.filter(|v| saved.is_some_and(|s| s != *v));
+        if let Some(name) = wins.map(Lang::as_str) {
             ctx.ui.warn(&t!(
                 en: "{LANG_ENV}={name} is set, and it wins over the language saved in fpostctl.toml: \
                      remove that variable to use the saved one",
@@ -314,7 +317,9 @@ fn language_with(ctx: &mut Ctx, lang: Option<Lang>, variable: Option<Lang>) -> R
     };
     let Some(new) = lang else {
         if ctx.ui.mode == Mode::Json {
-            ctx.ui.json(&json!({ "lang": file.lang }));
+            // `lang` is the saved one, or null; `in_use` also counts the variable and the locale.
+            ctx.ui
+                .json(&json!({ "lang": file.lang, "in_use": i18n::lang() }));
             return Ok(());
         }
         // Whole sentences: each language offers the other one.
@@ -330,10 +335,17 @@ fn language_with(ctx: &mut Ctx, lang: Option<Lang>, variable: Option<Lang>) -> R
     let changed = file.lang != Some(new);
     if ctx.dry_run {
         let name = new.as_str();
-        ctx.ui.info(&t!(
-            en: "dry run: nothing is changed. Would write lang = \"{name}\" to fpostctl.toml",
-            vi: "chạy thử: không có gì thay đổi. Khi chạy thật sẽ ghi lang = \"{name}\" vào fpostctl.toml"
-        ));
+        ctx.ui.info(&if changed {
+            t!(
+                en: "dry run: nothing is changed. Would write lang = \"{name}\" to fpostctl.toml",
+                vi: "chạy thử: không có gì thay đổi. Khi chạy thật sẽ ghi lang = \"{name}\" vào fpostctl.toml"
+            )
+        } else {
+            t!(
+                en: "dry run: nothing is changed. fpostctl.toml already has lang = \"{name}\"",
+                vi: "chạy thử: không có gì thay đổi. fpostctl.toml đã có sẵn lang = \"{name}\""
+            )
+        });
         if ctx.ui.mode == Mode::Json {
             ctx.ui
                 .json(&json!({ "dry_run": true, "lang": new, "changed": changed }));
@@ -439,14 +451,14 @@ pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
                     Some(n) => ctx.ui.info(&t!(
                         en: "TRUSTED_PROXIES is not set: any container on the Docker network {n} \
                              (and any private address) may set the client address",
-                        vi: "chưa đặt TRUSTED_PROXIES: container nào trên Docker network {n} (và địa \
-                             chỉ nội bộ nào) cũng báo được địa chỉ của người đọc"
+                        vi: "chưa đặt TRUSTED_PROXIES: mọi container trên Docker network {n} (và mọi \
+                             địa chỉ nội bộ) đều tự đặt được địa chỉ người đọc mà blog nhận"
                     )),
                     None => ctx.ui.info(&t!(
                         en: "TRUSTED_PROXIES is not set: any private address may set the client \
                              address",
-                        vi: "chưa đặt TRUSTED_PROXIES: địa chỉ nội bộ nào cũng báo được địa chỉ của \
-                             người đọc"
+                        vi: "chưa đặt TRUSTED_PROXIES: địa chỉ nội bộ nào cũng tự đặt được địa chỉ \
+                             người đọc mà blog nhận"
                     )),
                 },
             }
@@ -557,17 +569,17 @@ pub fn publish(ctx: &mut Ctx, args: &PublishArgs) -> Result<()> {
             ctx.ui.warn(&t!(
                 en: "TRUSTED_PROXIES is not set: any host on that private network may set the \
                      client address sign-in rate limiting uses. Name your proxy with `--proxy <IP>`",
-                vi: "chưa đặt TRUSTED_PROXIES: máy nào trong mạng nội bộ đó cũng báo được địa chỉ của \
-                     người đọc, mà việc giới hạn số lần đăng nhập dựa vào địa chỉ này. Hãy khai báo \
-                     proxy của bạn bằng `--proxy <IP>`"
+                vi: "chưa đặt TRUSTED_PROXIES: máy nào trong mạng nội bộ đó cũng tự đặt được địa chỉ \
+                     người đọc mà blog dùng để giới hạn số lần đăng nhập. Hãy khai báo proxy của bạn \
+                     bằng `--proxy <IP>`"
             ));
         } else if let Some(n) = &shared {
             ctx.ui.warn(&t!(
                 en: "TRUSTED_PROXIES is not set: any container on the Docker network {n} may set \
                      the client address sign-in rate limiting uses. Name your proxy container with \
                      `--proxy <IP>`",
-                vi: "chưa đặt TRUSTED_PROXIES: container nào trên Docker network {n} cũng báo được địa \
-                     chỉ của người đọc, mà việc giới hạn số lần đăng nhập dựa vào địa chỉ này. Hãy \
+                vi: "chưa đặt TRUSTED_PROXIES: container nào trên Docker network {n} cũng tự đặt được \
+                     địa chỉ người đọc mà blog dùng để giới hạn số lần đăng nhập. Hãy \
                      khai báo container proxy của bạn bằng `--proxy <IP>`"
             ));
         }
@@ -844,11 +856,11 @@ pub fn portfolio(ctx: &mut Ctx, domain: Option<&str>, none: bool) -> Result<()> 
             &match &on_blog {
                 Some(address) => t!(
                     en: "Take {h} away? The portfolio is at {address} then",
-                    vi: "Bỏ {h}? Khi đó portfolio sẽ nằm ở {address}"
+                    vi: "Bỏ tên miền {h}? Khi đó portfolio sẽ nằm ở {address}"
                 ),
                 None => t!(
                     en: "Take {h} away? Nobody can open the portfolio then; its content stays",
-                    vi: "Bỏ {h}? Khi đó không ai mở được portfolio; nội dung vẫn được giữ"
+                    vi: "Bỏ tên miền {h}? Khi đó không ai mở được portfolio; nội dung vẫn được giữ"
                 ),
             },
             false,
@@ -1937,6 +1949,7 @@ mod tests {
         let (res, cap) = language_run(&dir, Some(Lang::Vi), None, (Mode::Plain, true));
         res.unwrap();
         assert!(cap.out().starts_with("dry run: "), "{}", cap.out());
+        assert!(cap.out().contains("Would write lang"), "{}", cap.out());
         assert_eq!(saved_lang(&dir), None);
 
         // The answer is in the new language already.
@@ -1953,6 +1966,12 @@ mod tests {
                 ..before
             }
         );
+        // Nothing would be written when it is saved already.
+        let (_, cap) = language_run(&dir, Some(Lang::Vi), None, (Mode::Plain, true));
+        assert_eq!(
+            cap.out(),
+            "chạy thử: không có gì thay đổi. fpostctl.toml đã có sẵn lang = \"vi\"\n"
+        );
         let (_, cap) = language_run(&dir, None, None, SHOWN);
         assert_eq!(
             cap.out(),
@@ -1968,6 +1987,9 @@ mod tests {
     fn config_language_says_when_the_variable_wins() {
         let (_t, dir) = deployment(5);
         let en = Some(Lang::En);
+        // Nothing is saved: there is no other language to win over.
+        let (_, cap) = language_run(&dir, None, en, SHOWN);
+        assert!(!cap.out().contains("FPOSTCTL_LANG"), "{}", cap.out());
         let (res, cap) = language_run(&dir, Some(Lang::Vi), en, SHOWN);
         res.unwrap();
         let out = cap.out();
@@ -2063,8 +2085,12 @@ mod tests {
         assert!(needs.contains("Your proxy must"), "{needs}");
 
         // `config language` itself.
-        let shown = same_json(|| language_run(&dir, None, None, (Mode::Json, false)).1.out());
-        assert_eq!(shown, "{\"lang\":null}\n");
+        // `in_use` is the language itself, so it is what differs here.
+        for (lang, name) in [(Lang::En, "en"), (Lang::Vi, "vi")] {
+            i18n::set(lang);
+            let shown = language_run(&dir, None, None, (Mode::Json, false)).1.out();
+            assert_eq!(shown, format!("{{\"in_use\":\"{name}\",\"lang\":null}}\n"));
+        }
         for dry_run in [true, false] {
             same_json(|| {
                 let mut file = CtlFile::load(&dir).unwrap().unwrap();
@@ -2098,6 +2124,34 @@ mod tests {
             "lỗi: blog.example: kiểm tra không đạt: connection refused\n",
         ] {
             assert!(o.contains(want), "missing `{want}` in:\n{o}");
+        }
+    }
+
+    /// Whoever is not named may set the address, not only report it.
+    #[test]
+    fn the_warnings_about_trusted_proxies_are_as_strong_in_vietnamese() {
+        i18n::set(Lang::Vi);
+        let (_t, dir) = deployment(5);
+        no_proxy(&dir);
+        let r = FakeRunner::new();
+        r.on(&format!("{P} "), out(0, HEALTHY, ""));
+        let found = |dir: &std::path::Path| {
+            let file = CtlFile::load(dir).unwrap().unwrap();
+            let list = trusted_findings(&read_env(dir).unwrap(), &file);
+            list.into_iter().map(|f| f.message).collect::<String>()
+        };
+        let mut said = vec![publish_run(&dir, &r, &[], false).1.out()];
+        said.push(publish_run(&dir, &r, &["10.0.0.5:3000"], false).1.out());
+        said.push(found(&dir));
+        let mut file = CtlFile::load(&dir).unwrap().unwrap();
+        file.publish.clear();
+        file.network = Some("proxy".into());
+        file.save(&dir).unwrap();
+        said.push(found(&dir));
+        said.push(publish_run(&dir, &r, &[], false).1.out());
+        said.push(publish_run(&dir, &r, &[], true).1.out());
+        for text in said {
+            assert!(text.contains("tự đặt được địa chỉ người đọc"), "{text}");
         }
     }
 

@@ -48,7 +48,7 @@ pub fn forward(
     if host.is_empty() || host.starts_with('-') {
         return Err(CtlError::Usage(t!(
             en: "not an SSH target: {host:?}",
-            vi: "không phải máy để kết nối SSH: {host:?}"
+            vi: "không phải địa chỉ SSH hợp lệ: {host:?}"
         )));
     }
     let probe = r.run(&cmd("ssh", &[host, "fpostctl", "--version"]))?;

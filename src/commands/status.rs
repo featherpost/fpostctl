@@ -218,7 +218,7 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
         // Docker's own words, such as `3 hours ago`.
         Some(up) => ui.info(&t!(
             en: "Container: {health} (up {up})",
-            vi: "Container: {health} (Docker báo: {up})"
+            vi: "Container: {health} (chạy từ: {up})"
         )),
         None => ui.info(&t!(en: "Container: {health}", vi: "Container: {health}")),
     }
@@ -255,10 +255,10 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
     }
     ui.info(&last_snapshot_line(newest.as_ref()));
     match tls {
-        Some(true) => ui.info(&t!(en: "TLS: valid", vi: "TLS: chạy tốt")),
+        Some(true) => ui.info(&t!(en: "TLS: valid", vi: "TLS: hợp lệ")),
         Some(false) => ui.info(&t!(
             en: "TLS: unavailable",
-            vi: "TLS: chưa xác nhận được, vì có tên miền không trả lời"
+            vi: "TLS: chưa xác nhận được"
         )),
         None => {}
     }
@@ -603,12 +603,12 @@ mod tests {
             "Tình trạng Featherpost\n",
             "Phiên bản: 0.4.2\n",
             "cảnh báo: lần cập nhật lên 0.4.3 chưa xong",
-            "Container: chạy tốt (Docker báo: 3 hours ago)\n",
+            "Container: chạy tốt (chạy từ: 3 hours ago)\n",
             "blog.example: ok 200 (12 ms)\n",
             "Ổ đĩa: còn trống 40.0 GiB, dữ liệu 5.0 MiB\n",
             "Bộ nhớ: còn 976.6 MiB trên tổng 1.9 GiB\n",
             "Bản sao lưu gần nhất: 20261213-100000-manual (2 B)\n",
-            "TLS: chạy tốt\n",
+            "TLS: hợp lệ\n",
             "Cập nhật: đã có bản 0.4.3\n",
             "`fpostctl snapshots --remove-aside`",
             "Đang chạy: 0.4.2\n",

@@ -66,7 +66,7 @@ fn run(cli: Cli) -> Result<u8> {
             let _ = Cli::command().print_help();
             return Err(CtlError::Usage(t!(
                 en: "no command given",
-                vi: "chưa có lệnh nào"
+                vi: "chưa nhập lệnh nào"
             )));
         }
         let mut ctx = Ctx {

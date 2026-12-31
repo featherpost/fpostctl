@@ -1221,3 +1221,72 @@ fn a_failed_update_brings_back_the_owners_caddyfile() {
         }
     }
 }
+
+#[test]
+fn update_speaks_vietnamese() {
+    crate::i18n::set(crate::i18n::Lang::Vi);
+    let s = setup(&[HEALTHY]);
+    let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+    let mut question = String::new();
+    go(&s, &mut ui, false, &args(false, None, None), &mut |_, q| {
+        question = q.to_string();
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(question, "Cập nhật lên 0.4.3 ngay bây giờ?");
+    let out = cap.out();
+    assert!(
+        out.contains("Đã cập nhật xong: 0.4.3 đang chạy · /healthz 200 (14 ms)"),
+        "{out}"
+    );
+    // The release notes are GitHub's own words.
+    assert!(out.contains("\n  Fixes the feed.\n"), "{out}");
+}
+
+#[test]
+fn a_failed_update_is_explained_in_vietnamese() {
+    crate::i18n::set(crate::i18n::Lang::Vi);
+    let s = setup(&[HEALTHY]);
+    s.rig.on("docker pull ", fail("manifest unknown"));
+    let (mut ui, _cap) = Ui::capture(Mode::Plain, false);
+    let err = go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "không tải được ghcr.io/featherpost/featherpost:0.4.3 (mã thoát 1: manifest unknown); \
+         chưa có gì thay đổi: 0.4.2 vẫn đang chạy"
+    );
+
+    // The reason comes from another module: it is in the same language.
+    let s = setup(&[UNHEALTHY, HEALTHY]);
+    let (mut ui, cap) = Ui::capture(Mode::Plain, false);
+    let err = go(&s, &mut ui, false, &args(false, None, None), &mut yes).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("(featherpost đang gặp lỗi."), "{msg}");
+    assert!(!msg.contains("failed"), "{msg}");
+    // The app's own log lines stay as they are.
+    assert!(cap.out().contains("log line 2: migration failed"));
+}
+
+#[test]
+fn json_is_the_same_in_both_languages() {
+    let json = |lang, dry_run, check| {
+        crate::i18n::set(lang);
+        let s = setup(&[HEALTHY]);
+        let (mut ui, cap) = Ui::capture(Mode::Json, true);
+        go(&s, &mut ui, dry_run, &args(check, None, None), &mut never).unwrap();
+        assert_eq!(crate::i18n::lang(), lang);
+        // The data folder is a new temporary one each time.
+        let out = cap.out().replace(&s.dir.display().to_string(), "DIR");
+        (out, cap.err())
+    };
+    use crate::i18n::Lang::{En, Vi};
+    for (dry_run, check) in [(true, false), (false, true)] {
+        assert_eq!(json(En, dry_run, check).0, json(Vi, dry_run, check).0);
+    }
+    let (out, shown) = json(Vi, true, false);
+    assert!(
+        out.contains("on failure: roll back to the snapshot"),
+        "{out}"
+    );
+    assert!(shown.contains("nếu lỗi: quay lại bản trước"), "{shown}");
+}

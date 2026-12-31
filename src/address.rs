@@ -363,7 +363,10 @@ pub fn with_redirects(caddyfile: &str, now: &Addresses, old: &[OldAddress]) -> R
     let to = Targets::of(now)?;
     let mut names = Vec::new();
     for o in old {
-        checked(&o.host, "old_addresses in fpostctl.toml")?;
+        checked(
+            &o.host,
+            &t!(en: "old_addresses in fpostctl.toml", vi: "old_addresses trong fpostctl.toml"),
+        )?;
         put(&mut names, o.clone());
     }
     let marked = |line: &str| format!("{line} {REDIRECT_MARK}\n");

@@ -44,6 +44,15 @@ pub fn set(lang: Lang) {
     CURRENT.set(lang);
 }
 
+/// Runs `f` with English messages, for text that goes into `--json`.
+pub(crate) fn in_english<T>(f: impl FnOnce() -> T) -> T {
+    let chosen = lang();
+    set(Lang::En);
+    let value = f();
+    set(chosen);
+    value
+}
+
 /// What the choice depends on, so it can be tested without the real machine.
 pub struct LangFacts {
     /// `FPOSTCTL_LANG`.
@@ -141,6 +150,13 @@ mod tests {
         );
         assert_eq!(t!(en: "{} left", vi: "còn {}", 3), "còn 3");
         set(Lang::En);
+    }
+
+    #[test]
+    fn json_text_is_english_and_the_choice_stays() {
+        set(Lang::Vi);
+        assert_eq!(in_english(|| t!(en: "ready", vi: "sẵn sàng")), "ready");
+        assert_eq!(lang(), Lang::Vi);
     }
 
     #[test]

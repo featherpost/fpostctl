@@ -36,12 +36,18 @@ impl Install {
     pub fn current() -> Result<Install> {
         let exe = std::env::current_exe()
             .and_then(fs::canonicalize)
-            .map_err(|e| CtlError::Failed(format!("cannot find the fpostctl file: {e}")))?;
+            .map_err(|e| {
+                CtlError::Failed(t!(
+                    en: "cannot find the fpostctl file: {e}",
+                    vi: "không tìm thấy tệp chương trình fpostctl: {e}"
+                ))
+            })?;
         Ok(Install {
             target: release_target().filter(|_| !from_cargo(&exe)),
             exe,
-            version: Version::parse(VERSION)
-                .map_err(|e| CtlError::Failed(format!("version {VERSION}: {e}")))?,
+            version: Version::parse(VERSION).map_err(|e| {
+                CtlError::Failed(t!(en: "version {VERSION}: {e}", vi: "phiên bản {VERSION}: {e}"))
+            })?,
         })
     }
 }
@@ -95,49 +101,71 @@ pub fn run(
         }
     };
     let Some(new) = newest else {
-        ui.info(&format!("fpostctl {current} is the newest version"));
+        ui.info(&t!(
+            en: "fpostctl {current} is the newest version",
+            vi: "fpostctl {current} đã là phiên bản mới nhất"
+        ));
         report(ui, false);
         return Ok(UpToDate);
     };
     let to = new.version.to_string();
     if check {
-        ui.info(&format!(
-            "fpostctl {to} is available (installed {current}): run `fpostctl upgrade`"
+        ui.info(&t!(
+            en: "fpostctl {to} is available (installed {current}): run `fpostctl upgrade`",
+            vi: "đã có fpostctl {to} (đang dùng {current}): hãy chạy `fpostctl upgrade`"
         ));
         report(ui, false);
         return Ok(Available(to));
     }
     let Some(target) = install.target else {
-        return Err(CtlError::Usage(format!(
-            "fpostctl {to} is available, but this one ({}) was built from source: in a checkout \
-             of https://github.com/{REPO}, run `git fetch --tags && git checkout {} && cargo \
-             install --locked --path .`",
+        return Err(CtlError::Usage(t!(
+            en: "fpostctl {to} is available, but this one ({}) was built from source: in a checkout \
+                 of https://github.com/{REPO}, run `git fetch --tags && git checkout {} && cargo \
+                 install --locked --path .`",
+            vi: "đã có fpostctl {to}, nhưng bản đang dùng ({}) được biên dịch từ mã nguồn: trong thư \
+                 mục mã nguồn lấy từ https://github.com/{REPO}, hãy chạy `git fetch --tags && git \
+                 checkout {} && cargo install --locked --path .`",
             install.exe.display(),
             new.tag
         )));
     };
-    ui.intro("fpostctl upgrade");
-    ui.info(&format!("fpostctl {current} → {to}"));
-    ui.info(&format!("File: {}", install.exe.display()));
-    ui.info(&format!(
-        "Changes: https://github.com/{REPO}/releases/tag/{}",
+    ui.intro(&t!(en: "fpostctl upgrade", vi: "Nâng cấp fpostctl"));
+    ui.info(&t!(en: "fpostctl {current} → {to}", vi: "fpostctl {current} → {to}"));
+    ui.info(&t!(en: "File: {}", vi: "Tệp: {}", install.exe.display()));
+    ui.info(&t!(
+        en: "Changes: https://github.com/{REPO}/releases/tag/{}",
+        vi: "Các thay đổi: https://github.com/{REPO}/releases/tag/{}",
         new.tag
     ));
-    ui.info("The Featherpost server is not touched (`fpostctl update` does that).");
+    ui.info(&t!(
+        en: "The Featherpost server is not touched (`fpostctl update` does that).",
+        vi: "Blog không bị thay đổi (muốn cập nhật blog, dùng `fpostctl update`)."
+    ));
     if dry_run {
-        ui.info("dry run: nothing is changed.");
+        ui.info(&t!(
+            en: "dry run: nothing is changed.",
+            vi: "chạy thử: không có gì thay đổi."
+        ));
         report(ui, false);
         return Ok(Available(to));
     }
     ui.require_confirmable()?;
     // Before the question: without the right to write here there is nothing to agree to.
     let work = WorkDir::beside(&install.exe)?;
-    if !ui.confirm(&format!("Install fpostctl {to} now?"), true)? {
-        ui.info("Nothing changed.");
+    let question = t!(
+        en: "Install fpostctl {to} now?",
+        vi: "Cài fpostctl {to} ngay bây giờ?"
+    );
+    if !ui.confirm(&question, true)? {
+        ui.info(&t!(en: "Nothing changed.", vi: "Chưa có gì thay đổi."));
         report(ui, false);
         return Ok(Available(to));
     }
-    let step = ui.step_start(&format!("Download and verify {}", new.tag));
+    let step = ui.step_start(&t!(
+        en: "Download and verify {}",
+        vi: "Tải và kiểm tra {}",
+        new.tag
+    ));
     let program = match fetch(r, new, target, &work.0) {
         Ok(program) => {
             ui.step_ok(step, "");
@@ -145,16 +173,20 @@ pub fn run(
         }
         Err(e) => {
             ui.step_fail(step, "");
-            return Err(CtlError::Failed(format!("{e}; nothing was changed")));
+            return Err(CtlError::Failed(t!(
+                en: "{e}; nothing was changed",
+                vi: "{e}; chưa có gì thay đổi"
+            )));
         }
     };
     replace(&program, &install.exe).map_err(|e| {
-        CtlError::Failed(format!(
-            "cannot replace {}: {e}; nothing was changed",
+        CtlError::Failed(t!(
+            en: "cannot replace {}: {e}; nothing was changed",
+            vi: "không thay được tệp {}: {e}; chưa có gì thay đổi",
             install.exe.display()
         ))
     })?;
-    ui.outro_ok(&format!("fpostctl {to} is installed"));
+    ui.outro_ok(&t!(en: "fpostctl {to} is installed", vi: "Đã cài xong fpostctl {to}"));
     report(ui, true);
     Ok(Updated(to))
 }
@@ -169,13 +201,15 @@ impl WorkDir {
         let dir = parent.join(format!(".fpostctl-upgrade-{}", std::process::id()));
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => Ok(WorkDir(dir)),
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => Err(CtlError::Usage(format!(
-                "no permission to write to {}: run `sudo {} upgrade`",
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => Err(CtlError::Usage(t!(
+                en: "no permission to write to {}: run `sudo {} upgrade`",
+                vi: "không có quyền ghi vào {}: hãy chạy `sudo {} upgrade`",
                 parent.display(),
                 exe.display()
             ))),
-            Err(e) => Err(CtlError::Failed(format!(
-                "cannot write to {}: {e}",
+            Err(e) => Err(CtlError::Failed(t!(
+                en: "cannot write to {}: {e}",
+                vi: "không ghi được vào {}: {e}",
                 parent.display()
             ))),
         }
@@ -193,15 +227,26 @@ fn fetch(r: &dyn Runner, new: &Release, target: &str, dir: &Path) -> Result<Path
     let name = format!("fpostctl-{target}.tar.gz");
     let base = format!("https://github.com/{REPO}/releases/download/{}", new.tag);
     let sums = release::get(r, &format!("{base}/{SUMS}"))?;
-    let want = checksum(&sums, &name)
-        .ok_or_else(|| CtlError::Failed(format!("{SUMS} of {} has no {name}", new.tag)))?;
+    let want = checksum(&sums, &name).ok_or_else(|| {
+        CtlError::Failed(t!(
+            en: "{SUMS} of {} has no {name}",
+            vi: "{SUMS} của {} không có {name}",
+            new.tag
+        ))
+    })?;
     let bytes = r
         .download(&format!("{base}/{name}"), MAX_ARCHIVE)
-        .map_err(|e| CtlError::Failed(format!("cannot download {name}: {e}")))?;
+        .map_err(|e| {
+            CtlError::Failed(t!(
+                en: "cannot download {name}: {e}",
+                vi: "không tải được {name}: {e}"
+            ))
+        })?;
     let got = sha256(&bytes);
     if got != want {
-        return Err(CtlError::Failed(format!(
-            "{name} does not match its checksum (expected {want}, got {got})"
+        return Err(CtlError::Failed(t!(
+            en: "{name} does not match its checksum (expected {want}, got {got})",
+            vi: "{name} không khớp mã kiểm tra (cần {want}, nhận được {got})"
         )));
     }
     let archive = dir.join(&name);
@@ -210,24 +255,36 @@ fn fetch(r: &dyn Runner, new: &Release, target: &str, dir: &Path) -> Result<Path
     let (archive, into) = (archive.to_string_lossy(), dir.to_string_lossy());
     let out = r
         .run(&cmd("tar", &["-xzof", &archive, "-C", &into, "fpostctl"]))
-        .map_err(|e| CtlError::Failed(format!("cannot run tar: {e}")))?;
+        .map_err(|e| {
+            CtlError::Failed(t!(en: "cannot run tar: {e}", vi: "không chạy được tar: {e}"))
+        })?;
     if out.code != 0 {
-        return Err(CtlError::Failed(format!(
-            "cannot unpack {name}: {}",
+        return Err(CtlError::Failed(t!(
+            en: "cannot unpack {name}: {}",
+            vi: "không giải nén được {name}: {}",
             out.stderr.trim()
         )));
     }
     let program = dir.join("fpostctl");
     if !fs::symlink_metadata(&program)?.is_file() {
-        return Err(CtlError::Failed(format!("{name} holds no fpostctl file")));
+        return Err(CtlError::Failed(t!(
+            en: "{name} holds no fpostctl file",
+            vi: "trong {name} không có tệp fpostctl"
+        )));
     }
     let out = r
         .run(&cmd(&program.to_string_lossy(), &["--version"]))
-        .map_err(|e| CtlError::Failed(format!("the new fpostctl does not start: {e}")))?;
+        .map_err(|e| {
+            CtlError::Failed(t!(
+                en: "the new fpostctl does not start: {e}",
+                vi: "fpostctl mới không khởi động được: {e}"
+            ))
+        })?;
     let said = out.stdout.trim();
     if out.code != 0 || said != format!("fpostctl {}", new.version) {
-        return Err(CtlError::Failed(format!(
-            "the new fpostctl does not work here (exit {}: {said:?})",
+        return Err(CtlError::Failed(t!(
+            en: "the new fpostctl does not work here (exit {}: {said:?})",
+            vi: "fpostctl mới không chạy được trên máy này (mã thoát {}: {said:?})",
             out.code
         )));
     }

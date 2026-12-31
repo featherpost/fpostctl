@@ -7,6 +7,7 @@ use super::{Ctx, data_path, hosts, human_bytes, read_env};
 use crate::docker::{APP, Compose, Health};
 use crate::error::{CtlError, Result};
 use crate::health::check_hosts;
+use crate::i18n;
 use crate::release;
 use crate::runner::cmd;
 use crate::snapshot;
@@ -131,18 +132,23 @@ pub fn run(ctx: &mut Ctx) -> Result<()> {
             "unavailable"
         }
     });
-    let update: std::result::Result<Option<String>, String> = release::list(ctx.r)
-        .map_err(|e| e.to_string())
-        .and_then(|rels| {
-            if let Some(note) = own_image(&st) {
-                return Err(note);
-            }
-            let current = Version::parse(st.version.trim_start_matches('v'))
-                .map_err(|e| format!("cannot read the running version: {e}"))?;
-            Ok(release::newer_than(&rels, &current, file.channel)
-                .first()
-                .map(|r| r.version.to_string()))
-        });
+    let find_update = || -> std::result::Result<Option<String>, String> {
+        let rels = release::list(ctx.r).map_err(|e| e.to_string())?;
+        if let Some(note) = own_image(&st) {
+            return Err(note);
+        }
+        let current = Version::parse(st.version.trim_start_matches('v'))
+            .map_err(|e| format!("cannot read the running version: {e}"))?;
+        Ok(release::newer_than(&rels, &current, file.channel)
+            .first()
+            .map(|r| r.version.to_string()))
+    };
+    // With `--json` the reason of a failure is a value, in English.
+    let update = if ctx.ui.mode == Mode::Json {
+        i18n::in_english(find_update)
+    } else {
+        find_update()
+    };
     let aside = snapshot::list_aside(&ctx.dir).unwrap_or_default();
 
     if ctx.ui.mode == Mode::Json {
@@ -426,6 +432,28 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("Version: 0.4.2"), "{out}");
+    }
+
+    #[test]
+    fn status_json_keeps_githubs_error_in_english() {
+        let (_t, dir) = deployment(5);
+        let r = FakeRunner::new();
+        script(&r, resp(403, "rate limited"));
+        crate::i18n::set(crate::i18n::Lang::Vi);
+        let (mut ui, cap) = Ui::capture(Mode::Json, false);
+        run(&mut Ctx {
+            dir,
+            r: &r,
+            ui: &mut ui,
+            dry_run: false,
+        })
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(cap.out().trim()).unwrap();
+        let error = v["update"]["error"].as_str().unwrap();
+        assert!(
+            error.contains(": refused (GitHub's rate limit for this address"),
+            "{error}"
+        );
     }
 
     #[test]

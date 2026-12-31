@@ -55,8 +55,9 @@ pub(super) fn semver_of(v: &str) -> Option<Version> {
 /// `REPO:TAG` → (`REPO`, `TAG`).
 pub(super) fn split_image(image: &str) -> Result<(String, String)> {
     let bad = || {
-        CtlError::Usage(format!(
-            "--image must be REPOSITORY:TAG, such as registry.example/me/featherpost:edge, not `{image}`"
+        CtlError::Usage(t!(
+            en: "--image must be REPOSITORY:TAG, such as registry.example/me/featherpost:edge, not `{image}`",
+            vi: "--image phải có dạng REPOSITORY:TAG, như registry.example/me/featherpost:edge, chứ không phải `{image}`"
         ))
     };
     let (repo, tag) = image.rsplit_once(':').ok_or_else(bad)?;
@@ -139,46 +140,57 @@ pub(super) fn prepare(ctx: &Ctx, file: &CtlFile, t: &Target, old_env: &str) -> R
             // Going back, the notes and migrations of the older release say what it added on
             // the way up: nothing of that applies.
             if t.older {
-                lines.push(format!(
-                    "Going back to {}: its release notes and migrations describe the way up, \
-                     not back",
+                lines.push(t!(
+                    en: "Going back to {}: its release notes and migrations describe the way up, \
+                         not back",
+                    vi: "Đang quay về {}: ghi chú phát hành và migration của bản này chỉ nói về \
+                         chiều nâng cấp, không nói về chiều quay về",
                     rel.version
                 ));
             } else if !rel.notes.trim().is_empty() {
-                lines.push("Release notes:".into());
+                lines.push(t!(en: "Release notes:", vi: "Ghi chú phát hành:"));
                 lines.extend(rel.notes.trim().lines().map(|l| format!("  {l}")));
             }
             lines.push(match from_tag {
-                _ if t.older => "New migrations: none on the way back".into(),
+                _ if t.older => t!(
+                    en: "New migrations: none on the way back",
+                    vi: "Migration mới: không có khi quay về bản cũ"
+                ),
                 Some(from) => {
                     let added = release::new_migrations(
                         &release::migrations_at(r, from)?,
                         &release::migrations_at(r, &rel.tag)?,
                     );
                     if added.is_empty() {
-                        "New migrations: none".into()
+                        t!(en: "New migrations: none", vi: "Migration mới: không có")
                     } else {
-                        format!(
-                            "New migrations: {} (going back will need the snapshot)",
+                        t!(
+                            en: "New migrations: {} (going back will need the snapshot)",
+                            vi: "Migration mới: {} (muốn quay lại bản trước sẽ cần bản sao lưu)",
                             added.join(", ")
                         )
                     }
                 }
-                None => "New migrations: unknown (the running version is not a release)".into(),
+                None => t!(
+                    en: "New migrations: unknown (the running version is not a release)",
+                    vi: "Migration mới: không rõ (phiên bản đang chạy không phải bản phát hành)"
+                ),
             });
             let example = EnvFile::parse(&release::file_at(r, &rel.tag, "deploy/.env.example")?);
             let today = r.now().strftime("%Y-%m-%d").to_string();
             let report = env.merge_from_example(&example, &today);
             if !report.added.is_empty() {
-                lines.push(format!(
-                    "Configuration: .env +{} key(s): {}",
+                lines.push(t!(
+                    en: "Configuration: .env +{} key(s): {}",
+                    vi: "Cấu hình: .env thêm {} mục: {}",
                     report.added.len(),
                     report.added.join(", ")
                 ));
             }
             if !report.obsolete.is_empty() {
-                lines.push(format!(
-                    "Configuration: kept in .env, no longer in .env.example: {}",
+                lines.push(t!(
+                    en: "Configuration: kept in .env, no longer in .env.example: {}",
+                    vi: "Cấu hình: vẫn giữ trong .env dù .env.example không còn: {}",
                     report.obsolete.join(", ")
                 ));
             }
@@ -206,11 +218,12 @@ pub(super) fn prepare(ctx: &Ctx, file: &CtlFile, t: &Target, old_env: &str) -> R
                     && !templates::has_custom_import(&f.content)
             });
             if ignores_rules && has_caddy_rules(&ctx.dir) {
-                warnings.push(
-                    "this version's Caddyfile does not read caddy.d/; your custom rules are \
-                     ignored until a later release"
-                        .into(),
-                );
+                warnings.push(t!(
+                    en: "this version's Caddyfile does not read caddy.d/; your custom rules are \
+                         ignored until a later release",
+                    vi: "Caddyfile của phiên bản này không đọc caddy.d/; các quy tắc riêng của bạn \
+                         không có tác dụng cho đến một bản phát hành sau"
+                ));
             }
             for f in &plan.files {
                 let old = std::fs::read_to_string(ctx.dir.join(&f.path)).ok();
@@ -229,11 +242,12 @@ pub(super) fn prepare(ctx: &Ctx, file: &CtlFile, t: &Target, old_env: &str) -> R
             files = Some(plan);
         }
         None => {
-            lines.push(
-                "Custom image: release notes, migrations and templates are not checked; only \
-                 .env changes."
-                    .into(),
-            );
+            lines.push(t!(
+                en: "Custom image: release notes, migrations and templates are not checked; only \
+                     .env changes.",
+                vi: "Image riêng: không kiểm tra ghi chú phát hành, migration và các tệp mẫu; chỉ \
+                     .env thay đổi."
+            ));
             if let Some(repo) = &t.repo {
                 env.set("FEATHERPOST_IMAGE", repo);
             }
@@ -245,7 +259,10 @@ pub(super) fn prepare(ctx: &Ctx, file: &CtlFile, t: &Target, old_env: &str) -> R
         diffs.insert(0, templates::diff(".env", old_env, &new_env));
     }
     if diffs.is_empty() {
-        lines.push("Configuration: no file changes".into());
+        lines.push(t!(
+            en: "Configuration: no file changes",
+            vi: "Cấu hình: không có tệp nào thay đổi"
+        ));
     }
     Ok(Prepared {
         new_env,

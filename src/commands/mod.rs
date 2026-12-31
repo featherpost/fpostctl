@@ -95,8 +95,13 @@ impl Ask for Terminal {
 /// The deployment's `.env`.
 pub(crate) fn read_env(dir: &Path) -> Result<EnvFile> {
     let path = dir.join(".env");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| CtlError::Failed(format!("cannot read {}: {e}", path.display())))?;
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        CtlError::Failed(t!(
+            en: "cannot read {}: {e}",
+            vi: "không đọc được {}: {e}",
+            path.display()
+        ))
+    })?;
     Ok(EnvFile::parse(&text))
 }
 

@@ -16,7 +16,7 @@ and every other key that looks like a secret shows as `set` or `missing`.
 On a Linux server (x86_64 or aarch64), paste this into a terminal:
 
 ```bash
-curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh | sudo sh
+curl -fsSL https://featherpost.github.io/install.sh | sudo sh
 ```
 
 It downloads the newest release for your machine, checks it against
@@ -38,7 +38,7 @@ To install a version you choose, name it after `sudo`, which does not pass on
 variables set before it:
 
 ```bash
-curl -fsSL https://github.com/featherpost/fpostctl/raw/main/install.sh | sudo FPOSTCTL_VERSION=0.1.0-rc.17 sh
+curl -fsSL https://featherpost.github.io/install.sh | sudo FPOSTCTL_VERSION=0.1.0-rc.17 sh
 ```
 
 It does not go back to an older version: when a newer one is installed, that one
